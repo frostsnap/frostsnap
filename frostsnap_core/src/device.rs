@@ -18,6 +18,7 @@ use alloc::{
 use schnorr_fun::frost::chilldkg::certpedpop::{self};
 use schnorr_fun::frost::{Fingerprint, PairedSecretShare, SecretShare, ShareIndex, SharedKey};
 
+pub mod healthcheck;
 pub mod keys;
 use schnorr_fun::fun::KeyPair;
 use schnorr_fun::{frost, fun::prelude::*};
@@ -420,6 +421,9 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
                 ))])
             }
             Restoration(message) => self.recv_restoration_message(message, rng),
+            HealthCheck(health_check::CoordinatorHealthCheck::Request(request)) => {
+                self.recv_health_check_request(*request, &message)
+            }
         }
     }
 

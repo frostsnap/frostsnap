@@ -658,6 +658,9 @@ impl<'a> DeviceLoop<'a> {
                                     rand_seed,
                                 }));
                         }
+                        // No screen for this yet, and FirmwareFeatures doesn't advertise
+                        // health_check, so a coordinator never sends one.
+                        DeviceToUserMessage::HealthCheckRequest { .. } => {}
                         DeviceToUserMessage::Restoration(to_user_restoration) => {
                             use frostsnap_core::device::restoration::ToUserRestoration::*;
                             match *to_user_restoration {

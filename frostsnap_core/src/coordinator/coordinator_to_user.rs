@@ -12,6 +12,10 @@ pub enum CoordinatorToUserMessage {
     ReplenishedNonces {
         device_id: DeviceId,
     },
+    HealthCheck {
+        session_id: SignSessionId,
+        outcome: super::healthcheck::HealthCheckOutcome,
+    },
 }
 
 impl Gist for CoordinatorToUserMessage {

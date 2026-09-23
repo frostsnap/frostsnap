@@ -136,6 +136,13 @@ pub trait Env {
                     .unwrap();
                 run.extend_from_device(from, sign_ack);
             }
+            DeviceToUserMessage::HealthCheckRequest { phase } => {
+                let ack = run
+                    .device(from)
+                    .health_check_ack(*phase, &mut TestDeviceKeyGen)
+                    .unwrap();
+                run.extend_from_device(from, ack);
+            }
             DeviceToUserMessage::Restoration(restoration) => {
                 use frostsnap_core::device::restoration::ToUserRestoration::*;
                 match *restoration {

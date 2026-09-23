@@ -202,6 +202,7 @@ impl Env for TestEnv {
             CoordinatorToUserMessage::ReplenishedNonces { device_id } => {
                 self.received_nonce_replenishes.insert(device_id);
             }
+            CoordinatorToUserMessage::HealthCheck { .. } => {}
         }
     }
 
@@ -229,6 +230,13 @@ impl Env for TestEnv {
                     .sign_ack(*phase, &mut TestDeviceKeyGen)
                     .unwrap();
                 run.extend_from_device(from, sign_ack);
+            }
+            DeviceToUserMessage::HealthCheckRequest { phase } => {
+                let ack = run
+                    .device(from)
+                    .health_check_ack(*phase, &mut TestDeviceKeyGen)
+                    .unwrap();
+                run.extend_from_device(from, ack);
             }
             DeviceToUserMessage::Restoration(restoration) => {
                 use device::restoration::ToUserRestoration::*;
