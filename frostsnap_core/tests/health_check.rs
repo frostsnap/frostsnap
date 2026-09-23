@@ -97,7 +97,7 @@ fn device_ack(
     let [DeviceSend::ToUser(to_user)] = &sends[..] else {
         panic!("expected a prompt");
     };
-    let DeviceToUserMessage::HealthCheckRequest { phase } = *to_user.clone() else {
+    let DeviceToUserMessage::HealthCheckRequest { phase, .. } = *to_user.clone() else {
         panic!("expected a health check prompt");
     };
     let sends = run

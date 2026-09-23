@@ -18,6 +18,7 @@ pub enum DeviceToUserMessage {
         phase: Box<SignPhase1>,
     },
     HealthCheckRequest {
+        key_name: String,
         phase: Box<healthcheck::HealthCheckPhase1>,
     },
     VerifyAddress {

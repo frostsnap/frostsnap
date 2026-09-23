@@ -136,7 +136,7 @@ pub trait Env {
                     .unwrap();
                 run.extend_from_device(from, sign_ack);
             }
-            DeviceToUserMessage::HealthCheckRequest { phase } => {
+            DeviceToUserMessage::HealthCheckRequest { phase, .. } => {
                 let ack = run
                     .device(from)
                     .health_check_ack(*phase, &mut TestDeviceKeyGen)

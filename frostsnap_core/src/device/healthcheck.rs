@@ -102,6 +102,12 @@ pub struct HealthCheckPhase1 {
     pub session_id: SignSessionId,
 }
 
+impl HealthCheckPhase1 {
+    pub fn share_index(&self) -> ShareIndex {
+        self.request.share_index
+    }
+}
+
 impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
     pub(super) fn recv_health_check_request(
         &mut self,
@@ -136,9 +142,11 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
 
         let parties =
             health_check::health_check_parties(request.share_index, access_structure.threshold);
+        let key_name = key_data.key_name.clone();
         let session_id = request.session_id();
         Ok(vec![DeviceSend::ToUser(Box::new(
             DeviceToUserMessage::HealthCheckRequest {
+                key_name,
                 phase: Box::new(HealthCheckPhase1 {
                     request,
                     parties,

@@ -197,6 +197,9 @@ impl<'a> UserInteraction for FrostyUi<'a> {
                 Prompt::Signing { phase, rand_seed } => {
                     WidgetTree::build_signing_prompt(phase, rand_seed)
                 }
+                Prompt::HealthCheck { key_name, phase } => {
+                    WidgetTree::build_health_check_prompt(key_name, phase)
+                }
                 Prompt::ConfirmFirmwareUpgrade {
                     firmware_digest,
                     size,
@@ -308,6 +311,16 @@ impl<'a> UserInteraction for FrostyUi<'a> {
             WidgetTree::SignTestPrompt { widget, phase } => {
                 if let Some(phase_data) = phase.take_if(|_| widget.is_confirmed()) {
                     return Some(UiEvent::SigningConfirm { phase: phase_data });
+                }
+                if phase.is_none() && widget.is_finished() {
+                    self.go_to_default();
+                }
+            }
+            WidgetTree::HealthCheckPrompt { widget, phase } => {
+                if widget.is_confirmed() {
+                    if let Some(phase) = phase.take() {
+                        return Some(UiEvent::HealthCheckConfirm { phase });
+                    }
                 }
                 if phase.is_none() && widget.is_finished() {
                     self.go_to_default();

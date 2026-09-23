@@ -18,7 +18,7 @@ use frostsnap_comms::{
     ReceiveSerial, Sha256Digest, Upstream, MAGIC_BYTES_PERIOD,
 };
 use frostsnap_core::{
-    device::{DeviceToUserMessage, FrostSigner},
+    device::{healthcheck::HealthCheckPhase1, DeviceToUserMessage, FrostSigner, SignPhase1},
     device_nonces::NonceJobBatch,
     message::{self, DeviceSend},
     DeviceId,
@@ -27,7 +27,7 @@ use frostsnap_core::{Gist, Kind};
 use frostsnap_embedded::NonceAbSlot;
 use rand_core::RngCore;
 
-use crate::crypto::{AttestError, AttestPoll, EspCrypto};
+use crate::crypto::{AttestError, AttestPoll, EspCrypto, HmacPrf};
 use crate::frosty_ui::FrostyUi;
 use crate::ota::OtaPartitions;
 use crate::partitions::EspFlashPartition;
@@ -226,6 +226,44 @@ impl<'a> DeviceLoop<'a> {
             .expect("flash write fail");
         upstream_connection.send_to_coordinator([DeviceSendBody::SetName { name: new_name }]);
         true
+    }
+
+    // These two stay out of line so signing's temporaries (sighashes, sessions, the health-check
+    // transaction) aren't inlined into poll's frame, where they'd occupy it on every iteration.
+    #[inline(never)]
+    fn confirm_signing(
+        signer: &mut EspSigner<'a>,
+        ui: &mut FrostyUi<'a>,
+        outbox: &mut VecDeque<DeviceSend>,
+        share_encryption: &mut HmacPrf<'_, '_>,
+        phase: Box<SignPhase1>,
+    ) {
+        ui.set_busy_task(ui::BusyTask::Signing);
+        outbox.extend(
+            signer
+                .sign_ack(*phase, share_encryption)
+                .expect("state changed while acking sign"),
+        );
+    }
+
+    #[inline(never)]
+    fn confirm_health_check(
+        signer: &mut EspSigner<'a>,
+        ui: &mut FrostyUi<'a>,
+        outbox: &mut VecDeque<DeviceSend>,
+        share_encryption: &mut HmacPrf<'_, '_>,
+        phase: Box<HealthCheckPhase1>,
+    ) {
+        ui.set_busy_task(ui::BusyTask::Signing);
+        // A stale coordinator can offer a nonce this device already used; the check then just
+        // fails and the app re-runs it, so this must not reset the device.
+        match signer.health_check_ack(*phase, share_encryption) {
+            Ok(sends) => outbox.extend(sends),
+            Err(_) => {
+                ui.clear_busy_task();
+                ui.go_to_default();
+            }
+        }
     }
 
     #[inline(never)]
@@ -658,9 +696,13 @@ impl<'a> DeviceLoop<'a> {
                                     rand_seed,
                                 }));
                         }
-                        // No screen for this yet, and FirmwareFeatures doesn't advertise
-                        // health_check, so a coordinator never sends one.
-                        DeviceToUserMessage::HealthCheckRequest { .. } => {}
+                        DeviceToUserMessage::HealthCheckRequest { key_name, phase } => {
+                            self.ui
+                                .set_workflow(ui::Workflow::prompt(ui::Prompt::HealthCheck {
+                                    key_name,
+                                    phase,
+                                }));
+                        }
                         DeviceToUserMessage::Restoration(to_user_restoration) => {
                             use frostsnap_core::device::restoration::ToUserRestoration::*;
                             match *to_user_restoration {
@@ -756,14 +798,20 @@ impl<'a> DeviceLoop<'a> {
                     );
                     self.ui.clear_busy_task();
                 }
-                UiEvent::SigningConfirm { phase } => {
-                    self.ui.set_busy_task(ui::BusyTask::Signing);
-                    self.outbox.extend(
-                        self.signer
-                            .sign_ack(*phase, &mut crypto.share_encryption())
-                            .expect("state changed while acking sign"),
-                    );
-                }
+                UiEvent::SigningConfirm { phase } => Self::confirm_signing(
+                    &mut self.signer,
+                    self.ui,
+                    &mut self.outbox,
+                    &mut crypto.share_encryption(),
+                    phase,
+                ),
+                UiEvent::HealthCheckConfirm { phase } => Self::confirm_health_check(
+                    &mut self.signer,
+                    self.ui,
+                    &mut self.outbox,
+                    &mut crypto.share_encryption(),
+                    phase,
+                ),
                 UiEvent::BackupRecorded => {
                     self.upstream_connection
                         .send_to_coordinator([DeviceSendBody::Misc(CommsMisc::BackupRecorded)]);
