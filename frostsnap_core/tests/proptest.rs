@@ -1,5 +1,3 @@
-mod common;
-use common::*;
 use proptest::{
     array,
     prelude::*,
@@ -8,6 +6,7 @@ use proptest::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+use frostsnap_core::test_utils::*;
 use frostsnap_core::{
     bitcoin_transaction::{LocalSpk, TransactionTemplate},
     coordinator::{

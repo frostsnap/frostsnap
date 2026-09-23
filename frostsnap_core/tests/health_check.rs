@@ -1,4 +1,3 @@
-use common::{TestDeviceKeyGen, TEST_ENCRYPTION_KEY};
 use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
 use frostsnap_core::coordinator::{
     healthcheck::{HealthCheckError, HealthCheckOutcome, RequestHealthCheck},
@@ -10,6 +9,7 @@ use frostsnap_core::message::{
     health_check::{CoordinatorHealthCheck, DeviceHealthCheck, HealthCheckRequest},
     CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage,
 };
+use frostsnap_core::test_utils::{Run, TestDeviceKeyGen, TestEnv, TEST_ENCRYPTION_KEY};
 use frostsnap_core::{AccessStructureRef, ActionError, DeviceId, MessageResult};
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -19,11 +19,6 @@ use std::collections::BTreeMap;
 // Only what an honest-party proptest can't reach: misbehaving devices, forged requests, a second
 // check on a device and a cancel for a check already answered. The state-machine properties are
 // in `proptest.rs`.
-
-mod common;
-mod env;
-use crate::common::Run;
-use crate::env::TestEnv;
 
 struct Setup {
     run: Run,

@@ -6,6 +6,7 @@ pub mod erase_device;
 pub mod firmware;
 pub mod firmware_upgrade;
 pub mod genuine_check;
+pub mod health_check;
 pub mod keygen;
 pub mod nonce_replenish;
 mod serial_port;

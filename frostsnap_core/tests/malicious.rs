@@ -1,19 +1,14 @@
 //! Tests for a malicious actions. A malicious coordinator, a malicious device or both.
-use common::TEST_ENCRYPTION_KEY;
-use env::TestEnv;
 use frostsnap_core::coordinator::{BeginKeygen, CoordinatorSend};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::message::{
     keygen::DeviceKeygen, CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage,
     Keygen,
 };
+use frostsnap_core::test_utils::{Run, Send, TestEnv, TEST_ENCRYPTION_KEY};
 use frostsnap_core::WireSignTask;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
-
-use crate::common::{Run, Send};
-mod common;
-mod env;
 
 /// Models a coordinator maliciously replacing a public polynomial contribution and providing a
 /// correct share under that malicious polynomial. The device that has had their share replaced

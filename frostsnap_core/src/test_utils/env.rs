@@ -1,16 +1,17 @@
-use crate::common::{Env, Run, TestDeviceKeyGen, TEST_ENCRYPTION_KEY};
-use bitcoin::Address;
-use frostsnap_core::coordinator::restoration::RecoverShare;
-use frostsnap_core::device::{self, DeviceToUserMessage};
-use frostsnap_core::message::{self, DeviceSend, DeviceToCoordinatorMessage, EncodedSignature};
-use frostsnap_core::tweak::BitcoinBip32Path;
-use frostsnap_core::{
+use super::{Env, Run, TestDeviceKeyGen, TEST_ENCRYPTION_KEY};
+use crate::coordinator::restoration::RecoverShare;
+use crate::device::{self, DeviceToUserMessage};
+use crate::message::{self, DeviceSend, DeviceToCoordinatorMessage, EncodedSignature};
+use crate::tweak::BitcoinBip32Path;
+use crate::{
     coordinator::{
         CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage, CoordinatorToUserSigningMessage,
     },
     CheckedSignTask, DeviceId, KeyId, RestorationId, SessionHash, SignSessionId, SymmetricKey,
 };
-use rand::RngCore;
+use alloc::{boxed::Box, string::String, vec::Vec};
+use bitcoin::Address;
+use rand_core::RngCore;
 use schnorr_fun::Signature;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,8 +29,7 @@ pub struct TestEnv {
 
     // backups
     pub backups: BTreeMap<DeviceId, (String, frost_backup::ShareBackup)>,
-    pub physical_backups_entered:
-        Vec<frostsnap_core::coordinator::restoration::PhysicalBackupPhase>,
+    pub physical_backups_entered: Vec<crate::coordinator::restoration::PhysicalBackupPhase>,
 
     // nonces
     pub received_nonce_replenishes: BTreeSet<DeviceId>,
@@ -122,7 +122,7 @@ impl Env for TestEnv {
                 }
             },
             CoordinatorToUserMessage::Restoration(msg) => {
-                use frostsnap_core::coordinator::restoration::ToUserRestoration::*;
+                use crate::coordinator::restoration::ToUserRestoration::*;
                 match msg {
                     GotHeldShares {
                         held_by, shares, ..

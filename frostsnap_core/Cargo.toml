@@ -23,6 +23,7 @@ tracing = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 
 [dev-dependencies]
+frostsnap_core = { workspace = true, features = ["test-utils"] }
 rand = "0.8"
 proptest-state-machine = "0.3"
 proptest = "=1.6.0"
@@ -30,4 +31,5 @@ proptest = "=1.6.0"
 [features]
 std = ["tracing?/std", "schnorr_fun/std"]
 coordinator = ["std", "tracing", "rusqlite"]
+test-utils = ["coordinator"]
 default = ["coordinator", "serde_json"]
