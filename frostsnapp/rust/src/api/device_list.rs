@@ -159,6 +159,11 @@ impl ConnectedDevice {
         )
     }
 
+    #[frb(sync)]
+    pub fn supports_health_check(&self) -> bool {
+        self.firmware.features().health_check
+    }
+
     #[frb(ignore)]
     pub(crate) fn firmware_is_up_to_date(&self) -> bool {
         matches!(

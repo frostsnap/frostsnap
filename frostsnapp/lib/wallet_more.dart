@@ -4,6 +4,7 @@ import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/health_check.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/settings.dart';
@@ -40,9 +41,6 @@ class _WalletMoreState extends State<WalletMore> {
       top: Radius.circular(4),
       bottom: Radius.circular(24),
     ),
-  );
-  static const tileShapeSingle = RoundedRectangleBorder(
-    borderRadius: BorderRadius.all(Radius.circular(24)),
   );
 
   bool expandManage = true;
@@ -90,9 +88,7 @@ class _WalletMoreState extends State<WalletMore> {
               ListTile(
                 contentPadding: contentPadding,
                 tileColor: tileColor,
-                shape: showConsolidate || isDeveloperMode
-                    ? tileShapeTop
-                    : tileShapeSingle,
+                shape: tileShapeTop,
                 title: Text('PSBT'),
                 subtitle: Text('Sign a partially signed bitcoin transaction'),
                 leading: Icon(Icons.edit_document),
@@ -109,7 +105,7 @@ class _WalletMoreState extends State<WalletMore> {
                 ListTile(
                   contentPadding: contentPadding,
                   tileColor: tileColor,
-                  shape: isDeveloperMode ? tileShape : tileShapeEnd,
+                  shape: tileShape,
                   title: Text('Consolidate ($utxos)'),
                   subtitle: Text(
                     'Merge coins into one — this links them together on-chain',
@@ -117,6 +113,27 @@ class _WalletMoreState extends State<WalletMore> {
                   leading: Icon(Icons.merge_rounded),
                   onTap: () => ConsolidatePage.showWholeWallet(context),
                 ),
+              ListTile(
+                contentPadding: contentPadding,
+                tileColor: tileColor,
+                shape: isDeveloperMode ? tileShape : tileShapeEnd,
+                title: Text('Health check'),
+                subtitle: Text('Check that each device can still sign'),
+                leading: Icon(Icons.health_and_safety_rounded),
+                onTap: frostKey == null
+                    ? null
+                    : () async {
+                        await MaybeFullscreenDialog.show(
+                          context: context,
+                          child: superCtx.tryWrapInWalletContext(
+                            keyId: walletCtx.keyId,
+                            child: HealthCheckPage(
+                              accessStructure: frostKey.accessStructures()[0],
+                            ),
+                          ),
+                        );
+                      },
+              ),
               if (isDeveloperMode)
                 ListTile(
                   contentPadding: contentPadding,
