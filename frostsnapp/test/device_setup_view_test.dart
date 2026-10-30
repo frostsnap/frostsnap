@@ -23,6 +23,7 @@ class Session {
         state: DeviceListState(
           devices: devices,
           unlisted: const [],
+          busyPorts: const [],
           stateId: 0,
         ),
       ),

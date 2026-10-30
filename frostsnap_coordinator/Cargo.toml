@@ -12,7 +12,7 @@ frostsnap_core = { workspace = true, features = ["coordinator", "rusqlite"] }
 frostsnap_macros.workspace = true
 bincode = { workspace = true, features = ["std"] }
 tracing = { workspace = true }
-serialport = { version = "4.6", default-features = false }            # default-features = false so no libudev
+serialport = { version = "4.9", default-features = false }            # default-features = false so no libudev; 4.8+ for exclusive-lock error kinds
 rand_core.workspace = true
 rusqlite.workspace = true
 futures.workspace = true
