@@ -2,7 +2,7 @@ use super::chain_sync::ChainClient;
 use crate::persist::Persisted;
 use anyhow::{anyhow, Context, Result};
 use bdk_chain::{
-    bitcoin::{self, Amount, BlockHash, OutPoint, ScriptBuf, TxOut, Txid},
+    bitcoin::{self, BlockHash, OutPoint, ScriptBuf, TxOut, Txid},
     indexed_tx_graph::{self},
     indexer::keychain_txout::{self, KeychainTxOutIndex},
     local_chain,
@@ -484,24 +484,22 @@ impl CoordSuperWallet {
         master_appkey: MasterAppkey,
         target_addresses: impl IntoIterator<Item = bitcoin::Address>,
         feerate: f32,
-        effective_only: bool,
+        max_inputs: Option<usize>,
     ) -> i64 {
         self.lazily_initialize_key(master_appkey);
         use bdk_coin_select::{
-            Candidate, CoinSelector, Drain, FeeRate, Target, TargetFee, TargetOutputs,
-            TR_KEYSPEND_TXIN_WEIGHT,
+            Candidate, Drain, FeeRate, Target, TargetFee, TargetOutputs, TR_KEYSPEND_TXIN_WEIGHT,
+            TXOUT_BASE_WEIGHT,
         };
 
         let feerate = FeeRate::from_sat_per_vb(feerate);
         let target = Target {
             fee: TargetFee::from_feerate(feerate),
-            outputs: TargetOutputs::fund_outputs(target_addresses.into_iter().map(|addr| {
-                let txo = bitcoin::TxOut {
-                    script_pubkey: addr.script_pubkey(),
-                    value: Amount::ZERO,
-                };
-                (txo.weight().to_wu(), 0)
-            })),
+            outputs: TargetOutputs::fund_outputs(
+                target_addresses
+                    .into_iter()
+                    .map(|addr| (TXOUT_BASE_WEIGHT + addr.script_pubkey().len() as u64 * 4, 0)),
+            ),
         };
         let candidates = self
             .tx_graph
@@ -522,12 +520,7 @@ impl CoordSuperWallet {
             })
             .collect::<Vec<_>>();
 
-        let mut cs = CoinSelector::new(&candidates);
-        if effective_only {
-            cs.select_all_effective(feerate);
-        } else {
-            cs.select_all();
-        }
+        let cs = super::coin_select::select_spendable(&candidates, feerate, max_inputs);
         cs.excess(target, Drain::NONE)
     }
 

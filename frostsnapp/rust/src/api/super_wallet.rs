@@ -203,6 +203,7 @@ impl SuperWallet {
         master_appkey: MasterAppkey,
         target_addresses: Vec<RustAutoOpaque<Address>>,
         feerate: f32,
+        max_inputs: Option<u32>,
     ) -> u64 {
         let mut wallet = self.inner.lock().unwrap();
         wallet
@@ -212,7 +213,7 @@ impl SuperWallet {
                     .into_iter()
                     .map(|a| a.blocking_read().clone()),
                 feerate,
-                true,
+                max_inputs.map(|n| n as usize),
             )
             .max(0) as u64
     }
