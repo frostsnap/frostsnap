@@ -5,10 +5,14 @@ use crate::bitcoin::{
     backend::{ChainStatus, ChainStatusDetail, ChainStatusState, FilterStatus},
     wallet::{CoordSuperWallet, KeychainId},
 };
-use crate::Sink;
+use crate::{
+    persist::{Persist, Persisted},
+    Sink,
+};
 use anyhow::{anyhow, Context, Result};
 use bdk_chain::{
     bitcoin::{self},
+    rusqlite_impl::migrate_schema,
     spk_client::FullScanResponse,
     BlockId, CheckPoint, ConfirmationBlockTime,
 };
@@ -224,6 +228,8 @@ enum Message {
     SetStatusSink(Box<dyn Sink<ChainStatus>>),
     /// Start a stopped node now instead of at its next retry.
     Reconnect,
+    /// Check past filters again for the watched scripts, for a wallet that may have history.
+    Rescan,
 }
 
 /// Cheap, cloneable handle the rest of the app holds.
@@ -292,6 +298,12 @@ impl FilterClient {
     pub fn reconnect(&self) {
         let _ = self.req_sender.unbounded_send(Message::Reconnect);
     }
+
+    /// Filters already checked were checked without the new scripts, so go over them again from
+    /// the birthday.
+    pub fn find_history(&self) {
+        let _ = self.req_sender.unbounded_send(Message::Rescan);
+    }
 }
 
 /// Owns the node and event loop; run on a dedicated thread.
@@ -357,19 +369,30 @@ impl FilterHandler {
         });
         let required_peers = u32::from(self.config.required_peers);
         let mut status = FilterStatusTracker::new(0);
+        let db = super_wallet.lock().expect("must lock").db.clone();
+        let mut pending_rescan: Persisted<PendingRescan> =
+            Persisted::new(&mut *db.lock().unwrap(), network)?;
         let mut restart_delay = MIN_RESTART_DELAY;
         rt.block_on(async move {
             loop {
                 // Only blocks whose filters have been checked go into `tip`, so the wallet never
                 // records a block it hasn't looked at, and a restart resumes below the last one.
                 let (mut tip, mut watch) = snapshot(&super_wallet);
-                let seed = seed_state(&tip, self.config.birthday);
-                let headers_only = can_sync_headers_only(&tip, &watch);
+                // bip157 only rescans headers it holds, and a node holds them from where it
+                // started, so a history rescan is a node started at the birthday.
+                let mut rescan = pending_rescan.pending;
+                let seed = if rescan {
+                    ChainState::Checkpoint(self.config.birthday)
+                } else {
+                    seed_state(&tip, self.config.birthday)
+                };
+                let headers_only = !rescan && can_sync_headers_only(&tip, &watch);
                 event!(
                     Level::INFO,
                     network = network.to_string(),
                     watched_scripts = watch.scripts().count(),
                     headers_only,
+                    rescan,
                     "starting compact filter node"
                 );
                 let start_height = match &seed {
@@ -401,10 +424,10 @@ impl FilterHandler {
                 subscribe_watch_set_to_gossip(&requester, &watch, &mut gossip).await;
                 let stopped = loop {
                     tokio::select! {
-                        stopped = &mut node_handle => break stopped,
+                        stopped = &mut node_handle => break Some(stopped),
                         event = event_rx.recv() => {
                             let Some(event) = event else {
-                                break (&mut node_handle).await;
+                                break Some((&mut node_handle).await);
                             };
                             match event {
                                 Event::ChainUpdate(changes) => {
@@ -492,6 +515,10 @@ impl FilterHandler {
                                         last_active_indices: Default::default(),
                                         chain_update: Some(tip.clone()),
                                     });
+                                    if std::mem::take(&mut rescan) {
+                                        event!(Level::INFO, "finished rescanning for wallet history");
+                                        set_pending_rescan(&mut pending_rescan, &db, false);
+                                    }
                                 }
                             }
                         }
@@ -505,7 +532,7 @@ impl FilterHandler {
                                     status.peers = required_peers;
                                 }
                                 Some(_) => {}
-                                None => break (&mut node_handle).await,
+                                None => break Some((&mut node_handle).await),
                             }
                             status.emit();
                         }
@@ -520,7 +547,7 @@ impl FilterHandler {
                                 Some(warning) => {
                                     event!(Level::DEBUG, %warning, "compact filter node warning");
                                 }
-                                None => break (&mut node_handle).await,
+                                None => break Some((&mut node_handle).await),
                             }
                         }
                         tx = async {
@@ -560,6 +587,11 @@ impl FilterHandler {
                                     subscribe_watch_set_to_gossip(&requester, &watch, &mut gossip)
                                         .await;
                                 }
+                                Some(Message::Rescan) => {
+                                    set_pending_rescan(&mut pending_rescan, &db, true);
+                                    node_handle.abort();
+                                    break None;
+                                }
                                 Some(Message::SetStatusSink(sink)) => status.set_sink(sink),
                                 Some(Message::Reconnect) => {}
                                 None => {
@@ -570,6 +602,8 @@ impl FilterHandler {
                         }
                     }
                 };
+                // A rescan starts its node at once, from the wallet as it is now.
+                let Some(stopped) = stopped else { continue };
                 *self.requester.lock().unwrap() = None;
                 match stopped {
                     Ok(Ok(())) => event!(Level::WARN, "compact filter node exited"),
@@ -594,6 +628,10 @@ impl FilterHandler {
                             // The next node starts from a fresh snapshot of the wallet.
                             Some(Message::RefreshWatchSet) => {}
                             Some(Message::SetStatusSink(sink)) => status.set_sink(sink),
+                            Some(Message::Rescan) => {
+                                set_pending_rescan(&mut pending_rescan, &db, true);
+                                break;
+                            }
                             None => return,
                         },
                     }
@@ -639,6 +677,69 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default()
+}
+
+/// A history rescan asked for and not yet finished. It is stored so that a rescan cut short by
+/// closing the app starts again on the next launch.
+struct PendingRescan {
+    network: bitcoin::Network,
+    pending: bool,
+}
+
+const PENDING_RESCAN_SCHEMA: &str = "frostsnap_compact_filters";
+const PENDING_RESCAN_MIGRATIONS: &[&str] = &[
+    // Version 0 - a row is a network with a rescan pending
+    "CREATE TABLE IF NOT EXISTS fs_filter_pending_rescan (
+        network TEXT PRIMARY KEY
+    )",
+];
+
+impl Persist<rusqlite::Connection> for PendingRescan {
+    type Update = bool;
+    type LoadParams = bitcoin::Network;
+
+    fn migrate(conn: &mut rusqlite::Connection) -> Result<()> {
+        let db_tx = conn.transaction()?;
+        migrate_schema(&db_tx, PENDING_RESCAN_SCHEMA, PENDING_RESCAN_MIGRATIONS)?;
+        db_tx.commit()?;
+        Ok(())
+    }
+
+    fn load(conn: &mut rusqlite::Connection, network: Self::LoadParams) -> Result<Self> {
+        let rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM fs_filter_pending_rescan WHERE network = ?1",
+            [network.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(Self {
+            network,
+            pending: rows > 0,
+        })
+    }
+
+    fn persist_update(&self, conn: &mut rusqlite::Connection, pending: bool) -> Result<()> {
+        let statement = if pending {
+            "INSERT OR IGNORE INTO fs_filter_pending_rescan (network) VALUES (?1)"
+        } else {
+            "DELETE FROM fs_filter_pending_rescan WHERE network = ?1"
+        };
+        conn.execute(statement, [self.network.to_string()])?;
+        Ok(())
+    }
+}
+
+fn set_pending_rescan(
+    pending_rescan: &mut Persisted<PendingRescan>,
+    db: &sync::Mutex<rusqlite::Connection>,
+    pending: bool,
+) {
+    let stored = pending_rescan.mutate(&mut *db.lock().unwrap(), |state| {
+        state.pending = pending;
+        Ok(((), pending))
+    });
+    if let Err(err) = stored {
+        event!(Level::WARN, %err, pending, "could not store the pending rescan");
+    }
 }
 
 /// Snapshot the wallet's tip and match set.
@@ -827,6 +928,26 @@ mod test {
         // Skip the restart delay.
         client.reconnect();
         next_stop();
+    }
+
+    /// A rescan asked for survives the app closing, and finishing it clears it.
+    #[test]
+    fn pending_rescan_is_stored_per_network() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let load = |db: &mut rusqlite::Connection, network| {
+            Persisted::<PendingRescan>::new(db, network).unwrap()
+        };
+        let mut signet = load(&mut db, bitcoin::Network::Signet);
+        assert!(!signet.pending);
+        let db_ = sync::Mutex::new(db);
+        set_pending_rescan(&mut signet, &db_, true);
+        let mut db = db_.into_inner().unwrap();
+        assert!(load(&mut db, bitcoin::Network::Signet).pending);
+        assert!(!load(&mut db, bitcoin::Network::Regtest).pending);
+        let db_ = sync::Mutex::new(db);
+        set_pending_rescan(&mut signet, &db_, false);
+        let mut db = db_.into_inner().unwrap();
+        assert!(!load(&mut db, bitcoin::Network::Signet).pending);
     }
 
     #[test]
