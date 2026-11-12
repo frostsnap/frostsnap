@@ -184,6 +184,12 @@ impl CoordSuperWallet {
         .collect()
     }
 
+    /// Register the key's descriptors now. A chain source that takes what to watch once, when it
+    /// starts, would otherwise miss a key nothing has touched yet.
+    pub fn initialize_key(&mut self, master_appkey: MasterAppkey) {
+        self.lazily_initialize_key(master_appkey);
+    }
+
     pub(super) fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
         if self
             .tx_graph
