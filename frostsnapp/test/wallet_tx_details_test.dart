@@ -51,7 +51,7 @@ class _FakeTx implements Transaction {
   int? timestamp() => timestampSecs;
 
   @override
-  int? balanceDelta() => -10000;
+  int balanceDelta() => -10000;
 
   @override
   int? fee() => 200;
