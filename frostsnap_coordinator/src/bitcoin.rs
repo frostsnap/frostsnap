@@ -1,5 +1,6 @@
 pub mod address_input;
 pub mod address_search;
+pub mod backend;
 pub mod chain_sync;
 pub mod coin_select;
 mod conn_loop;

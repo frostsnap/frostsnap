@@ -2,6 +2,7 @@ use anyhow::{anyhow, Result};
 use bitcoin::constants::genesis_block;
 use bitcoin::Network as BitcoinNetwork;
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::backend::ChainBackend;
 use frostsnap_coordinator::bitcoin::chain_sync::{ChainClient, ElectrumConfig, SUPPORTED_NETWORKS};
 pub use frostsnap_coordinator::bitcoin::chain_sync::{
     ChainStatus, ChainStatusState, ConnectionResult,
@@ -24,7 +25,7 @@ use super::super_wallet::SuperWallet;
 pub struct Settings {
     settings: Persisted<RSettings>,
     db: Arc<Mutex<rusqlite::Connection>>,
-    chain_clients: HashMap<BitcoinNetwork, ChainClient>,
+    chain_clients: HashMap<BitcoinNetwork, ChainBackend>,
 
     #[allow(unused)]
     app_directory: PathBuf,
@@ -85,6 +86,7 @@ impl Settings {
 
             let (chain_api, conn_handler) =
                 ChainClient::new(genesis_hash, electrum_config, trusted_certificates);
+            let chain_api = ChainBackend::Electrum(chain_api);
             let super_wallet =
                 SuperWallet::load_or_new(&app_directory, network, chain_api.clone())?;
             // FIXME: the dependency relationship here is overly convoluted.
@@ -233,10 +235,12 @@ impl Settings {
         Ok(())
     }
 
+    /// The network's Electrum client, or an error if it follows the chain some other way.
     fn chain_client(&self, network: BitcoinNetwork) -> Result<&ChainClient> {
         self.chain_clients
             .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))
+            .ok_or_else(|| anyhow!("network not supported {}", network))?
+            .electrum()
     }
 
     pub fn subscribe_chain_status(
@@ -266,10 +270,7 @@ impl Settings {
             Ok(())
         })?;
 
-        let chain_api = self
-            .chain_clients
-            .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))?;
+        let chain_api = self.chain_client(network)?;
 
         chain_api.set_urls(primary, backup);
 
@@ -288,10 +289,7 @@ impl Settings {
             Ok(())
         })?;
 
-        let chain_api = self
-            .chain_clients
-            .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))?;
+        let chain_api = self.chain_client(network)?;
 
         chain_api.set_enabled(enabled);
 
@@ -300,10 +298,7 @@ impl Settings {
     }
 
     pub fn connect_to(&self, network: BitcoinNetwork, use_backup: bool) -> Result<()> {
-        let chain_api = self
-            .chain_clients
-            .get(&network)
-            .ok_or_else(|| anyhow!("network not supported {}", network))?;
+        let chain_api = self.chain_client(network)?;
 
         chain_api.connect_to(use_backup);
         Ok(())
