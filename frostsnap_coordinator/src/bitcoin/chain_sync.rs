@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, fmt::Debug, ops::Deref, sync};
 use tokio::sync::watch;
 use tracing::{event, Level};
 
+pub use super::backend::{ChainStatus, ChainStatusDetail, ChainStatusState, ElectrumStatus};
 use crate::persist::Persisted;
 use crate::settings::ElectrumEnabled;
 use crate::Sink;
@@ -484,23 +485,6 @@ impl ConnectionHandler {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct ChainStatus {
-    pub primary_url: String,
-    pub backup_url: String,
-    pub on_backup: bool,
-    pub state: ChainStatusState,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ChainStatusState {
-    /// No connection has been attempted yet
-    Idle,
-    Connecting,
-    Connected,
-    Disconnected,
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -581,6 +565,14 @@ mod test {
             Some((keychain, 900)),
             "the window must never narrow"
         );
+    }
+
+    fn electrum(status: &ChainStatus) -> &ElectrumStatus {
+        match &status.detail {
+            ChainStatusDetail::Electrum(electrum) => electrum,
+            #[allow(unreachable_patterns)]
+            other => panic!("the Electrum client reported {other:?}"),
+        }
     }
 
     struct StatusChannel(sync::Mutex<std::sync::mpsc::Sender<ChainStatus>>);
@@ -733,11 +725,11 @@ mod test {
     fn connected_to(url: &str, on_backup: bool) -> impl Fn(&ChainStatus) -> bool + '_ {
         move |s| {
             s.state == ChainStatusState::Connected
-                && s.on_backup == on_backup
+                && electrum(s).on_backup == on_backup
                 && (if on_backup {
-                    &s.backup_url
+                    &electrum(s).backup_url
                 } else {
-                    &s.primary_url
+                    &electrum(s).primary_url
                 }) == url
         }
     }
@@ -805,7 +797,7 @@ mod test {
 
         live.client.start();
         live.wait_for(Duration::from_secs(2), "Connecting to the primary", |s| {
-            s.state == ChainStatusState::Connecting && !s.on_backup
+            s.state == ChainStatusState::Connecting && !electrum(s).on_backup
         });
 
         live.client.connect_to(true);
@@ -898,7 +890,7 @@ mod test {
             after.iter().map(|s| s.state).collect::<Vec<_>>()
         );
         assert_eq!(
-            after.last().map(|s| s.backup_url.as_str()),
+            after.last().map(|s| electrum(s).backup_url.as_str()),
             Some(other_backup.as_str())
         );
     }
