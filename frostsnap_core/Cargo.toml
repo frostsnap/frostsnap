@@ -26,8 +26,12 @@ rusqlite = { workspace = true, optional = true }
 rand = "0.8"
 proptest-state-machine = "0.3"
 proptest = "=1.6.0"
+frostsnap_core = { path = ".", features = ["test-util"] }
 
 [features]
 std = ["tracing?/std", "schnorr_fun/std"]
 coordinator = ["std", "tracing", "rusqlite"]
+# The `test` module: the `Run` harness, `Env`, `TestEnv` and helpers for integration
+# tests in this crate and in downstream crates (frostsnap_nostr). Not on by default.
+test-util = ["std", "coordinator"]
 default = ["coordinator", "serde_json"]

@@ -1,7 +1,7 @@
-use common::TEST_ENCRYPTION_KEY;
 use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
 use frostsnap_core::coordinator::{signing::SigningMutation, Mutation};
 use frostsnap_core::device::KeyPurpose;
+use frostsnap_core::test::{RunSingleCoordinator as Run, TestEnv, TEST_ENCRYPTION_KEY};
 use frostsnap_core::tweak::{BitcoinBip32Path, NormalIndex};
 use frostsnap_core::EnterPhysicalId;
 use frostsnap_core::{DeviceId, MasterAppkey, WireSignTask};
@@ -11,11 +11,6 @@ use rand_chacha::ChaCha20Rng;
 use schnorr_fun::{fun::prelude::*, Schnorr};
 
 use std::collections::{BTreeMap, BTreeSet};
-
-mod common;
-mod env;
-use crate::common::Run;
-use crate::env::TestEnv;
 
 #[test]
 fn when_we_generate_a_key_we_should_be_able_to_sign_with_it_multiple_times() {
