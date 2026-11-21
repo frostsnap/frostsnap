@@ -4,13 +4,18 @@
 //! of coordinators, each with its own local devices, plus a shared message queue
 //! that carries messages between them. `run_until_finished` delivers messages
 //! in random order, cascading through `recv_device_message` / `recv_coordinator_message`
-//! until the queue drains.
+//! / `apply_keygen_message` until the queue drains.
 //!
+//! The `BroadcastInterceptor` hook lets downstream crates divert
+//! `CoordinatorSend::Broadcast` messages out of the in-memory queue (e.g. to publish
+//! them over nostr), while still using `Run` for the coordinator↔device routing.
 
 pub mod env;
 
 pub use env::TestEnv;
 
+use crate::coordinator::remote_keygen::RemoteKeygenMessage;
+use crate::coordinator::BroadcastPayload;
 use crate::device::{DevicePrf, DeviceToUserMessage, KeyPurpose};
 use crate::message::{CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage};
 use crate::MessageResult;
@@ -21,7 +26,7 @@ use crate::{
         FrostCoordinator, Mutation, StagedMutation,
     },
     device::FrostSigner,
-    DeviceId, SymmetricKey,
+    DeviceId, KeygenId, SymmetricKey,
 };
 use alloc::{
     boxed::Box,
@@ -41,6 +46,21 @@ pub const TEST_FINGERPRINT: schnorr_fun::frost::Fingerprint = schnorr_fun::frost
     max_bits_total: 6,
     tag: "test",
 };
+
+// ============================================================================
+// Outbound broadcasts — for tests that route broadcasts manually
+// ============================================================================
+
+/// A `CoordinatorSend::Broadcast` emitted by a coordinator, to be routed by
+/// the test (e.g. published over nostr). Only produced when `Run` is in
+/// manual broadcast routing mode.
+#[derive(Debug, Clone)]
+pub struct OutboundBroadcast {
+    pub coordinator_index: usize,
+    pub channel: KeygenId,
+    pub from: DeviceId,
+    pub payload: BroadcastPayload,
+}
 
 // ============================================================================
 // Send enum — shared by Run and RunSingleCoordinator
@@ -65,6 +85,12 @@ pub enum Send {
         coordinator_index: usize,
         destinations: BTreeSet<DeviceId>,
         message: CoordinatorToDeviceMessage,
+    },
+    Broadcast {
+        to: usize,
+        channel: KeygenId,
+        from: DeviceId,
+        payload: BroadcastPayload,
     },
 }
 
@@ -257,6 +283,15 @@ pub struct Run {
     pub device_owner: BTreeMap<DeviceId, usize>,
     pub message_queue: VecDeque<Send>,
     pub transcript: Vec<Send>,
+    /// When true, `CoordinatorSend::Broadcast`s from `extend_from_coordinator`
+    /// are diverted into `outbound_broadcasts` instead of being fanned out to
+    /// the in-memory `message_queue`. Tests that carry broadcasts over a real
+    /// transport (e.g. nostr) enable this and drain `outbound_broadcasts`
+    /// themselves between delivery ticks.
+    pub manual_broadcast_routing: bool,
+    /// Queue of broadcasts that need to be sent by the test. Only populated
+    /// when `manual_broadcast_routing` is true.
+    pub outbound_broadcasts: VecDeque<OutboundBroadcast>,
 }
 
 impl core::fmt::Debug for Run {
@@ -275,6 +310,8 @@ impl Clone for Run {
             device_owner: self.device_owner.clone(),
             message_queue: self.message_queue.clone(),
             transcript: self.transcript.clone(),
+            manual_broadcast_routing: self.manual_broadcast_routing,
+            outbound_broadcasts: self.outbound_broadcasts.clone(),
         }
     }
 }
@@ -293,6 +330,8 @@ impl Run {
             device_owner,
             message_queue: Default::default(),
             transcript: Default::default(),
+            manual_broadcast_routing: false,
+            outbound_broadcasts: Default::default(),
         }
     }
 
@@ -347,6 +386,38 @@ impl Run {
         Self::new(participants)
     }
 
+    /// Enable manual broadcast routing. Subsequent `CoordinatorSend::Broadcast`s
+    /// from `extend_from_coordinator` are pushed to `outbound_broadcasts`
+    /// instead of being fanned out to `message_queue`. The test is responsible
+    /// for draining `outbound_broadcasts` and carrying the payloads over its
+    /// own transport.
+    pub fn with_manual_broadcast_routing(mut self) -> Self {
+        self.manual_broadcast_routing = true;
+        self
+    }
+
+    /// Drain all pending outbound broadcasts. Only meaningful when
+    /// `manual_broadcast_routing` is enabled.
+    pub fn drain_outbound_broadcasts(&mut self) -> VecDeque<OutboundBroadcast> {
+        core::mem::take(&mut self.outbound_broadcasts)
+    }
+
+    /// Inject a keygen message that arrived out-of-band (e.g. from nostr) into
+    /// this `Run`'s coordinator at `to`, exactly as `Send::Broadcast` would.
+    /// Any `CoordinatorSend`s produced are enqueued via `extend_from_coordinator`.
+    pub fn inject_keygen_message(
+        &mut self,
+        to: usize,
+        channel: KeygenId,
+        msg: RemoteKeygenMessage,
+    ) -> MessageResult<()> {
+        let outgoing = self.participants[to]
+            .coordinator
+            .apply_keygen_message(channel, msg)?;
+        self.extend_from_coordinator(to, outgoing);
+        Ok(())
+    }
+
     pub fn all_device_ids(&self) -> Vec<DeviceId> {
         self.participants
             .iter()
@@ -359,6 +430,62 @@ impl Run {
             .iter()
             .map(|p| DeviceId(p.keypair.public_key().to_bytes()))
             .collect()
+    }
+
+    pub fn start_remote_keygen(&mut self, begin_keygen: BeginKeygen, rng: &mut impl RngCore) {
+        let coordinator_ids = self.coordinator_ids();
+
+        let all_sends: Vec<(usize, Vec<CoordinatorSend>)> = self
+            .participants
+            .iter_mut()
+            .enumerate()
+            .map(|(i, p)| {
+                let local_devices = p
+                    .devices
+                    .keys()
+                    .filter(|d| begin_keygen.devices_in_order.contains(d))
+                    .copied()
+                    .collect();
+                let sends: Vec<_> = p
+                    .coordinator
+                    .begin_remote_keygen(
+                        begin_keygen.clone(),
+                        &coordinator_ids,
+                        &local_devices,
+                        p.keypair,
+                        rng,
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                (i, sends)
+            })
+            .collect();
+
+        for (i, sends) in all_sends {
+            self.extend_from_coordinator(i, sends);
+        }
+    }
+
+    pub fn start_after_remote_keygen(
+        device_counts: &[usize],
+        threshold: u16,
+        key_name: &str,
+        purpose: KeyPurpose,
+        env: &mut impl Env,
+        rng: &mut impl RngCore,
+    ) -> Self {
+        let mut run = Self::generate_remote(device_counts, rng);
+        let begin = BeginKeygen::new(
+            run.all_device_ids(),
+            threshold,
+            key_name.to_string(),
+            purpose,
+            rng,
+        );
+        run.start_remote_keygen(begin, rng);
+        run.run_until_finished(env, rng).unwrap();
+        run
     }
 
     pub fn replenish_all_nonces(
@@ -411,6 +538,29 @@ impl Run {
                         coordinator_index: ci,
                         message,
                     });
+                }
+                CoordinatorSend::Broadcast {
+                    channel,
+                    from,
+                    payload,
+                } => {
+                    if self.manual_broadcast_routing {
+                        self.outbound_broadcasts.push_back(OutboundBroadcast {
+                            coordinator_index: ci,
+                            channel,
+                            from,
+                            payload,
+                        });
+                    } else {
+                        for j in 0..self.participants.len() {
+                            self.message_queue.push_back(Send::Broadcast {
+                                to: j,
+                                channel,
+                                from,
+                                payload: payload.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -470,6 +620,23 @@ impl Run {
                         .extend(sends.into_iter().map(|v| Send::device_send(dest, v)));
                 }
             }
+            Send::Broadcast {
+                to,
+                channel,
+                from,
+                payload,
+            } => match payload {
+                BroadcastPayload::RemoteKeygen(keygen_payload) => {
+                    let msg = RemoteKeygenMessage {
+                        from,
+                        payload: keygen_payload,
+                    };
+                    let outgoing = self.participants[to]
+                        .coordinator
+                        .apply_keygen_message(channel, msg)?;
+                    self.extend_from_coordinator(to, outgoing);
+                }
+            },
         }
         Ok(())
     }
@@ -675,6 +842,20 @@ impl RunSingleCoordinator {
         run.extend(replenish);
         run.run_until_finished(env, rng).unwrap();
         run
+    }
+
+    /// Enable manual broadcast routing on the underlying `Run`.
+    pub fn with_manual_broadcast_routing(mut self) -> Self {
+        self.0.manual_broadcast_routing = true;
+        self
+    }
+
+    pub fn inject_keygen_message(
+        &mut self,
+        channel: KeygenId,
+        msg: RemoteKeygenMessage,
+    ) -> MessageResult<()> {
+        self.0.inject_keygen_message(0, channel, msg)
     }
 
     // Delegation

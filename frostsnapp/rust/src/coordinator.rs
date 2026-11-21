@@ -431,6 +431,15 @@ impl FfiCoordinator {
                         CoordinatorSend::ToUser(msg) => {
                             ui_stack.process_to_user_message(msg);
                         }
+                        CoordinatorSend::Broadcast { channel, .. } => {
+                            // Only remote (nostr) sessions emit these and the app has no
+                            // transport for them yet.
+                            event!(
+                                Level::WARN,
+                                keygen_id = channel.to_string(),
+                                "dropping broadcast with no remote transport"
+                            );
+                        }
                     }
                 }
 
