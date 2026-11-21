@@ -2202,6 +2202,7 @@ dependencies = [
  "base64",
  "bincode",
  "bitcoin",
+ "frostsnap_coordinator",
  "frostsnap_core",
  "hex",
  "nostr-lmdb",
