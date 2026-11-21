@@ -56,6 +56,38 @@ pub struct FrostCoordinator {
     pub keygen_fingerprint: schnorr_fun::frost::Fingerprint,
 }
 
+/// The key data needed for signing: the shared key and its purpose.
+#[derive(Debug, Clone, bincode::Encode, bincode::Decode)]
+pub struct KeyContext {
+    pub app_shared_key: Xpub<SharedKey>,
+    pub purpose: KeyPurpose,
+}
+
+impl KeyContext {
+    pub fn master_appkey(&self) -> MasterAppkey {
+        MasterAppkey::from_xpub_unchecked(&self.app_shared_key)
+    }
+
+    pub fn key_id(&self) -> KeyId {
+        self.master_appkey().key_id()
+    }
+
+    pub fn access_structure_id(&self) -> AccessStructureId {
+        AccessStructureId::from_app_poly(self.app_shared_key.key.point_polynomial())
+    }
+
+    pub fn access_structure_ref(&self) -> AccessStructureRef {
+        AccessStructureRef {
+            key_id: self.key_id(),
+            access_structure_id: self.access_structure_id(),
+        }
+    }
+
+    pub fn threshold(&self) -> usize {
+        self.app_shared_key.key.threshold()
+    }
+}
+
 #[derive(Debug, Clone, bincode::Encode, bincode::Decode, PartialEq)]
 pub struct CoordFrostKey {
     pub key_id: KeyId,

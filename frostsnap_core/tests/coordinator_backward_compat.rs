@@ -442,3 +442,23 @@ fn test_all_coordinator_mutations() {
         }
     }
 }
+
+/// Pins the ids derived from a root key. Persisted keys are looked up by these, so a change here
+/// would orphan every existing wallet.
+#[test]
+fn access_structure_ref_derivation_is_pinned() {
+    let poly = vec![
+        g!(42 * G).normalize().mark_zero(),
+        g!(7 * G).normalize().mark_zero(),
+    ];
+    let shared_key = SharedKey::from_poly(poly).non_zero().unwrap();
+    let access_structure_ref = AccessStructureRef::from_root_shared_key(&shared_key);
+    assert_eq!(
+        access_structure_ref.key_id.to_string(),
+        "68c6176c7de547f2801b33fd022af0fc81f041e4d8d57395503b50de273c7534"
+    );
+    assert_eq!(
+        access_structure_ref.access_structure_id.to_string(),
+        "9ff5bbc835416ff0ebff7de7c776dcdec465086d62c726a6ac9863eb8c810a1b"
+    );
+}
