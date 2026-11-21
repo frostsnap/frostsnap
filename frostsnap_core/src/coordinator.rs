@@ -34,6 +34,7 @@ use tracing::{event, Level};
 
 mod coordinator_to_user;
 pub mod keys;
+pub mod remote_keygen;
 pub mod restoration;
 pub mod signing;
 pub use coordinator_to_user::*;
@@ -53,6 +54,7 @@ pub struct FrostCoordinator {
     active_sign_session_order: Vec<SignSessionId>,
     finished_signing_sessions: BTreeMap<SignSessionId, FinishedSignSession>,
     restoration: restoration::State,
+    remote_keygen: remote_keygen::State,
     pub keygen_fingerprint: schnorr_fun::frost::Fingerprint,
 }
 
@@ -681,6 +683,9 @@ impl FrostCoordinator {
             }
             DeviceToCoordinatorMessage::KeyGen(keygen::DeviceKeygen::Response(response)) => {
                 let keygen_id = response.keygen_id;
+                if self.is_remote_keygen_active(keygen_id) {
+                    return self.receive_device_keygen_response(from, response);
+                }
                 let (state, entry) = self.pending_keygens.take_entry(keygen_id);
 
                 match state {
@@ -767,6 +772,9 @@ impl FrostCoordinator {
                 keygen_id,
                 vrf_cert,
             }) => {
+                if self.is_remote_keygen_active(keygen_id) {
+                    return self.receive_device_keygen_certify(from, keygen_id, vrf_cert);
+                }
                 let mut outgoing = vec![];
                 let (state, entry) = self.pending_keygens.take_entry(keygen_id);
 
@@ -832,10 +840,15 @@ impl FrostCoordinator {
                     )),
                 }
             }
-            DeviceToCoordinatorMessage::KeyGen(keygen::DeviceKeygen::Ack(self::KeyGenAck {
-                keygen_id,
-                ack_session_hash,
-            })) => {
+            DeviceToCoordinatorMessage::KeyGen(keygen::DeviceKeygen::Ack(ack)) => {
+                let keygen_id = ack.keygen_id;
+                if self.is_remote_keygen_active(keygen_id) {
+                    return self.receive_device_keygen_ack(from, ack);
+                }
+                let self::KeyGenAck {
+                    keygen_id,
+                    ack_session_hash,
+                } = ack;
                 let mut outgoing = vec![];
                 let (state, entry) = self.pending_keygens.take_entry(keygen_id);
 
@@ -1099,9 +1112,13 @@ impl FrostCoordinator {
         encryption_key: SymmetricKey,
         rng: &mut impl rand_core::RngCore,
     ) -> Result<SendFinalizeKeygen, ActionError> {
+        if self.is_remote_keygen_active(keygen_id) {
+            return self.finalize_remote_keygen(keygen_id, encryption_key, rng);
+        }
         match self.pending_keygens.remove(&keygen_id) {
             Some(KeyGenState::NeedsFinalize(finalize)) => {
-                let devices = finalize.device_to_share_index.keys().copied().collect();
+                let device_to_share_index = finalize.device_to_share_index.clone();
+                let local_devices = device_to_share_index.keys().copied().collect();
                 let access_structure_ref = self.mutate_new_key(
                     finalize.pending_key_name,
                     finalize.root_shared_key,
@@ -1111,9 +1128,10 @@ impl FrostCoordinator {
                     rng,
                 );
                 Ok(SendFinalizeKeygen {
-                    devices,
+                    local_devices,
                     access_structure_ref,
                     keygen_id,
+                    device_to_share_index,
                 })
             }
             _ => Err(ActionError::StateInconsistent("no such keygen".into())),
@@ -1373,7 +1391,7 @@ impl FrostCoordinator {
         Some(access_structure)
     }
 
-    fn mutate_new_key(
+    pub(super) fn mutate_new_key(
         &mut self,
         name: String,
         root_shared_key: SharedKey,
@@ -1605,6 +1623,7 @@ impl FrostCoordinator {
     pub fn clear_tmp_data(&mut self) {
         self.pending_keygens.clear();
         self.restoration.clear_tmp_data();
+        self.remote_keygen.clear_tmp_data();
     }
 
     pub fn knows_about_share(
@@ -2032,6 +2051,7 @@ impl Gist for Mutation {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 #[must_use]
 pub enum CoordinatorSend {
@@ -2040,6 +2060,22 @@ pub enum CoordinatorSend {
         destinations: BTreeSet<DeviceId>,
     },
     ToUser(CoordinatorToUserMessage),
+    Broadcast {
+        /// Identifies which in-flight session this broadcast belongs to.
+        /// Today the only broadcast payload is a remote keygen, so this
+        /// is always a `KeygenId`. If we ever get a second broadcast
+        /// session type (e.g. a group signing protocol), this field
+        /// should be generalized to a `ChannelId` newtype that both
+        /// session kinds can be converted into.
+        channel: KeygenId,
+        from: DeviceId,
+        payload: BroadcastPayload,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum BroadcastPayload {
+    RemoteKeygen(remote_keygen::RemoteKeygenPayload),
 }
 
 pub struct NonceReplenishRequest {
@@ -2159,9 +2195,10 @@ impl IntoIterator for SendBeginKeygen {
 }
 
 pub struct SendFinalizeKeygen {
-    pub devices: Vec<DeviceId>,
+    pub local_devices: Vec<DeviceId>,
     pub access_structure_ref: AccessStructureRef,
     pub keygen_id: KeygenId,
+    pub device_to_share_index: BTreeMap<DeviceId, ShareIndex>,
 }
 
 impl IntoIterator for SendFinalizeKeygen {
@@ -2174,7 +2211,7 @@ impl IntoIterator for SendFinalizeKeygen {
                 keygen_id: self.keygen_id,
             }
             .into(),
-            destinations: self.devices.into_iter().collect(),
+            destinations: self.local_devices.into_iter().collect(),
         })
     }
 }
