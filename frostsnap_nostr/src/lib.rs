@@ -2,6 +2,7 @@ pub mod channel;
 pub mod channel_runner;
 pub mod identity;
 pub mod keygen;
+pub mod recovery;
 pub mod signing;
 
 pub use channel::{ChannelInitData, ChannelKeys, ChannelSecret, ParticipantShares};
