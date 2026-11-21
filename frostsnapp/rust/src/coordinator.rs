@@ -20,7 +20,7 @@ use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
 use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
 use frostsnap_coordinator::persist::{Persist, Persisted, TakeStaged};
-use frostsnap_coordinator::signing::SigningState;
+use frostsnap_coordinator::signing::{DispatcherCommand, SigningDispatcher, SigningState};
 use frostsnap_coordinator::verify_address::{VerifyAddressProtocol, VerifyAddressProtocolState};
 use frostsnap_coordinator::wait_for_single_device::{
     WaitForSingleDevice, WaitForSingleDeviceState,
@@ -45,6 +45,7 @@ use frostsnap_core::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::DerefMut;
 use std::str::FromStr;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -59,10 +60,14 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
+/// `signing_command_tx` goes last and nothing is taken while holding it.
 pub struct FfiCoordinator {
     usb_manager: Mutex<Option<UsbSerialManager>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
     signing_session_signals: Arc<Mutex<HashMap<KeyId, Signal>>>,
+    /// Commands for the signing dispatcher currently on the UI stack. Replaced when a new session
+    /// starts, which drops the old sender and silently tears down the old dispatcher.
+    signing_command_tx: Mutex<Option<Sender<DispatcherCommand>>>,
     thread_handle: Mutex<Option<JoinHandle<()>>>,
     ui_stack: Arc<Mutex<UiStack>>,
     pub(crate) usb_sender: UsbSender,
@@ -117,6 +122,7 @@ impl FfiCoordinator {
             thread_handle: Default::default(),
             key_event_stream: Default::default(),
             signing_session_signals: Default::default(),
+            signing_command_tx: Default::default(),
             ui_stack: Default::default(),
             firmware_upgrade_progress: Default::default(),
             device_list: Default::default(),
@@ -576,13 +582,14 @@ impl FfiCoordinator {
             }
         });
 
-        let mut ui_protocol = frostsnap_coordinator::signing::SigningDispatcher::new(
+        let (mut ui_protocol, command_tx) = SigningDispatcher::new(
             devices,
             access_structure_ref.key_id,
             session_id,
-            sink,
+            Box::new(sink),
         );
         ui_protocol.emit_state();
+        *self.signing_command_tx.lock().unwrap() = Some(command_tx);
         self.start_protocol(ui_protocol);
 
         Ok(())
@@ -599,15 +606,21 @@ impl FfiCoordinator {
         let mut db = self.db.lock().unwrap();
         let mut ui_stack = self.ui_stack.lock().unwrap();
 
-        let signing = ui_stack
-            .get_mut::<frostsnap_coordinator::signing::SigningDispatcher>()
-            .ok_or(anyhow!("somehow UI was not in KeyGen state"))?;
+        ui_stack
+            .get_mut::<SigningDispatcher>()
+            .ok_or(anyhow!("somehow UI was not in signing state"))?;
 
         let sign_req = coordinator.staged_mutate(&mut *db, |coordinator| {
             Ok(coordinator.request_device_sign(session_id, device_id, encryption_key))
         })?;
 
-        signing.send_sign_request(sign_req);
+        self.signing_command_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or(anyhow!("no signing session to send the request to"))?
+            .send(DispatcherCommand::SendSignRequest(Box::new(sign_req)))
+            .map_err(|_| anyhow!("signing session has already finished"))?;
 
         Ok(())
     }
@@ -633,12 +646,10 @@ impl FfiCoordinator {
             }
         });
 
-        let mut dispatcher =
-            frostsnap_coordinator::signing::SigningDispatcher::restore_signing_session(
-                active_sign_session,
-                sink,
-            );
+        let (mut dispatcher, command_tx) =
+            SigningDispatcher::restore_signing_session(active_sign_session, Box::new(sink));
         dispatcher.emit_state();
+        *self.signing_command_tx.lock().unwrap() = Some(command_tx);
         self.start_protocol(dispatcher);
         Ok(())
     }
@@ -1611,12 +1622,13 @@ mod test {
         let session_id = SignSessionId([2; SignSessionId::LEN]);
         let device_id = DeviceId([2; 33]);
         // Without a signing dispatcher the request gives up before it reaches `db`.
-        ffi.start_protocol(frostsnap_coordinator::signing::SigningDispatcher::new(
+        let (dispatcher, _command_tx) = frostsnap_coordinator::signing::SigningDispatcher::new(
             [device_id].into(),
             key_id,
             session_id,
-            (),
-        ));
+            Box::new(()),
+        );
+        ffi.start_protocol(dispatcher);
 
         assert_takes_coordinator_first(&ffi, move |ffi| {
             let _ = ffi.request_device_sign(device_id, session_id, SymmetricKey([3; 32]));
