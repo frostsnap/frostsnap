@@ -35,11 +35,13 @@ use tracing::{event, Level};
 mod coordinator_to_user;
 pub mod keys;
 pub mod remote_keygen;
+pub mod remote_signing;
 pub mod restoration;
 pub mod signing;
 pub use coordinator_to_user::*;
 pub use keys::BeginKeygen;
 use signing::SigningMutation;
+pub use signing::{ParticipantBinonces, ParticipantSignatureShares};
 
 pub const MIN_NONCES_BEFORE_REQUEST: u32 = NONCE_BATCH_SIZE / 2;
 
@@ -53,6 +55,7 @@ pub struct FrostCoordinator {
     active_signing_sessions: BTreeMap<SignSessionId, ActiveSignSession>,
     active_sign_session_order: Vec<SignSessionId>,
     finished_signing_sessions: BTreeMap<SignSessionId, FinishedSignSession>,
+    remote_signing: remote_signing::State,
     restoration: restoration::State,
     remote_keygen: remote_keygen::State,
     pub keygen_fingerprint: schnorr_fun::frost::Fingerprint,
@@ -347,6 +350,7 @@ impl FrostCoordinator {
                 self.keys.remove(&key_id)?;
                 self.key_order.retain(|&entry| entry != key_id);
                 self.restoration.clear_up_key_deletion(key_id);
+                self.remote_signing.clear_up_key_deletion(key_id);
                 self.active_signing_sessions
                     .retain(|_, session| session.key_id != key_id);
                 let active_signing_sessions = &self.active_signing_sessions;
@@ -448,6 +452,12 @@ impl FrostCoordinator {
                     .restoration
                     .apply_mutation_restoration(inner, self.keygen_fingerprint)
                     .map(Mutation::Restoration);
+            }
+            RemoteSigning(inner) => {
+                return self
+                    .remote_signing
+                    .apply_mutation(inner)
+                    .map(Mutation::RemoteSigning);
             }
         }
 
@@ -938,6 +948,15 @@ impl FrostCoordinator {
                     ref replenish_nonces,
                 },
             ) => {
+                if !self.active_signing_sessions.contains_key(&session_id) {
+                    return self.receive_device_signature_share(
+                        from,
+                        session_id,
+                        signature_shares,
+                        replenish_nonces.as_ref(),
+                        message_kind,
+                    );
+                }
                 let active_sign_session = self.active_signing_sessions.get(&session_id).ok_or(
                     Error::coordinator_invalid_message(
                         message_kind,
@@ -990,7 +1009,14 @@ impl FrostCoordinator {
                 }
 
                 outgoing.push(CoordinatorSend::ToUser(CoordinatorToUserMessage::Signing(
-                    CoordinatorToUserSigningMessage::GotShare { session_id, from },
+                    CoordinatorToUserSigningMessage::GotShare {
+                        session_id,
+                        from,
+                        shares: signing::ParticipantSignatureShares {
+                            share_index: *signer_index,
+                            signature_shares: signature_shares.clone(),
+                        },
+                    },
                 )));
 
                 self.mutate(Mutation::Signing(
@@ -1246,7 +1272,7 @@ impl FrostCoordinator {
             .collect();
 
         let start_sign = StartSign {
-            nonces: device_requests,
+            local_nonces: device_requests,
             group_request,
         };
 
@@ -1277,7 +1303,7 @@ impl FrostCoordinator {
 
         let nonces_for_device = *active_sign_session
             .init
-            .nonces
+            .local_nonces
             .get(&device_id)
             .expect("device must be part of the signing session");
 
@@ -1454,7 +1480,7 @@ impl FrostCoordinator {
     ) -> Result<(), DeleteShareError> {
         let signs_in_open_session = self.active_signing_sessions.values().any(|session| {
             session.access_structure_ref() == access_structure_ref
-                && session.init.nonces.contains_key(&device_id)
+                && session.init.local_nonces.contains_key(&device_id)
         });
         if signs_in_open_session {
             return Err(DeleteShareError::DeviceInActiveSignSession);
@@ -1486,7 +1512,7 @@ impl FrostCoordinator {
             .flat_map(|session| {
                 session
                     .init
-                    .nonces
+                    .local_nonces
                     .values()
                     .map(|device_nonces| device_nonces.stream_id)
             })
@@ -1623,6 +1649,7 @@ impl FrostCoordinator {
     pub fn clear_tmp_data(&mut self) {
         self.pending_keygens.clear();
         self.restoration.clear_tmp_data();
+        self.remote_signing.clear_tmp_data();
         self.remote_keygen.clear_tmp_data();
     }
 
@@ -1683,6 +1710,40 @@ pub struct SignSessionProgress {
 }
 
 impl SignSessionProgress {
+    // ========================================================================
+    // TODO(remote-keygen): nonce randomization is currently disabled here.
+    //
+    // This deterministic variant exists so that multiple coordinators in a
+    // remote-coordinated session converge on the same `CoordinatorSignSession`
+    // without having to agree on randomness out-of-band. It is a SHORT-TERM
+    // HACK — running FROST signing without per-session randomness weakens the
+    // unforgeability margin against malicious adversaries.
+    //
+    // The proper fix is to feed shared randomness (e.g. derived from the
+    // committed session id / agreed pre-commit value / VRF over the participant
+    // set) into `randomized_coordinator_sign_session` so every coordinator
+    // independently arrives at the same randomized session. Once that lands,
+    // this constructor must be deleted and all callers switched back to `new`.
+    // ========================================================================
+    /// Create without randomization - all coordinators with same inputs get same session.
+    pub fn new_deterministic<NG>(
+        frost: &Frost<sha2::Sha256, NG>,
+        app_shared_key: Xpub<SharedKey>,
+        sign_item: SignItem,
+        nonces: BTreeMap<frost::ShareIndex, frost::Nonce>,
+    ) -> Self {
+        let tweaked_key = sign_item.app_tweak.derive_xonly_key(&app_shared_key);
+        let sign_session =
+            frost.coordinator_sign_session(&tweaked_key, nonces, sign_item.schnorr_fun_message());
+
+        Self {
+            sign_item,
+            sign_session,
+            signature_shares: Default::default(),
+            app_shared_key,
+        }
+    }
+
     pub fn new<NG>(
         frost: &Frost<sha2::Sha256, NG>,
         app_shared_key: Xpub<SharedKey>,
@@ -1739,7 +1800,7 @@ impl ActiveSignSession {
     /// The nonces a signing request to `device_id` spends, or `None` if the device isn't part of
     /// this session.
     fn consume_nonces(&self, device_id: DeviceId) -> Option<SigningMutation> {
-        let nonce_segment = self.init.nonces.get(&device_id)?;
+        let nonce_segment = self.init.local_nonces.get(&device_id)?;
         Some(SigningMutation::ConsumeNonces {
             device_id,
             stream_id: nonce_segment.stream_id,
@@ -1923,14 +1984,28 @@ impl CoordAccessStructure {
 
 #[derive(Debug, Clone)]
 pub enum StartSignError {
-    UnknownKey { key_id: KeyId },
-    DeviceNotPartOfKey { device_id: DeviceId },
-    NotEnoughDevicesSelected { selected: usize, threshold: u16 },
-    CantSignInState { in_state: &'static str },
+    UnknownKey {
+        key_id: KeyId,
+    },
+    DeviceNotPartOfKey {
+        device_id: DeviceId,
+    },
+    NotEnoughDevicesSelected {
+        selected: usize,
+        threshold: u16,
+    },
+    CantSignInState {
+        in_state: &'static str,
+    },
     NotEnoughNoncesForDevice(NotEnoughNonces),
     SignTask(SignTaskError),
     NoSuchAccessStructure,
     CouldntDecryptRootKey,
+    NoSuchRemoteSignSession,
+    /// A second `offer_to_sign` for the same `(RemoteSignSessionId, DeviceId)`
+    /// arrived with different access structure or sign task than the
+    /// first. Remote sessions commit to those values at offer time.
+    ConflictingRemoteSignSession,
 }
 
 impl fmt::Display for StartSignError {
@@ -1967,6 +2042,13 @@ impl fmt::Display for StartSignError {
                 "the access structure you wanted to sign with did not exist"
             ),
             StartSignError::CouldntDecryptRootKey => write!(f, "the decryption key did not"),
+            StartSignError::NoSuchRemoteSignSession => {
+                write!(f, "no open remote sign session found with that id")
+            }
+            StartSignError::ConflictingRemoteSignSession => write!(
+                f,
+                "a remote sign session with this id was offered with different access structure or sign task"
+            ),
         }
     }
 }
@@ -1995,6 +2077,7 @@ impl fmt::Display for DeleteShareError {
 #[cfg(feature = "std")]
 impl std::error::Error for DeleteShareError {}
 
+#[allow(clippy::large_enum_variant)]
 /// Mutations to the coordinator state
 #[derive(Clone, Debug, bincode::Encode, bincode::Decode, PartialEq, Kind)]
 pub enum Mutation {
@@ -2004,6 +2087,8 @@ pub enum Mutation {
     Signing(signing::SigningMutation),
     #[delegate_kind]
     Restoration(restoration::RestorationMutation),
+    #[delegate_kind]
+    RemoteSigning(remote_signing::RemoteSigningMutation),
 }
 
 /// A mutation waiting to be persisted. `tied_to_key` is the key whose deletion prunes it, worked
@@ -2034,6 +2119,7 @@ impl Mutation {
             Mutation::Keygen(keys::KeyMutation::DeleteKey(key_id)) => *key_id,
             Mutation::Signing(inner) => inner.tied_to_key(coord)?,
             Mutation::Restoration(inner) => inner.tied_to_key()?,
+            Mutation::RemoteSigning(inner) => inner.tied_to_key(coord)?,
         })
     }
 
@@ -2146,7 +2232,11 @@ impl IntoIterator for VerifyAddress {
 
 #[derive(Debug, Clone, bincode::Encode, bincode::Decode, PartialEq)]
 pub struct StartSign {
-    pub nonces: BTreeMap<DeviceId, CoordNonceStreamState>,
+    /// Nonce stream allocations for devices whose nonces we manage locally.
+    /// Each is consumed when its sign request is sent. Remote participants'
+    /// nonces are not tracked here — they're committed into
+    /// `group_request.agg_nonces` at offer time.
+    pub local_nonces: BTreeMap<DeviceId, CoordNonceStreamState>,
     pub group_request: GroupSignReq,
 }
 

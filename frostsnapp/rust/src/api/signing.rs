@@ -78,7 +78,7 @@ impl ActiveSignSessionExt for ActiveSignSession {
         let state = SigningState {
             session_id,
             got_shares: got_shares.into_iter().collect(),
-            needed_from: session_init.nonces.keys().copied().collect(),
+            needed_from: session_init.local_nonces.keys().copied().collect(),
             finished_signatures: None,
             aborted: None,
             connected_but_need_request: Default::default(),
@@ -338,7 +338,7 @@ impl SigningSessionHandle {
             .active_signing_sessions_by_ssid()
             .get(&self.session_id)
             .ok_or_else(ended)?;
-        if !session.init.nonces.contains_key(&device_id) {
+        if !session.init.local_nonces.contains_key(&device_id) {
             return Err(anyhow!("that device is not part of this signing session"));
         }
         let sign_req = coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
