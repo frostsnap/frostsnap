@@ -2,6 +2,7 @@ pub mod channel;
 pub mod channel_runner;
 pub mod identity;
 pub mod keygen;
+pub mod signing;
 
 pub use channel::{ChannelInitData, ChannelKeys, ChannelSecret, ParticipantShares};
 pub use channel_runner::{ChannelRunner, GroupMember, NostrProfile};
@@ -10,6 +11,10 @@ pub use nostr_lmdb::NostrLMDB;
 pub use nostr_sdk::nips::nip19::ToBech32;
 pub use nostr_sdk::prelude::NostrDatabaseExt;
 pub use nostr_sdk::{Client, Keys, Metadata};
+pub use signing::{
+    ChannelClient, ChannelEvent, ChannelHandle, ChannelParticipant, ConfirmedSubsetEntry,
+    ConnectionState, ObservationKind, SigningEvent,
+};
 
 /// Owned x-only nostr public key — 32 bytes, value-typed, `Copy`. Same
 /// rationale as `EventId`: foreign opaque types confuse FRB, so we
