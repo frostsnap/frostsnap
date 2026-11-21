@@ -1,6 +1,7 @@
 pub mod channel;
 pub mod channel_runner;
 pub mod identity;
+pub mod keygen;
 
 pub use channel::{ChannelInitData, ChannelKeys, ChannelSecret, ParticipantShares};
 pub use channel_runner::{ChannelRunner, GroupMember, NostrProfile};
@@ -110,6 +111,18 @@ impl EventId {
 
     pub fn to_bytes(&self) -> [u8; 32] {
         self.0
+    }
+}
+
+impl From<EventId> for frostsnap_core::KeygenId {
+    /// A remote keygen is identified by the first half of its `StartKeygen` event
+    /// id, because the device wire carries a 16-byte `KeygenId`. Honest start
+    /// events won't collide, but an author grinding their own can make two share
+    /// a prefix in about 2^64 work, so the id isn't unique across channels.
+    fn from(id: EventId) -> Self {
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&id.0[..16]);
+        frostsnap_core::KeygenId(bytes)
     }
 }
 

@@ -2211,6 +2211,7 @@ dependencies = [
  "bdk_chain",
  "bincode",
  "bitcoin",
+ "frostsnap_coordinator",
  "frostsnap_core",
  "hex",
  "nostr-lmdb",

@@ -322,7 +322,7 @@ impl ChannelRunner {
     /// profile. `pub(crate)` so downstream crates can't accidentally
     /// reach for it — Dart-side construction always goes through
     /// [`ChannelRunner::with_identity`].
-    pub fn with_ephemeral_signing_keys(mut self, keys: Keys) -> Self {
+    pub(crate) fn with_ephemeral_signing_keys(mut self, keys: Keys) -> Self {
         let pubkey = keys.public_key().into();
         self.signing = Some(SigningConfig {
             keys,
@@ -1206,7 +1206,7 @@ pub(crate) fn extract_e_tag(event: &Event) -> Option<EventId> {
     })
 }
 
-pub fn extract_e_tags(event: &Event) -> Vec<EventId> {
+pub(crate) fn extract_e_tags(event: &Event) -> Vec<EventId> {
     event
         .tags
         .iter()

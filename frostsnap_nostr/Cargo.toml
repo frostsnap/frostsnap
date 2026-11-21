@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 frostsnap_core = { workspace = true, features = ["coordinator"] }
+frostsnap_coordinator = { workspace = true }
 nostr-sdk = { version = "0.44", features = ["nip44"] }
 nostr-lmdb = "0.44"
 thiserror = "1"
