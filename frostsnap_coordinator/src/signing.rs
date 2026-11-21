@@ -53,7 +53,12 @@ impl SigningDispatcher {
             key_id: active_sign_session.key_id,
             session_id: active_sign_session.session_id(),
             got_signatures: active_sign_session.received_from().collect(),
-            targets: active_sign_session.init.nonces.keys().cloned().collect(),
+            targets: active_sign_session
+                .init
+                .local_nonces
+                .keys()
+                .cloned()
+                .collect(),
             finished_signatures: None,
             sink: Box::new(sink),
             aborted: None,
@@ -94,7 +99,9 @@ impl UiProtocol for SigningDispatcher {
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
         if let CoordinatorToUserMessage::Signing(message) = message {
             match message {
-                CoordinatorToUserSigningMessage::GotShare { from, session_id } => {
+                CoordinatorToUserSigningMessage::GotShare {
+                    from, session_id, ..
+                } => {
                     if session_id != self.session_id {
                         return false;
                     }
