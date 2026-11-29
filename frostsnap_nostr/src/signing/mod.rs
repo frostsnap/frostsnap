@@ -48,17 +48,26 @@ pub const DEFAULT_SETTLING_WINDOW: Duration = Duration::from_millis(4000);
 pub struct ChannelClient {
     channel_keys: ChannelKeys,
     key_context: KeyContext,
+    participants: Vec<ChannelParticipant>,
     init_data: Option<crate::ChannelInitData>,
     settling_window: Duration,
 }
 
 impl ChannelClient {
-    pub fn new(key_context: KeyContext, init_data: Option<crate::ChannelInitData>) -> Self {
+    /// `participants` is the wallet's participant list as this coordinator stored it at keygen (or
+    /// recovery). Anyone who can derive the channel key can post, so only these authors may request
+    /// or offer, and only for their own share indices.
+    pub fn new(
+        key_context: KeyContext,
+        participants: Vec<ChannelParticipant>,
+        init_data: Option<crate::ChannelInitData>,
+    ) -> Self {
         let channel_keys =
             ChannelKeys::from_access_structure_id(&key_context.access_structure_id());
         Self {
             channel_keys,
             key_context,
+            participants,
             init_data,
             settling_window: DEFAULT_SETTLING_WINDOW,
         }
@@ -99,10 +108,14 @@ impl ChannelClient {
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ChannelCommand>(32);
 
         sink.send(ChannelEvent::ConnectionState(ConnectionState::Connected));
+        sink.send(ChannelEvent::ChannelState {
+            participants: self.participants.clone(),
+        });
 
         let runner_handle_for_task = runner_handle.clone();
         let key_context = self.key_context.clone();
         let settling_window = self.settling_window;
+        let participants = self.participants;
         tokio::spawn(async move {
             let mut tree = SigningEventTree::new(key_context, settling_window);
             let mut timers: HashMap<EventId, Instant> = HashMap::new();
@@ -197,6 +210,7 @@ impl ChannelClient {
                                     match process_signing_inner_event(
                                         &inner_event,
                                         &mut tree,
+                                        &participants,
                                     ) {
                                         Ok((signing_evts, timer_acts)) => {
                                             dispatch_signing_output(
@@ -257,24 +271,9 @@ impl ChannelClient {
                                 // state unperturbed on every change.
                                 sink.send(ChannelEvent::GroupMetadata { members });
                             }
-                            Some(ChannelRunnerEvent::CreationEventReceived) => {
-                                if let Some(creation_event) = runner_handle_for_task.creation_event() {
-                                    match crate::channel_runner::decode_bincode::<crate::ChannelInitData>(&creation_event) {
-                                        Ok(init_data) => {
-                                            sink.send(ChannelEvent::ChannelState {
-                                                participants: init_data
-                                                    .participants
-                                                    .iter()
-                                                    .map(ChannelParticipant::from)
-                                                    .collect(),
-                                            });
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(error = %e, "failed to decode channel init data");
-                                        }
-                                    }
-                                }
-                            }
+                            // The participant list comes from the caller, not from a creation event
+                            // that anyone with the channel key can post.
+                            Some(ChannelRunnerEvent::CreationEventReceived) => {}
                             None => break,
                         }
                     }
@@ -535,6 +534,7 @@ fn next_timer(
 fn process_signing_inner_event(
     inner_event: &Event,
     tree: &mut SigningEventTree,
+    participants: &[ChannelParticipant],
 ) -> Result<(Vec<SigningEvent>, Vec<TimerAction>), ChannelEvent> {
     let meta = EventMeta::from_event(inner_event);
 
@@ -550,7 +550,23 @@ fn process_signing_inner_event(
         err(format!("failed to decode signing message: {e}"))
     })?;
 
+    let author_share_indices = participants
+        .iter()
+        .find(|p| p.pubkey == meta.author)
+        .map(|p| &p.share_indices);
     let wire = match message {
+        SigningMessage::Request { .. } if author_share_indices.is_none() => {
+            return Err(err("sign request from a non-participant".into()));
+        }
+        SigningMessage::Offer { ref binonces }
+            if !binonces.iter().all(|b| {
+                author_share_indices.is_some_and(|indices| {
+                    indices.contains(&u32::try_from(b.share_index).expect("share index fits u32"))
+                })
+            }) =>
+        {
+            return Err(err("sign offer for a share the author doesn't hold".into()));
+        }
         SigningMessage::Request {
             sign_task,
             message,

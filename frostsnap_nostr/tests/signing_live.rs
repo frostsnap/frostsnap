@@ -18,7 +18,9 @@ use frostsnap_core::schnorr_fun::Schnorr;
 use frostsnap_core::test::{Env, Run, TEST_ENCRYPTION_KEY};
 use frostsnap_core::{SignSessionId, WireSignTask};
 use frostsnap_nostr::channel::ChannelInitData;
-use frostsnap_nostr::signing::{ChannelClient, ChannelEvent, ConfirmedSubsetEntry, SigningEvent};
+use frostsnap_nostr::signing::{
+    ChannelClient, ChannelEvent, ChannelParticipant, ConfirmedSubsetEntry, SigningEvent,
+};
 use frostsnap_nostr::EventId;
 use frostsnap_nostr::{NostrIdentity, Nsec, ToBech32};
 use nostr_relay_builder::prelude::*;
@@ -153,6 +155,118 @@ async fn round_stays_pending_with_insufficient_offers() {
     for pending in &pendings {
         assert_eq!(pending.observed.len(), 1);
         assert_eq!(pending.threshold, 2);
+    }
+}
+
+#[tokio::test]
+async fn only_participants_request_and_offer_their_own_shares() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut rng = ChaCha20Rng::seed_from_u64(11);
+    let mut env = SigningEnv::default();
+    let mut run = Run::start_after_remote_keygen(
+        &[1, 1],
+        2,
+        "outsider key",
+        KeyPurpose::Test,
+        &mut env,
+        &mut rng,
+    );
+    run.replenish_all_nonces(2, &mut env, &mut rng);
+
+    let (key_context, init_data, _key_data) = extract_key_artifacts(&run);
+    let (relay_url, _relay) = start_relay().await;
+    let (event_tx, mut event_rx) = mpsc::channel::<(usize, ChannelEvent)>(512);
+
+    // Can derive the channel key, as any past member or device holder can, but isn't a participant.
+    let outsider_keys = Keys::generate();
+    let outsider_client = Client::builder().build();
+    outsider_client.add_relay(&relay_url).await.unwrap();
+    outsider_client.connect().await;
+    let outsider = ChannelClient::new(
+        key_context.clone(),
+        init_data
+            .participants
+            .iter()
+            .map(ChannelParticipant::from)
+            .collect(),
+        None,
+    )
+    .with_settling_window(TEST_SETTLING_WINDOW)
+    .run(
+        outsider_client,
+        TaggedSink {
+            index: 2,
+            tx: event_tx.clone(),
+        },
+        identity_from_keys(&outsider_keys, "outsider"),
+    )
+    .await
+    .unwrap();
+    let sides = spawn_sides(&run, 2, &relay_url, &key_context, &init_data, event_tx).await;
+    settle_subscriptions().await;
+
+    let sign_task = WireSignTask::Test {
+        message: "outsider sign".into(),
+    };
+    let request_id = sides[0]
+        .handle
+        .send_sign_request(&sides[0].keys, sign_task.clone(), "please".into())
+        .await
+        .unwrap();
+    wait_for_request(&mut event_rx, 2, request_id).await;
+    let outsider_request = outsider
+        .send_sign_request(&outsider_keys, sign_task.clone(), "trust me".into())
+        .await
+        .unwrap();
+
+    let device_id = *run.participants[0].devices.keys().next().unwrap();
+    let ar = extract_ar(&run);
+    let offer = run.participants[0]
+        .coordinator
+        .offer_to_sign(
+            RemoteSignSessionId::new([0u8; 32]),
+            ar,
+            sign_task.clone(),
+            device_id,
+        )
+        .unwrap();
+    let outsider_offer = outsider
+        .send_sign_offer(
+            &outsider_keys,
+            request_id,
+            vec![offer.participant_binonces.clone()],
+        )
+        .await
+        .unwrap();
+    let wrong_share_offer = sides[1]
+        .handle
+        .send_sign_offer(&sides[1].keys, request_id, vec![offer.participant_binonces])
+        .await
+        .unwrap();
+
+    let forged = [outsider_request, outsider_offer, wrong_share_offer];
+    let mut rejected: BTreeSet<(usize, EventId)> = BTreeSet::new();
+    while rejected.len() < 2 * forged.len() {
+        let (i, event) = tokio::time::timeout(Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("timeout waiting for the forged events to be rejected")
+            .expect("event channel closed");
+        if i == 2 {
+            continue;
+        }
+        match event {
+            ChannelEvent::Error { event_id, .. } if forged.contains(&event_id) => {
+                rejected.insert((i, event_id));
+            }
+            ChannelEvent::Signing {
+                event: SigningEvent::Request { event_id, .. } | SigningEvent::Offer { event_id, .. },
+                ..
+            } => assert!(
+                !forged.contains(&event_id),
+                "participant {i} accepted forged event {event_id:?}"
+            ),
+            _ => {}
+        }
     }
 }
 
@@ -484,7 +598,12 @@ async fn spawn_sides(
         } else {
             None
         };
-        let channel_client = ChannelClient::new(key_context.clone(), init)
+        let participants = init_data
+            .participants
+            .iter()
+            .map(ChannelParticipant::from)
+            .collect();
+        let channel_client = ChannelClient::new(key_context.clone(), participants, init)
             .with_settling_window(TEST_SETTLING_WINDOW);
         let sink = TaggedSink {
             index: i,
