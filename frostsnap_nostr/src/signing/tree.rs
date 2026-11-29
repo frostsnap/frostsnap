@@ -5,8 +5,8 @@
 //! the Request, and the tree keeps all observed offers in
 //! `RequestState.offers`. A settling timer (driven from
 //! [`crate::signing::ChannelClient`]) fires after a quiet period following
-//! the last offer arrival; on expiry, the tree deterministically selects a
-//! subset of size `threshold` ordered by `(timestamp, event_id)`, computes
+//! the last offer arrival; on expiry, the tree deterministically selects the
+//! oldest offers by `(timestamp, event_id)` that hold `threshold` shares, computes
 //! `session_id` via `GroupSignReq::from_binonces`, and emits either
 //! [`SigningEvent::RoundConfirmed`] (locking in the subset) or, if
 //! threshold hasn't been reached, [`SigningEvent::RoundPending`] (a
@@ -49,6 +49,8 @@ struct RequestState {
     author: PublicKey,
     sign_task: WireSignTask,
     randomness: RemoteSignRandomness,
+    /// Nonces each offer must carry per share: one per item the task signs.
+    n_signatures: usize,
     /// Stored `ConfirmedSubsetEntry` because that's exactly what the
     /// `RoundConfirmed` emission needs — {event_id, author, timestamp,
     /// binonces}. Storing it in final shape saves a conversion.
@@ -56,7 +58,7 @@ struct RequestState {
     /// First-writer-wins dedup: an offer carrying a share_index already in
     /// this set is rejected without mutating state.
     seen_share_indices: BTreeSet<ShareIndex>,
-    /// Set once the settling timer expires with >= threshold offers and
+    /// Set once the settling timer expires with >= threshold shares offered and
     /// `RoundConfirmed` has been emitted. Further timer fires on a
     /// confirmed round are no-ops.
     confirmed: bool,
@@ -146,12 +148,28 @@ impl SigningEventTree {
                     message,
                     randomness,
                 } => {
+                    let n_signatures = match sign_task
+                        .clone()
+                        .check(self.key_context.master_appkey(), self.key_context.purpose)
+                    {
+                        Ok(checked) => checked.sign_items().len(),
+                        Err(e) => {
+                            events.push(SigningEvent::Rejected {
+                                event_id: meta.event_id,
+                                author: meta.author,
+                                timestamp: meta.timestamp,
+                                reason: format!("sign task doesn't fit this key: {e}"),
+                            });
+                            continue;
+                        }
+                    };
                     self.requests.insert(
                         meta.event_id,
                         RequestState {
                             author: meta.author,
                             sign_task: sign_task.clone(),
                             randomness,
+                            n_signatures,
                             offers: HashMap::new(),
                             seen_share_indices: BTreeSet::new(),
                             confirmed: false,
@@ -197,8 +215,35 @@ impl SigningEventTree {
                         continue;
                     }
 
+                    // Building the session indexes every offer's nonces by sign item, and an
+                    // empty offer would sit in the subset with no signer.
+                    if binonces.is_empty()
+                        || binonces
+                            .iter()
+                            .any(|b| b.binonces.len() != state.n_signatures)
+                    {
+                        events.push(SigningEvent::Rejected {
+                            event_id: meta.event_id,
+                            author: meta.author,
+                            timestamp: meta.timestamp,
+                            reason: "offer has the wrong number of nonces".into(),
+                        });
+                        continue;
+                    }
+
                     let new_share_indices: BTreeSet<ShareIndex> =
                         binonces.iter().map(|b| b.share_index).collect();
+                    // A repeated share would enter the devices' aggregate nonce twice but the
+                    // coordinators' sessions once, so the round could never complete.
+                    if new_share_indices.len() != binonces.len() {
+                        events.push(SigningEvent::Rejected {
+                            event_id: meta.event_id,
+                            author: meta.author,
+                            timestamp: meta.timestamp,
+                            reason: "offer repeats a share_index".into(),
+                        });
+                        continue;
+                    }
                     let collision = !state.seen_share_indices.is_disjoint(&new_share_indices);
                     if collision {
                         events.push(SigningEvent::Rejected {
@@ -368,9 +413,10 @@ impl SigningEventTree {
             return None;
         }
 
-        let observed_count = state.offers.len();
-        if observed_count < threshold {
-            // Not enough offers yet — the round is still collecting. Emit
+        // One offer can carry several shares, so count shares, not offers.
+        let observed_shares: usize = state.offers.values().map(|o| o.binonces.len()).sum();
+        if observed_shares < threshold {
+            // Not enough shares yet — the round is still collecting. Emit
             // a provisional snapshot so the UI can say "your offer is
             // likely accepted; waiting for more devices." The selector is
             // oldest-first, so any offer already in this set stays in the
@@ -429,7 +475,7 @@ impl SigningEventTree {
 }
 
 /// Deterministic subset selection: sort by `(timestamp, event_id)` ascending
-/// and take the first `threshold`.
+/// and take whole offers until they hold `threshold` shares.
 fn select_signing_subset(
     offers: &HashMap<EventId, ConfirmedSubsetEntry>,
     threshold: usize,
@@ -440,8 +486,15 @@ fn select_signing_subset(
             .cmp(&b.timestamp)
             .then_with(|| a.event_id.cmp(&b.event_id))
     });
-    sorted.truncate(threshold);
+    let mut shares = 0;
     sorted
+        .into_iter()
+        .take_while(|offer| {
+            let needed = shares < threshold;
+            shares += offer.binonces.len();
+            needed
+        })
+        .collect()
 }
 
 /// Wall-clock timestamp for locally-generated events (`RoundConfirmed`,
@@ -614,6 +667,47 @@ mod tests {
     }
 
     #[test]
+    fn malformed_offers_are_rejected() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let r = eid(1);
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+        let nonce = binonce::Nonce([Point::generator(), Point::generator()]);
+        let offers = [
+            vec![],
+            vec![ParticipantBinonces {
+                share_index: share_index(1),
+                binonces: vec![],
+            }],
+            vec![ParticipantBinonces {
+                share_index: share_index(1),
+                binonces: vec![nonce, nonce],
+            }],
+            vec![
+                ParticipantBinonces {
+                    share_index: share_index(1),
+                    binonces: vec![nonce],
+                },
+                ParticipantBinonces {
+                    share_index: share_index(1),
+                    binonces: vec![nonce],
+                },
+            ],
+        ];
+        for (i, binonces) in offers.into_iter().enumerate() {
+            let o = eid(10 + i as u8);
+            let wire = WireEvent::Offer {
+                request_id: r,
+                binonces,
+            };
+            let out = tree.ingest_wire(meta(o, pk(), 200), wire);
+            assert_eq!(event_ids(&out.0), vec![(o, "Rejected")]);
+        }
+        // The rejected offers didn't claim share index 1.
+        let out = ingest_tuple(&mut tree, offer_with(eid(20), r, pk(), 300, 1));
+        assert_eq!(event_ids(&out.0), vec![(eid(20), "Offer")]);
+    }
+
+    #[test]
     fn first_offer_emits_start_timer_and_ready() {
         let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
         let r = eid(1);
@@ -695,6 +789,32 @@ mod tests {
                 assert_eq!(subset.len(), 2);
                 assert_eq!(subset[0].event_id, eid(3));
                 assert_eq!(subset[1].event_id, eid(5));
+            }
+            other => panic!("expected RoundConfirmed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn timer_expiry_counts_shares_not_offers() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let r = eid(1);
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+        let nonce = binonce::Nonce([Point::generator(), Point::generator()]);
+        let two_shares = WireEvent::Offer {
+            request_id: r,
+            binonces: [1, 2]
+                .map(|i| ParticipantBinonces {
+                    share_index: share_index(i),
+                    binonces: vec![nonce],
+                })
+                .to_vec(),
+        };
+        let _ = tree.ingest_wire(meta(eid(2), pk(), 150), two_shares);
+        let _ = ingest_tuple(&mut tree, offer_with(eid(3), r, pk(), 200, 3));
+        match tree.timer_expired(r).unwrap() {
+            SigningEvent::RoundConfirmed { subset, .. } => {
+                assert_eq!(subset.len(), 1);
+                assert_eq!(subset[0].event_id, eid(2));
             }
             other => panic!("expected RoundConfirmed, got {other:?}"),
         }

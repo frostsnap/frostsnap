@@ -193,7 +193,7 @@ pub enum SigningEvent {
         timestamp: u64,
     },
     /// Emitted when the settling timer expires with at least `threshold`
-    /// offers observed. The subset is locked in; included participants
+    /// shares offered. The subset is locked in; included participants
     /// should sign.
     RoundConfirmed {
         request_id: EventId,
@@ -204,7 +204,7 @@ pub enum SigningEvent {
         timestamp: u64,
     },
     /// Emitted when the settling timer expires with fewer than `threshold`
-    /// offers. The round is still collecting; this is a provisional
+    /// shares offered. The round is still collecting; this is a provisional
     /// snapshot. Offers already in `observed` will almost certainly remain
     /// in the final confirmed subset (selector is oldest-first), so the
     /// UI can surface "your offer is likely accepted" to their authors.
