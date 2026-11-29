@@ -2,6 +2,7 @@ use crate::channel::ChannelKeys;
 use crate::{EventId, PublicKey};
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use frostsnap_core::AccessStructureId;
 use nostr_sdk::{
     nips::nip44::v2::{self, ConversationKey},
     pool::Output,
@@ -257,6 +258,8 @@ pub struct ChannelRunner {
     /// subchannels). [`ChannelRunner::run`] panics if neither was
     /// called — caller-bug guard, not a user-reachable path.
     signing: Option<SigningConfig>,
+    /// Set by [`ChannelRunner::with_signing_init`].
+    signing_init: Option<AccessStructureId>,
 }
 
 pub(crate) struct SigningConfig {
@@ -277,7 +280,18 @@ impl ChannelRunner {
             init_event: None,
             message_expiration: None,
             signing: None,
+            signing_init: None,
         }
+    }
+
+    /// Signing channels: the creation event carries
+    /// [`crate::ChannelInitData`] and is signed by a throwaway key. The
+    /// runner ignores creation events for any other access structure,
+    /// keeps the earliest of the rest (by `created_at`, then id) and
+    /// doesn't count the creation event's author as a member.
+    pub fn with_signing_init(mut self, access_structure_id: AccessStructureId) -> Self {
+        self.signing_init = Some(access_structure_id);
+        self
     }
 
     /// Set the inner channel creation event to publish if one doesn't already
@@ -335,7 +349,13 @@ impl ChannelRunner {
     pub async fn fetch_init_event(&self, client: &Client) -> Result<Option<Event>> {
         let channel_id_hex = self.channel_keys.channel_id_hex();
         let conversation_key = ConversationKey::new(self.channel_keys.shared_secret);
-        fetch_init_event_with_key(client, &channel_id_hex, &conversation_key).await
+        fetch_init_event_with_key(
+            client,
+            &channel_id_hex,
+            &conversation_key,
+            self.signing_init,
+        )
+        .await
     }
 
     pub async fn run(
@@ -356,6 +376,7 @@ impl ChannelRunner {
             .kind(Kind::Custom(4));
 
         let message_expiration = self.message_expiration;
+        let signing_init = self.signing_init;
         let mut startup_init_event = None;
         let mut published_init_event = None;
         if let Some(init_event) = &self.init_event {
@@ -363,6 +384,7 @@ impl ChannelRunner {
                 &client,
                 &channel_id_hex,
                 &conversation_key,
+                signing_init,
             )
             .await
             {
@@ -404,55 +426,14 @@ impl ChannelRunner {
         // runner's select loop.
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
-        // Step 1: Replay cached events from local database immediately.
-        // This ensures the UI shows historical events even without internet.
-        let mut seen_ids = HashSet::<nostr_sdk::EventId>::new();
-        let mut seen_inner_ids = HashSet::<nostr_sdk::EventId>::new();
-        if let Some(inner_event) = startup_init_event {
-            process_inner_event_once(
-                &inner_event,
-                &mut seen_inner_ids,
-                &self.state,
-                &client,
-                &profile_tx,
-                &event_tx,
-                None,
-            )
-            .await;
-        }
-        if let Some((outer_event_id, inner_event)) = published_init_event {
-            seen_ids.insert(outer_event_id);
-            process_inner_event_once(
-                &inner_event,
-                &mut seen_inner_ids,
-                &self.state,
-                &client,
-                &profile_tx,
-                &event_tx,
-                None,
-            )
-            .await;
-        }
+        // Step 1: Load cached events from the local database so the UI
+        // shows history even without internet. The runner task replays them.
         let stored_events = client.database().query(filter.clone()).await?;
         tracing::debug!(count = stored_events.len(), "loaded cached events");
-        // Oldest first so events are processed in order
-        for event in stored_events.to_vec().into_iter().rev() {
-            seen_ids.insert(event.id);
-            if let Ok(inner) = decrypt_inner_event(&event, &conversation_key) {
-                process_inner_event_once(
-                    &inner,
-                    &mut seen_inner_ids,
-                    &self.state,
-                    &client,
-                    &profile_tx,
-                    &event_tx,
-                    None,
-                )
-                .await;
-            }
-        }
 
-        // Step 2: Subscribe for live events from relays
+        // Step 2: Subscribe for live events from relays. The receiver
+        // comes first so nothing delivered in between is lost.
+        let mut notifications = client.notifications();
         let channel_sub_id: SubscriptionId = client.subscribe(filter.clone(), None).await?.val;
         let channel_keys = self.channel_keys.clone();
         let state = self.state.clone();
@@ -475,8 +456,59 @@ impl ChannelRunner {
         }
 
         let mut shutdown_rx_task = shutdown_rx.clone();
+        let (replayed_tx, replayed_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let mut notifications = client.notifications();
+            // Replay here, not in `run`: the consumer only gets
+            // `event_rx` once `run` returns, so a replay longer than the
+            // queue would block there forever. Live events wait in
+            // `notifications` until the replay is done.
+            let mut seen_ids = HashSet::<nostr_sdk::EventId>::new();
+            let mut seen_inner_ids = HashSet::<nostr_sdk::EventId>::new();
+            if let Some(inner_event) = startup_init_event {
+                process_inner_event_once(
+                    &inner_event,
+                    &mut seen_inner_ids,
+                    &state,
+                    &client,
+                    &profile_tx,
+                    &event_tx,
+                    None,
+                    signing_init,
+                )
+                .await;
+            }
+            if let Some((outer_event_id, inner_event)) = published_init_event {
+                seen_ids.insert(outer_event_id);
+                process_inner_event_once(
+                    &inner_event,
+                    &mut seen_inner_ids,
+                    &state,
+                    &client,
+                    &profile_tx,
+                    &event_tx,
+                    None,
+                    signing_init,
+                )
+                .await;
+            }
+            // Oldest first so events are processed in order
+            for event in stored_events.to_vec().into_iter().rev() {
+                seen_ids.insert(event.id);
+                if let Ok(inner) = decrypt_inner_event(&event, &conversation_key) {
+                    process_inner_event_once(
+                        &inner,
+                        &mut seen_inner_ids,
+                        &state,
+                        &client,
+                        &profile_tx,
+                        &event_tx,
+                        None,
+                        signing_init,
+                    )
+                    .await;
+                }
+            }
+            let _ = replayed_tx.send(());
 
             loop {
                 tokio::select! {
@@ -564,6 +596,7 @@ impl ChannelRunner {
                                             &profile_tx,
                                             &event_tx,
                                             Some(apply_tx),
+                                            signing_init,
                                         )
                                         .await;
                                         // `apply_rx` resolves when the
@@ -573,13 +606,19 @@ impl ChannelRunner {
                                         // `process_inner_event`). If the
                                         // consumer has been dropped we
                                         // still surface the relay outcome
-                                        // — the network succeeded.
-                                        let _ = apply_rx.await;
-                                        let _ = done.send(Ok(SendOutcome {
-                                            inner_event_id,
-                                            relay_success: output.success,
-                                            relay_failed: output.failed,
-                                        }));
+                                        // — the network succeeded. Wait
+                                        // off this loop: the consumer may
+                                        // itself be waiting on this loop
+                                        // (e.g. for a publish) before it
+                                        // gets to the ack.
+                                        tokio::spawn(async move {
+                                            let _ = apply_rx.await;
+                                            let _ = done.send(Ok(SendOutcome {
+                                                inner_event_id,
+                                                relay_success: output.success,
+                                                relay_failed: output.failed,
+                                            }));
+                                        });
                                     }
                                 }
                             }
@@ -640,6 +679,7 @@ impl ChannelRunner {
                                             &profile_tx,
                                             &event_tx,
                                             None,
+                                            signing_init,
                                         )
                                         .await;
                                     }
@@ -673,6 +713,7 @@ impl ChannelRunner {
                                     &profile_tx,
                                     &event_tx,
                                     None,
+                                    signing_init,
                                 )
                                 .await;
                             }
@@ -703,26 +744,31 @@ impl ChannelRunner {
         // profile policy, check whether the fold already reflects
         // our current profile — if not, spawn a publish. Idempotent:
         // steady state (post-own-publish echoing back into fold) is
-        // O(1) no-op.
+        // O(1) no-op. The check waits for the replay, which is where
+        // a previously published profile enters the fold.
         if let Some(desired) = signing.publish_profile.clone() {
-            let signing_pubkey = signing.pubkey;
-            let observed = handle
-                .state
-                .lock()
-                .unwrap()
-                .members
-                .get(&signing_pubkey)
-                .and_then(|slot_opt| slot_opt.as_ref())
-                .map(|slot| {
-                    let mut p = slot.profile.clone();
-                    p.pubkey = Some(signing_pubkey);
-                    p
-                });
-            if observed.as_ref() != Some(&desired) {
-                handle
-                    .clone()
-                    .spawn_publish_profile(desired, signing.keys.clone());
-            }
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                if replayed_rx.await.is_err() {
+                    return;
+                }
+                let signing_pubkey = signing.pubkey;
+                let observed = handle
+                    .state
+                    .lock()
+                    .unwrap()
+                    .members
+                    .get(&signing_pubkey)
+                    .and_then(|slot_opt| slot_opt.as_ref())
+                    .map(|slot| {
+                        let mut p = slot.profile.clone();
+                        p.pubkey = Some(signing_pubkey);
+                        p
+                    });
+                if observed.as_ref() != Some(&desired) {
+                    handle.spawn_publish_profile(desired, signing.keys.clone());
+                }
+            });
         }
 
         Ok((handle, event_rx))
@@ -991,6 +1037,7 @@ fn members_snapshot(state: &Arc<Mutex<ChannelState>>) -> Vec<GroupMember> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_inner_event_once(
     inner: &Event,
     seen_inner_ids: &mut HashSet<nostr_sdk::EventId>,
@@ -999,6 +1046,7 @@ async fn process_inner_event_once(
     profile_tx: &mpsc::Sender<(PublicKey, NostrProfile)>,
     event_tx: &mpsc::Sender<ChannelRunnerEvent>,
     ack: Option<oneshot::Sender<()>>,
+    signing_init: Option<AccessStructureId>,
 ) {
     if !seen_inner_ids.insert(inner.id) {
         // Duplicate — signal the ack anyway so a racing dispatch
@@ -1009,7 +1057,16 @@ async fn process_inner_event_once(
         }
         return;
     }
-    process_inner_event(inner, state, client, profile_tx, event_tx, ack).await;
+    process_inner_event(
+        inner,
+        state,
+        client,
+        profile_tx,
+        event_tx,
+        ack,
+        signing_init,
+    )
+    .await;
 }
 
 async fn process_inner_event(
@@ -1019,9 +1076,13 @@ async fn process_inner_event(
     profile_tx: &mpsc::Sender<(PublicKey, NostrProfile)>,
     event_tx: &mpsc::Sender<ChannelRunnerEvent>,
     ack: Option<oneshot::Sender<()>>,
+    signing_init: Option<AccessStructureId>,
 ) {
     let author: PublicKey = inner.pubkey.into();
-    let is_new_member = {
+    // A signing channel's creation event is signed by a throwaway key.
+    // Lobby creation events are signed by the host, who is a member.
+    let throwaway_author = signing_init.is_some() && inner.kind == Kind::ChannelCreation;
+    let is_new_member = !throwaway_author && {
         let mut s = state.lock().unwrap();
         if let std::collections::hash_map::Entry::Vacant(e) = s.members.entry(author) {
             e.insert(None);
@@ -1088,15 +1149,30 @@ async fn process_inner_event(
             let _ = ack.send(());
         }
     } else if inner.kind == Kind::ChannelCreation {
-        {
-            let mut s = state.lock().unwrap();
-            if s.creation_event.is_none() {
-                s.creation_event = Some(inner.clone());
+        if creation_event_matches(inner, signing_init) {
+            {
+                let mut s = state.lock().unwrap();
+                let replace = match &s.creation_event {
+                    None => true,
+                    // Lobbies keep the first one processed: its author is
+                    // the lobby leader.
+                    Some(_) if signing_init.is_none() => false,
+                    // Same rule as `fetch_init_event_with_key`, so peers
+                    // agree whatever order the events reached them in.
+                    Some(current) => {
+                        (inner.created_at, inner.id) < (current.created_at, current.id)
+                    }
+                };
+                if replace {
+                    s.creation_event = Some(inner.clone());
+                }
             }
+            let _ = event_tx
+                .send(ChannelRunnerEvent::CreationEventReceived)
+                .await;
+        } else {
+            tracing::warn!(event_id = %inner.id, "ignoring creation event for another access structure");
         }
-        let _ = event_tx
-            .send(ChannelRunnerEvent::CreationEventReceived)
-            .await;
         // `CreationEventReceived` has no `ack` field, so signal the
         // dispatch-ack (if any) right after queueing — the runner's
         // own state was updated synchronously above, and consumer-
@@ -1228,10 +1304,21 @@ pub fn decode_bincode<T: bincode::Decode<()>>(inner_event: &Event) -> Result<T> 
     Ok(val)
 }
 
+/// Whether a decrypted `ChannelCreation` event belongs to this channel.
+/// Only signing channels can check: lobby creation content isn't tied to
+/// the channel.
+fn creation_event_matches(inner: &Event, signing_init: Option<AccessStructureId>) -> bool {
+    signing_init.is_none_or(|access_structure_id| {
+        decode_bincode::<crate::ChannelInitData>(inner)
+            .is_ok_and(|init| init.access_structure_id() == access_structure_id)
+    })
+}
+
 async fn fetch_init_event_with_key(
     client: &Client,
     channel_id_hex: &str,
     conversation_key: &ConversationKey,
+    signing_init: Option<AccessStructureId>,
 ) -> Result<Option<Event>> {
     let filter = Filter::new()
         .custom_tag(
@@ -1242,15 +1329,18 @@ async fn fetch_init_event_with_key(
 
     let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
 
-    for event in events.into_iter() {
-        if let Ok(inner) = decrypt_inner_event(&event, conversation_key) {
-            if inner.kind == Kind::ChannelCreation {
-                return Ok(Some(inner));
-            }
-        }
-    }
-
-    Ok(None)
+    let mut creations = events.into_iter().filter_map(|event| {
+        decrypt_inner_event(&event, conversation_key)
+            .ok()
+            .filter(|inner| {
+                inner.kind == Kind::ChannelCreation && creation_event_matches(inner, signing_init)
+            })
+    });
+    Ok(match signing_init {
+        // Same rule as the fold in `process_inner_event`.
+        Some(_) => creations.min_by_key(|inner| (inner.created_at, inner.id)),
+        None => creations.next(),
+    })
 }
 
 fn spawn_profile_fetch(

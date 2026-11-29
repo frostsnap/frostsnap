@@ -90,7 +90,8 @@ impl ChannelClient {
         sink.send(ChannelEvent::ConnectionState(ConnectionState::Connecting));
 
         // Build channel init inner event if we have init data to publish
-        let mut runner = ChannelRunner::new(self.channel_keys.clone());
+        let mut runner = ChannelRunner::new(self.channel_keys.clone())
+            .with_signing_init(self.key_context.access_structure_id());
         if let Some(init_data) = &self.init_data {
             let init_inner = init_data.to_channel_creation_event()?;
             runner = runner.with_init_event(init_inner);
@@ -112,7 +113,32 @@ impl ChannelClient {
             participants: self.participants.clone(),
         });
 
-        let runner_handle_for_task = runner_handle.clone();
+        // Publishing waits on the runner, and the runner may be waiting
+        // for the task below to take its next event, so publishes run in
+        // their own task. One task keeps them in send order.
+        let (publish_tx, mut publish_rx) =
+            mpsc::unbounded_channel::<(Event, fn(EventId, String) -> ChannelEvent)>();
+        {
+            let runner_handle = runner_handle.clone();
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                while let Some((prepared, send_failed)) = publish_rx.recv().await {
+                    let message_id: EventId = prepared.id.into();
+                    let kind = prepared.kind;
+                    let reason = match runner_handle.publish_prepared(prepared).await {
+                        Ok(outcome) if outcome.any_relay_success() => {
+                            sink.send(ChannelEvent::MessageSent { message_id });
+                            continue;
+                        }
+                        Ok(outcome) => format!("no relay accepted: {:?}", outcome.relay_failed),
+                        Err(e) => e.to_string(),
+                    };
+                    tracing::error!(%reason, %kind, "failed to send channel message");
+                    sink.send(send_failed(message_id, reason));
+                }
+            });
+        }
+
         let key_context = self.key_context.clone();
         let settling_window = self.settling_window;
         let participants = self.participants;
@@ -126,31 +152,12 @@ impl ChannelClient {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(ChannelCommand::SendPreparedMessage(prepared)) => {
-                                let message_id: EventId = prepared.id.into();
                                 sink.send(ChannelEvent::from_inner_chat_message(
                                     &prepared, true,
                                 ));
-                                match runner_handle_for_task.publish_prepared(prepared).await {
-                                    Ok(outcome) if outcome.any_relay_success() => {
-                                        sink.send(ChannelEvent::MessageSent { message_id });
-                                    }
-                                    Ok(outcome) => {
-                                        let reason = format!(
-                                            "no relay accepted: {:?}",
-                                            outcome.relay_failed
-                                        );
-                                        tracing::error!(%reason, "no relay accepted chat message");
-                                        sink.send(ChannelEvent::MessageSendFailed {
-                                            message_id, reason,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(error = %e, "failed to send chat message");
-                                        sink.send(ChannelEvent::MessageSendFailed {
-                                            message_id, reason: e.to_string(),
-                                        });
-                                    }
-                                }
+                                let _ = publish_tx.send((prepared, |message_id, reason| {
+                                    ChannelEvent::MessageSendFailed { message_id, reason }
+                                }));
                             }
                             Some(ChannelCommand::SendPreparedReceiveAddress(prepared, payload)) => {
                                 let message_id: EventId = prepared.id.into();
@@ -163,29 +170,11 @@ impl ChannelClient {
                                     timestamp: prepared.created_at.as_secs(),
                                     pending: true,
                                     derivation_index: payload.derivation_index,
-                                    memo: payload.memo.clone(),
+                                    memo: payload.memo,
                                 });
-                                match runner_handle_for_task.publish_prepared(prepared).await {
-                                    Ok(outcome) if outcome.any_relay_success() => {
-                                        sink.send(ChannelEvent::MessageSent { message_id });
-                                    }
-                                    Ok(outcome) => {
-                                        let reason = format!(
-                                            "no relay accepted: {:?}",
-                                            outcome.relay_failed
-                                        );
-                                        tracing::error!(%reason, "no relay accepted receive-address message");
-                                        sink.send(ChannelEvent::ReceiveAddressSendFailed {
-                                            message_id, reason,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        tracing::error!(error = %e, "failed to send receive-address message");
-                                        sink.send(ChannelEvent::ReceiveAddressSendFailed {
-                                            message_id, reason: e.to_string(),
-                                        });
-                                    }
-                                }
+                                let _ = publish_tx.send((prepared, |message_id, reason| {
+                                    ChannelEvent::ReceiveAddressSendFailed { message_id, reason }
+                                }));
                             }
                             Some(ChannelCommand::NotifyTxObserved(tx)) => {
                                 handle_notify_tx_observed(&tx, &mut activity, &sink);
