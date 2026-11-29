@@ -65,7 +65,7 @@ pub enum ChannelEvent {
     TxObservation {
         txid: String,
         kind: ObservationKind,
-        /// `last_seen` for `Mempool`, `confirmation_time.time` for
+        /// `first_seen` for `Mempool`, `confirmation_time.time` for
         /// `Confirmed`. Used by Dart for chat-timeline ordering.
         timestamp: u64,
         /// Set when this tx pays to an address that was previously

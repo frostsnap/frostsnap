@@ -14,7 +14,7 @@
 //! - `Generated`: app made the nsec locally; nothing else knows the
 //!   name/pubkey mapping. We DO publish an encrypted kind 0 into
 //!   every channel this identity joins so peers see the name via
-//!   `MemberProfileUpdated`.
+//!   `MembersChange::ProfileUpdated`.
 
 use crate::channel_runner::NostrProfile;
 use crate::PublicKey;

@@ -58,8 +58,7 @@ impl ChannelSecret {
 }
 
 /// Identifier for a nostr channel — the `h` tag value that relays index for
-/// subscriptions. Distinct from `frostsnap_core::ChannelId`, which identifies
-/// a keygen/signing session *within* such a channel.
+/// subscriptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NostrChannelId(pub [u8; 32]);
 

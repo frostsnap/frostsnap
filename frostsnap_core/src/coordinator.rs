@@ -949,7 +949,8 @@ impl FrostCoordinator {
                     ref replenish_nonces,
                 },
             ) => {
-                if !self.active_signing_sessions.contains_key(&session_id) {
+                let Some(active_sign_session) = self.active_signing_sessions.get(&session_id)
+                else {
                     return self.receive_device_signature_share(
                         from,
                         session_id,
@@ -957,13 +958,7 @@ impl FrostCoordinator {
                         replenish_nonces.as_ref(),
                         message_kind,
                     );
-                }
-                let active_sign_session = self.active_signing_sessions.get(&session_id).ok_or(
-                    Error::coordinator_invalid_message(
-                        message_kind,
-                        "got signature shares for a signing session we don't have",
-                    ),
-                )?;
+                };
                 let sessions = &active_sign_session.progress;
                 let n_signatures = sessions.len();
                 let access_structure_ref = active_sign_session.access_structure_ref();
@@ -1651,7 +1646,6 @@ impl FrostCoordinator {
     pub fn clear_tmp_data(&mut self) {
         self.pending_keygens.clear();
         self.restoration.clear_tmp_data();
-        self.remote_signing.clear_tmp_data();
         self.remote_keygen.clear_tmp_data();
     }
 

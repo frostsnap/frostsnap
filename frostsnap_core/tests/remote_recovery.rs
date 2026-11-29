@@ -74,9 +74,8 @@ fn end_to_end_local_device_consolidates_share() {
     run.run_until_finished(&mut env, &mut rng).unwrap();
 
     // Compose the RecoverShare bundle: our local device's just-entered
-    // share plus two hardcoded "remote" shares (fresh DeviceIds standing
-    // in for what would be nostr_pubkey_to_device_id(peer_pubkey) in
-    // production).
+    // share plus two "remote" shares, held by the device ids their
+    // owners posted.
     let remote_device_a = run.new_device(&mut rng);
     let remote_device_b = run.new_device(&mut rng);
     let mk = |device: DeviceId, backup: &frost_backup::ShareBackup| RecoverShare {

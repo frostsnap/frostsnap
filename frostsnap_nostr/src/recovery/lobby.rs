@@ -136,14 +136,6 @@ pub struct RecoveryLobbyState {
     pub cancelled: bool,
 }
 
-/// The consumer-facing snapshot: the lobby's app fold plus the
-/// channel's member block (runner-owned; see
-/// [`ChannelInfraEvent::Members`]). One stream, one payload — names
-/// and avatars come from `members`, protocol facts from `state`.
-/// The wrapper stashes the latest member block unconditionally (no
-/// metadata gate on that slot), so profile events arriving before
-/// the creation event ride out with the first snapshot instead of
-/// being dropped.
 impl RecoveryLobbyState {
     /// The recovered wallet's pubkey -> share-index assignment,
     /// derived from the leader-verified winning subset only (the
@@ -173,6 +165,14 @@ impl RecoveryLobbyState {
     }
 }
 
+/// The consumer-facing snapshot: the lobby's app fold plus the
+/// channel's member block (runner-owned; see
+/// [`ChannelInfraEvent::Members`]). One stream, one payload — names
+/// and avatars come from `members`, protocol facts from `state`.
+/// The wrapper stashes the latest member block unconditionally (no
+/// metadata gate on that slot), so profile events arriving before
+/// the creation event ride out with the first snapshot instead of
+/// being dropped.
 #[derive(Clone, Debug)]
 pub struct RecoveryLobbySnapshot {
     pub state: RecoveryLobbyState,
@@ -291,7 +291,6 @@ impl RecoveryLobbyClient {
         init_event: Option<Event>,
         sink: impl Sink<RecoveryLobbyEvent> + Clone + Sync,
     ) -> Result<RecoveryLobbyHandle> {
-        let _is_leader = init_event.is_some();
         let mut runner = ChannelRunner::new(self.channel_keys.clone())
             .with_message_expiration(super::RECOVERY_MESSAGE_TTL)
             .with_identity(identity)?;
@@ -304,7 +303,6 @@ impl RecoveryLobbyClient {
         // `ChannelRunnerHandle` clone. Keeping shutdown_tx alive here
         // would defeat the drop-of-last-handle-clone teardown chain.
         let state_for_task = runner_handle.state_arc();
-        let channel_keys = self.channel_keys.clone();
         let fingerprint = self.fingerprint;
         tokio::spawn(async move {
             // Wrapper state — see plan §"Emission gate". Everything
@@ -353,14 +351,7 @@ impl RecoveryLobbyClient {
 
                                 // Drain buffered events into the fold.
                                 for ev in pre_gate_buffer.drain(..) {
-                                    process_event(
-                                        &ev,
-                                        &mut state,
-                                        &members,
-                                        &state_for_task,
-                                        &sink,
-                                        fingerprint,
-                                    );
+                                    process_event(&ev, &mut state, &members, &sink, fingerprint);
                                 }
                                 sink.send(snapshot(&state, &members));
                                 fold = Some(state);
@@ -384,7 +375,6 @@ impl RecoveryLobbyClient {
                                         &inner_event,
                                         state,
                                         &members,
-                                        &state_for_task,
                                         &sink,
                                         fingerprint,
                                     );
@@ -413,9 +403,6 @@ impl RecoveryLobbyClient {
                     ChannelRunnerEvent::ChatMessage { .. } => {}
                 }
             }
-            // silences unused; channel_keys was kept in case future
-            // fetch-inner-event lookups land here (mirrors keygen).
-            let _ = &channel_keys;
         });
 
         Ok(RecoveryLobbyHandle { runner_handle })
@@ -526,7 +513,6 @@ fn process_event(
     inner_event: &Event,
     state: &mut RecoveryLobbyState,
     members: &[GroupMember],
-    state_arc: &std::sync::Arc<std::sync::Mutex<crate::channel_runner::ChannelState>>,
     sink: &impl Sink<RecoveryLobbyEvent>,
     fingerprint: Fingerprint,
 ) {
@@ -540,15 +526,6 @@ fn process_event(
             return;
         }
     };
-
-    // Leader identity comes from the runner's ChannelState — plan
-    // invariant: don't duplicate it into our fold.
-    let leader: Option<PublicKey> = state_arc
-        .lock()
-        .unwrap()
-        .creation_event
-        .as_ref()
-        .map(|e| PublicKey::from(e.pubkey));
 
     match msg {
         RecoveryLobbyMessage::Presence => {
@@ -573,11 +550,7 @@ fn process_event(
             }
         }
         RecoveryLobbyMessage::Finish { share_refs } => {
-            let Some(leader) = leader else {
-                tracing::warn!(%event_id, "Finish before ChannelCreation landed; ignoring");
-                return;
-            };
-            if author != leader {
+            if author != state.leader {
                 tracing::warn!(%event_id, %author, "Finish from non-leader; ignoring");
                 return;
             }
@@ -625,11 +598,7 @@ fn process_event(
             sink.send(snapshot(state, members));
         }
         RecoveryLobbyMessage::CancelLobby => {
-            let Some(leader) = leader else {
-                tracing::warn!(%event_id, "CancelLobby before ChannelCreation; ignoring");
-                return;
-            };
-            if author != leader {
+            if author != state.leader {
                 tracing::warn!(%event_id, %author, "CancelLobby from non-leader; ignoring");
                 return;
             }

@@ -18,9 +18,8 @@
 //! alongside [`SigningEvent`]s that the outer event loop translates into
 //! `tokio::time` state.
 //!
-//! Partials and Cancels keep their DAG-orphan buffering semantics from the
-//! prior chain-based design: if a partial/cancel arrives before its
-//! request, it's stashed and replayed when the request lands.
+//! An offer, partial or cancel that arrives before its request is stashed
+//! and replayed when the request lands.
 
 use super::events::{ConfirmedSubsetEntry, SigningEvent};
 use crate::channel_runner::EventMeta;
@@ -708,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn first_offer_emits_start_timer_and_ready() {
+    fn first_offer_emits_start_timer() {
         let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
         let r = eid(1);
         let o = eid(2);

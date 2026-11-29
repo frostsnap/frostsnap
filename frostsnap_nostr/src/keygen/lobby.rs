@@ -159,7 +159,7 @@ pub struct LobbyState {
     pub key_name: Option<String>,
     pub purpose: Option<KeyPurpose>,
     pub participants: HashMap<PublicKey, ParticipantInfo>,
-    /// Set when StartKeygen is received and resolved locally (selected coordinators only).
+    /// Set when StartKeygen is received and resolved locally, whether or not we were selected.
     pub keygen: Option<ResolvedKeygen>,
     /// `true` once a `Cancelled` event has been received locally
     /// (initiator's `CancelLobby`, or a selected joiner's `Leave`
@@ -322,8 +322,8 @@ pub enum LobbyEvent {
         resolved: ResolvedKeygen,
         channel_keys: ChannelKeys,
     },
-    /// The initiator aborted the lobby with `CancelLobby`. Receivers should
-    /// drop their handles.
+    /// The initiator aborted the lobby with `CancelLobby`, or a selected
+    /// participant left after `StartKeygen`. Receivers should drop their handles.
     Cancelled,
     /// Every selected participant has published `AckKeygen` (or is the
     /// initiator, whose `StartKeygen` publication counts as the implicit
@@ -616,9 +616,7 @@ impl LobbyHandle {
     }
 
     /// Commit a device set ("Continue with N devices" in the mockup).
-    /// Re-callable — each call supersedes the prior commitment and
-    /// resets the sender's acceptance of the currently-proposed
-    /// threshold.
+    /// Re-callable — each call supersedes the prior commitment.
     pub async fn register_devices(
         &self,
         keys: &Keys,
@@ -628,10 +626,10 @@ impl LobbyHandle {
         self.send(keys, &msg, &[]).await
     }
 
-    /// Publish `StartKeygen` selecting the given coordinators. The resulting
-    /// event is echoed back to the initiator's own relay subscription, so the
-    /// initiator learns the derived subchannel `ChannelKeys` the same way
-    /// everyone else does: via a `LobbyEvent::KeygenResolved` on the sink.
+    /// Publish `StartKeygen` selecting the given coordinators. Dispatch applies
+    /// the event locally too, so the initiator learns the derived subchannel
+    /// `ChannelKeys` the same way everyone else does: via a
+    /// `LobbyEvent::KeygenResolved` on the sink.
     pub async fn start_keygen(
         &self,
         keys: &Keys,

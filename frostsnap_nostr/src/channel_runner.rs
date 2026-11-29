@@ -31,12 +31,13 @@ pub(crate) const BINCODE_CONFIG: bincode::config::Configuration<
 // Event metadata
 // =============================================================================
 
-/// The three outer-nostr-event fields that downstream decoders (e.g. the
-/// signing tree) need alongside the decoded inner payload. Extracting this
-/// once at the decode boundary avoids passing the full `nostr_sdk::Event`
-/// into layers that only care about identity, author, and time.
+/// The inner event fields that downstream decoders (e.g. the signing tree)
+/// need alongside the decoded payload. `timestamp` is the author-set
+/// `created_at`. Extracting this once at the decode boundary avoids passing
+/// the full `nostr_sdk::Event` into layers that only care about identity,
+/// author, and time.
 #[derive(Debug, Clone)]
-pub struct EventMeta {
+pub(crate) struct EventMeta {
     pub event_id: EventId,
     pub author: PublicKey,
     pub timestamp: u64,
@@ -98,7 +99,7 @@ impl NostrProfile {
 /// the precedence rule: in-channel publications win over external
 /// public kind-0 fetches once they exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProfileSource {
+pub(crate) enum ProfileSource {
     /// Decrypted from an in-channel `Kind::Metadata` event.
     InChannel,
     /// Fetched via the channel runner's `spawn_profile_fetch` path
@@ -109,7 +110,7 @@ pub enum ProfileSource {
 /// Runner-internal wrapper around a member's `NostrProfile` that
 /// carries source / ordering metadata not part of the wire profile.
 #[derive(Debug, Clone)]
-pub struct MemberSlot {
+pub(crate) struct MemberSlot {
     pub profile: NostrProfile,
     pub source: ProfileSource,
     /// Set only when `source == InChannel`: the `created_at` of the
@@ -123,7 +124,7 @@ pub struct MemberSlot {
 // =============================================================================
 
 #[derive(Debug, Default)]
-pub struct ChannelState {
+pub(crate) struct ChannelState {
     pub members: HashMap<PublicKey, Option<MemberSlot>>,
     pub creation_event: Option<Event>,
 }
@@ -231,9 +232,9 @@ enum RunnerCmd {
         inner_event: Event,
         done: oneshot::Sender<Result<SendOutcome>>,
     },
-    /// Publish without applying locally. The event will still come
-    /// through the subscription later (deduped via `seen_ids` if we
-    /// see the same outer id). Used by consumers that manage their
+    /// Publish without applying locally. The relay echo is filtered out,
+    /// so this session never applies it; it comes back only through the
+    /// cache replay on the next start. Used by consumers that manage their
     /// own optimistic local state (e.g. chat's `Pending` → `Sent`
     /// status flow, where the local insert happens synchronously in
     /// the consumer before the publish begins).
@@ -518,7 +519,7 @@ impl ChannelRunner {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx_task.changed() => {
-                        // close() (or Drop) was called on a handle —
+                        // shutdown() (or Drop) was called on a handle —
                         // exit cleanly.
                         break;
                     }
@@ -784,10 +785,8 @@ pub struct ChannelRunnerHandle {
     channel_keys: ChannelKeys,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// Signing keys snapshotted from the runner's `SigningConfig` at
-    /// spawn time. Send methods that don't take an explicit `Keys`
-    /// argument use this — supersedes the pre-plan pattern where
-    /// every FFI caller passed `nsec: String` down through
-    /// `Keys::parse(&nsec)?` on each call.
+    /// spawn time, used by send methods that don't take an explicit
+    /// `Keys`, so callers needn't parse an nsec on every send.
     signing_keys: Keys,
 }
 
@@ -863,9 +862,9 @@ impl ChannelRunnerHandle {
     }
 
     /// Dispatch signed with the runner's stashed signing keys (from
-    /// `with_identity` / `with_ephemeral_signing_keys`). The new
-    /// no-nsec-param send methods on `ChannelHandle` / lobby handles
-    /// route through this.
+    /// `with_identity` / `with_ephemeral_signing_keys`). The send methods
+    /// on `ChannelHandle` / lobby handles that take no keys route through
+    /// this.
     pub async fn dispatch_signed(&self, draft: ChannelMessageDraft) -> Result<SendOutcome> {
         self.dispatch(&self.signing_keys, draft).await
     }
@@ -943,7 +942,7 @@ impl ChannelRunnerHandle {
     /// only need to read state should use this instead of cloning the
     /// full `ChannelRunnerHandle` — a full clone drags `shutdown_tx`
     /// with it and would defeat the drop-based teardown chain.
-    pub fn state_arc(&self) -> Arc<Mutex<ChannelState>> {
+    pub(crate) fn state_arc(&self) -> Arc<Mutex<ChannelState>> {
         Arc::clone(&self.state)
     }
 

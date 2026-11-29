@@ -6,7 +6,7 @@
 //! in random order, cascading through `recv_device_message` / `recv_coordinator_message`
 //! / `apply_keygen_message` until the queue drains.
 //!
-//! The `BroadcastInterceptor` hook lets downstream crates divert
+//! Setting `Run::manual_broadcast_routing` lets downstream crates divert
 //! `CoordinatorSend::Broadcast` messages out of the in-memory queue (e.g. to publish
 //! them over nostr), while still using `Run` for the coordinator↔device routing.
 
@@ -204,7 +204,6 @@ impl Participant {
     }
 }
 
-#[allow(unused)]
 pub trait Env {
     fn user_react_to_coordinator(
         &mut self,
@@ -279,11 +278,11 @@ pub trait Env {
                     )));
                 run.extend_from_device(from, vec![response]);
             }
-            _ => {}
         }
     }
 }
 
+#[derive(Clone)]
 pub struct Run {
     pub participants: Vec<Participant>,
     pub device_owner: BTreeMap<DeviceId, usize>,
@@ -309,20 +308,6 @@ impl core::fmt::Debug for Run {
     }
 }
 
-impl Clone for Run {
-    fn clone(&self) -> Self {
-        Self {
-            participants: self.participants.clone(),
-            device_owner: self.device_owner.clone(),
-            message_queue: self.message_queue.clone(),
-            transcript: self.transcript.clone(),
-            manual_broadcast_routing: self.manual_broadcast_routing,
-            outbound_broadcasts: self.outbound_broadcasts.clone(),
-        }
-    }
-}
-
-#[allow(unused)]
 impl Run {
     pub fn new(participants: Vec<Participant>) -> Self {
         let mut device_owner = BTreeMap::new();
@@ -716,18 +701,12 @@ impl Drop for Run {
 // RunSingleCoordinator — wraps Run, exposes backward-compatible API
 // ============================================================================
 
-#[allow(unused)]
+#[derive(Clone)]
 pub struct RunSingleCoordinator(pub Run);
 
 impl core::fmt::Debug for RunSingleCoordinator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
-    }
-}
-
-impl Clone for RunSingleCoordinator {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
     }
 }
 
@@ -744,7 +723,6 @@ impl core::ops::DerefMut for RunSingleCoordinator {
     }
 }
 
-#[allow(unused)]
 impl RunSingleCoordinator {
     pub fn message_queue(&self) -> &VecDeque<Send> {
         &self.0.message_queue
@@ -934,11 +912,5 @@ impl RunSingleCoordinator {
 
     pub fn check_mutations(&mut self) {
         self.0.check_mutations()
-    }
-}
-
-impl Drop for RunSingleCoordinator {
-    fn drop(&mut self) {
-        // Run's Drop already checks mutations — idempotent, so nothing to do here.
     }
 }

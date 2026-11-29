@@ -8,7 +8,6 @@ pub mod signing;
 pub use channel::{ChannelInitData, ChannelKeys, ChannelSecret, ParticipantShares};
 pub use channel_runner::{ChannelRunner, GroupMember, NostrProfile};
 pub use identity::{NostrIdentity, Nsec};
-pub use nostr_lmdb::NostrLMDB;
 pub use nostr_sdk::nips::nip19::ToBech32;
 pub use nostr_sdk::prelude::NostrDatabaseExt;
 pub use nostr_sdk::{Client, Keys, Metadata};

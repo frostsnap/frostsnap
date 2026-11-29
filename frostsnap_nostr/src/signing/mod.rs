@@ -414,8 +414,7 @@ impl ChannelHandle {
         Ok(())
     }
 
-    /// Publish a sign offer. Every offer's reply_to is the request's event
-    /// id — the flat-CRDT protocol has no chain topology for offers.
+    /// Publish a sign offer. Every offer's reply_to is the request's event id.
     pub async fn send_sign_offer(
         &self,
         keys: &Keys,
@@ -518,9 +517,8 @@ fn next_timer(
 
 #[allow(clippy::result_large_err)]
 /// Decode a signing inner event, feed it to the tree, and return the
-/// resulting signing events + timer actions. Decode errors are returned as
-/// `ChannelEvent::Error` in the first element of the tuple (signing events
-/// are empty in that case).
+/// resulting signing events + timer actions. Decode errors come back as
+/// `Err(ChannelEvent::Error)`.
 fn process_signing_inner_event(
     inner_event: &Event,
     tree: &mut SigningEventTree,

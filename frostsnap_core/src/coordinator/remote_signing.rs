@@ -19,10 +19,6 @@ pub struct State {
 }
 
 impl State {
-    /// Tmp data used to live in a separate in-memory map. Now everything is
-    /// persisted on `RemoteSignSession`, so there's nothing to clear.
-    pub fn clear_tmp_data(&mut self) {}
-
     pub fn apply_mutation(
         &mut self,
         mutation: RemoteSigningMutation,
@@ -126,9 +122,8 @@ pub enum RemoteSigningMutation {
         active: ActiveSignSession,
     },
     /// Device returned its signature share. Status `Used` →
-    /// `Completed { sign_session_id, shares }`, and the reserved local_nonces are
-    /// advanced in the nonce cache (they've been exposed to the device and
-    /// must not be reused).
+    /// `Completed { sign_session_id, shares }`. The nonces were already consumed by the
+    /// `ConsumeNonces` emitted when the sign request was built.
     CompleteSigning {
         id: RemoteSignSessionId,
         device_id: DeviceId,
@@ -162,8 +157,8 @@ impl RemoteSigningMutation {
     }
 }
 
-/// Identifier for a remote signing session, derived by hashing the reserved
-/// binonces.
+/// Identifier for a remote signing session, chosen by the caller (for example the id of the
+/// sign request it answers).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RemoteSignSessionId(pub [u8; 32]);
 

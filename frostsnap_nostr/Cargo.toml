@@ -7,13 +7,8 @@ edition = "2021"
 frostsnap_core = { workspace = true, features = ["coordinator"] }
 frostsnap_coordinator = { workspace = true }
 nostr-sdk = { version = "0.44", features = ["nip44"] }
-nostr-lmdb = "0.44"
-thiserror = "1"
-tokio = { version = "1", features = ["sync", "signal", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-rusqlite = { workspace = true }
-bdk_chain = { version = "0.23", features = ["rusqlite"] }
 sha2 = { workspace = true }
 hex = "0.4"
 anyhow = "1"
@@ -24,7 +19,7 @@ bincode = { workspace = true }
 rand_core = { workspace = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full", "rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { workspace = true }
 nostr-relay-builder = "0.44"
 rand_chacha = { workspace = true }

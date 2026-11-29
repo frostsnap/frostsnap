@@ -4,7 +4,7 @@
 //!
 //! The fold engine is `RecoveringAccessStructure` in
 //! [`super::restoration`]; construct one via
-//! `RecoveringAccessStructure::new(shares, threshold_hint)` and, once
+//! `RecoveringAccessStructure::new(shares, starting_threshold, fingerprint)` and, once
 //! `.shared_key.is_some()`, hand it to
 //! [`super::FrostCoordinator::finalize_remote_recovery`] to persist.
 //!

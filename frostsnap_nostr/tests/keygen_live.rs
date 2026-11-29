@@ -189,7 +189,6 @@ async fn run_keygen_test(
     // Start keygen (initiator = participant 0). Wallet name + purpose
     // were baked into the creation event; threshold lives only in
     // StartKeygen now.
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let selected_coordinators: Vec<SelectedCoordinator> = selected_participants
         .iter()
         .map(|&i| SelectedCoordinator {
@@ -380,9 +379,7 @@ async fn host_sees_self_on_open() {
 }
 
 /// Full lobby lifecycle: presence on join → register moves to Ready →
-/// host proposes threshold → participant accepts → all accepted. Then
-/// exercise host kick of a third joiner, participant leave, and host
-/// cancel.
+/// participant leave → host cancel.
 #[tokio::test]
 async fn lobby_full_lifecycle() {
     let _ = tracing_subscriber::fmt::try_init();
