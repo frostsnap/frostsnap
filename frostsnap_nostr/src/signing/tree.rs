@@ -26,7 +26,9 @@ use super::events::{ConfirmedSubsetEntry, SigningEvent};
 use crate::channel_runner::EventMeta;
 use crate::{EventId, PublicKey};
 use frostsnap_core::{
-    coordinator::{KeyContext, ParticipantBinonces, ParticipantSignatureShares},
+    coordinator::{
+        KeyContext, ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness,
+    },
     message::GroupSignReq,
     schnorr_fun::frost::ShareIndex,
     WireSignTask,
@@ -46,6 +48,7 @@ pub(crate) struct SigningEventTree {
 struct RequestState {
     author: PublicKey,
     sign_task: WireSignTask,
+    randomness: RemoteSignRandomness,
     /// Stored `ConfirmedSubsetEntry` because that's exactly what the
     /// `RoundConfirmed` emission needs — {event_id, author, timestamp,
     /// binonces}. Storing it in final shape saves a conversion.
@@ -71,6 +74,7 @@ pub(crate) enum WireEvent {
     Request {
         sign_task: WireSignTask,
         message: String,
+        randomness: RemoteSignRandomness,
     },
     Offer {
         request_id: EventId,
@@ -137,12 +141,17 @@ impl SigningEventTree {
 
         while let Some((meta, wire)) = queue.pop_front() {
             match wire {
-                WireEvent::Request { sign_task, message } => {
+                WireEvent::Request {
+                    sign_task,
+                    message,
+                    randomness,
+                } => {
                     self.requests.insert(
                         meta.event_id,
                         RequestState {
                             author: meta.author,
                             sign_task: sign_task.clone(),
+                            randomness,
                             offers: HashMap::new(),
                             seen_share_indices: BTreeSet::new(),
                             confirmed: false,
@@ -297,6 +306,7 @@ impl SigningEventTree {
                         state.sign_task.clone(),
                         self.key_context.access_structure_id(),
                         &resolved_binonces,
+                        &state.randomness,
                     )
                     .session_id();
 
@@ -387,6 +397,7 @@ impl SigningEventTree {
             state.sign_task.clone(),
             access_structure_id,
             &selected_binonces,
+            &state.randomness,
         )
         .session_id();
 
@@ -396,6 +407,7 @@ impl SigningEventTree {
             subset,
             session_id,
             sign_task: state.sign_task.clone(),
+            randomness: state.randomness,
             timestamp: now_seconds(),
         })
     }
@@ -514,6 +526,7 @@ mod tests {
             WireEvent::Request {
                 sign_task: test_task(),
                 message: "r".into(),
+                randomness: RemoteSignRandomness([0u8; 32]),
             },
         )
     }

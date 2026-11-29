@@ -1,5 +1,5 @@
 use frostsnap_core::coordinator::remote_signing::RemoteSignSessionId;
-use frostsnap_core::coordinator::signing::ParticipantSignatureShares;
+use frostsnap_core::coordinator::signing::{ParticipantSignatureShares, RemoteSignRandomness};
 use frostsnap_core::coordinator::{CoordinatorToUserMessage, CoordinatorToUserSigningMessage};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::test::{Env, Run, RunSingleCoordinator, TestEnv, TEST_ENCRYPTION_KEY};
@@ -79,6 +79,7 @@ fn two_coordinator_remote_signing() {
         message: "remote signing test".into(),
     };
 
+    let randomness = RemoteSignRandomness::random(&mut rng);
     let mut all_binonces = vec![];
     for i in 0..2 {
         let device_id = *run.participants[i].devices.keys().next().unwrap();
@@ -102,6 +103,7 @@ fn two_coordinator_remote_signing() {
                 nonce_reservation_id,
                 device_id,
                 &all_binonces,
+                &randomness,
                 TEST_ENCRYPTION_KEY,
             )
             .unwrap();
@@ -110,12 +112,32 @@ fn two_coordinator_remote_signing() {
 
     run.run_until_finished(&mut env, &mut rng).unwrap();
 
-    let session_id = frostsnap_core::message::GroupSignReq::from_binonces(
+    let group_request = frostsnap_core::message::GroupSignReq::from_binonces(
         sign_task.clone(),
         access_structure_ref.access_structure_id,
         &all_binonces,
-    )
-    .session_id();
+        &randomness,
+    );
+    let session_id = group_request.session_id();
+    // The devices signed against a blinded nonce; the shares verifying below shows the
+    // coordinators' sessions carry the same blinding.
+    assert_ne!(
+        group_request.agg_nonces[0],
+        schnorr_fun::binonce::Nonce::aggregate(all_binonces.iter().map(|b| b.binonces[0])),
+        "the devices' aggregate nonce must be blinded"
+    );
+    // Coordinators may hold the binonces in any order.
+    let reversed: Vec<_> = all_binonces.iter().rev().cloned().collect();
+    assert_eq!(
+        frostsnap_core::message::GroupSignReq::from_binonces(
+            sign_task.clone(),
+            access_structure_ref.access_structure_id,
+            &reversed,
+            &randomness,
+        )
+        .session_id(),
+        session_id
+    );
 
     // Each coordinator emitted GotShare → env collected shares from each
     let shares_0 = &env.shares[&(0, session_id)];
@@ -134,16 +156,19 @@ fn two_coordinator_remote_signing() {
         purpose: KeyPurpose::Test,
     };
 
-    for shares in &all_shares {
-        assert!(
-            frostsnap_core::coordinator::remote_signing::verify_signature_shares(
-                &sign_task,
-                &signing_key,
-                &all_binonces,
-                shares,
-            ),
-            "each participant's shares should verify independently"
-        );
+    for binonces in [&all_binonces, &reversed] {
+        for shares in &all_shares {
+            assert!(
+                frostsnap_core::coordinator::remote_signing::verify_signature_shares(
+                    &sign_task,
+                    &signing_key,
+                    binonces,
+                    &randomness,
+                    shares,
+                ),
+                "each participant's shares should verify independently"
+            );
+        }
     }
 
     let all_shares_refs: Vec<_> = all_shares.iter().collect();
@@ -151,6 +176,7 @@ fn two_coordinator_remote_signing() {
         sign_task.clone(),
         &signing_key,
         &all_binonces,
+        &randomness,
         &all_shares_refs,
     )
     .unwrap();
@@ -254,7 +280,13 @@ fn deleting_the_key_keeps_nonces_exposed_to_devices_consumed() {
         .collect();
     for &device in &devices {
         run.coordinator
-            .sign_with_nonce_reservation(id, device, &all_binonces, TEST_ENCRYPTION_KEY)
+            .sign_with_nonce_reservation(
+                id,
+                device,
+                &all_binonces,
+                &RemoteSignRandomness([0u8; 32]),
+                TEST_ENCRYPTION_KEY,
+            )
             .unwrap();
     }
     // The requests exist, so the devices may sign with these nonces even if nothing else happens.

@@ -6,7 +6,9 @@
 //! and verify the final Schnorr signature.
 
 use frostsnap_coordinator::Sink;
-use frostsnap_core::coordinator::signing::{ParticipantSignatureShares, RemoteSignSessionId};
+use frostsnap_core::coordinator::signing::{
+    ParticipantSignatureShares, RemoteSignRandomness, RemoteSignSessionId,
+};
 use frostsnap_core::coordinator::{
     remote_signing, CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage,
     CoordinatorToUserSigningMessage,
@@ -320,6 +322,7 @@ async fn run_signing_test(device_counts: &[usize], threshold: u16, seed: u64) {
                 nonce_reservation_id,
                 device_id,
                 &binonces_for_signing,
+                &confirmed.randomness,
                 TEST_ENCRYPTION_KEY,
             )
             .unwrap();
@@ -356,6 +359,7 @@ async fn run_signing_test(device_counts: &[usize], threshold: u16, seed: u64) {
         confirmed.sign_task.clone(),
         &key_context,
         &binonces_for_signing,
+        &confirmed.randomness,
         &all_shares_refs,
     )
     .unwrap();
@@ -532,6 +536,7 @@ struct ConfirmedView {
     session_id: SignSessionId,
     subset: Vec<ConfirmedSubsetEntry>,
     sign_task: WireSignTask,
+    randomness: RemoteSignRandomness,
 }
 
 async fn wait_for_round_confirmed(
@@ -552,6 +557,7 @@ async fn wait_for_round_confirmed(
                     subset,
                     session_id,
                     sign_task,
+                    randomness,
                     ..
                 },
             ..
@@ -562,6 +568,7 @@ async fn wait_for_round_confirmed(
                     session_id,
                     subset,
                     sign_task,
+                    randomness,
                 });
             }
         }

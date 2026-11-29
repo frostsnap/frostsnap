@@ -42,7 +42,7 @@ pub mod signing;
 pub use coordinator_to_user::*;
 pub use keys::BeginKeygen;
 use signing::SigningMutation;
-pub use signing::{ParticipantBinonces, ParticipantSignatureShares};
+pub use signing::{ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness};
 
 pub const MIN_NONCES_BEFORE_REQUEST: u32 = NONCE_BATCH_SIZE / 2;
 
@@ -1711,40 +1711,6 @@ pub struct SignSessionProgress {
 }
 
 impl SignSessionProgress {
-    // ========================================================================
-    // TODO(remote-keygen): nonce randomization is currently disabled here.
-    //
-    // This deterministic variant exists so that multiple coordinators in a
-    // remote-coordinated session converge on the same `CoordinatorSignSession`
-    // without having to agree on randomness out-of-band. It is a SHORT-TERM
-    // HACK — running FROST signing without per-session randomness weakens the
-    // unforgeability margin against malicious adversaries.
-    //
-    // The proper fix is to feed shared randomness (e.g. derived from the
-    // committed session id / agreed pre-commit value / VRF over the participant
-    // set) into `randomized_coordinator_sign_session` so every coordinator
-    // independently arrives at the same randomized session. Once that lands,
-    // this constructor must be deleted and all callers switched back to `new`.
-    // ========================================================================
-    /// Create without randomization - all coordinators with same inputs get same session.
-    pub fn new_deterministic<NG>(
-        frost: &Frost<sha2::Sha256, NG>,
-        app_shared_key: Xpub<SharedKey>,
-        sign_item: SignItem,
-        nonces: BTreeMap<frost::ShareIndex, frost::Nonce>,
-    ) -> Self {
-        let tweaked_key = sign_item.app_tweak.derive_xonly_key(&app_shared_key);
-        let sign_session =
-            frost.coordinator_sign_session(&tweaked_key, nonces, sign_item.schnorr_fun_message());
-
-        Self {
-            sign_item,
-            sign_session,
-            signature_shares: Default::default(),
-            app_shared_key,
-        }
-    }
-
     pub fn new<NG>(
         frost: &Frost<sha2::Sha256, NG>,
         app_shared_key: Xpub<SharedKey>,

@@ -353,6 +353,7 @@ impl FrostCoordinator {
     pub fn can_sign_with_nonce_reservation(
         &self,
         all_binonces: &[ParticipantBinonces],
+        randomness: &RemoteSignRandomness,
         id: RemoteSignSessionId,
         device_id: DeviceId,
     ) -> bool {
@@ -387,6 +388,7 @@ impl FrostCoordinator {
                     session.sign_task.clone(),
                     session.access_structure_ref.access_structure_id,
                     all_binonces,
+                    randomness,
                 );
                 group_request.session_id() == *sign_session_id
             }
@@ -404,6 +406,7 @@ impl FrostCoordinator {
         id: RemoteSignSessionId,
         device_id: DeviceId,
         all_binonces: &[ParticipantBinonces],
+        randomness: &RemoteSignRandomness,
         encryption_key: SymmetricKey,
     ) -> Result<RequestDeviceSign, StartSignError> {
         let remote_session = self
@@ -447,14 +450,19 @@ impl FrostCoordinator {
             remote_session.sign_task.clone(),
             access_structure_id,
             all_binonces,
+            randomness,
         );
         let session_id = group_request.session_id();
 
         let local_nonces_for_device = match &remote_session.status {
             RemoteSignStatus::Open => {
-                let sessions =
-                    build_sign_sessions(&remote_session.sign_task, &signing_key, all_binonces)
-                        .map_err(StartSignError::SignTask)?;
+                let sessions = build_sign_sessions(
+                    &remote_session.sign_task,
+                    &signing_key,
+                    all_binonces,
+                    randomness,
+                )
+                .map_err(StartSignError::SignTask)?;
                 let local_nonces = BTreeMap::from([(device_id, remote_session.nonce_state)]);
                 let active = ActiveSignSession {
                     progress: sessions,
@@ -736,6 +744,7 @@ fn build_sign_sessions(
     sign_task: &crate::WireSignTask,
     signing_key: &super::KeyContext,
     all_binonces: &[ParticipantBinonces],
+    randomness: &RemoteSignRandomness,
 ) -> Result<Vec<SignSessionProgress>, crate::sign_task::SignTaskError> {
     let checked_sign_task = sign_task
         .clone()
@@ -752,11 +761,12 @@ fn build_sign_sessions(
                 .map(|p| (p.share_index, p.binonces[i]))
                 .collect();
 
-            SignSessionProgress::new_deterministic(
+            SignSessionProgress::new(
                 &frost,
                 signing_key.app_shared_key.clone(),
                 sign_item.clone(),
                 indexed_local_nonces,
+                &mut randomness.rng_for(all_binonces, i),
             )
         })
         .collect())
@@ -766,9 +776,10 @@ pub fn verify_signature_shares(
     sign_task: &crate::WireSignTask,
     signing_key: &super::KeyContext,
     all_binonces: &[ParticipantBinonces],
+    randomness: &RemoteSignRandomness,
     shares: &ParticipantSignatureShares,
 ) -> bool {
-    let sessions = match build_sign_sessions(sign_task, signing_key, all_binonces) {
+    let sessions = match build_sign_sessions(sign_task, signing_key, all_binonces, randomness) {
         Ok(s) => s,
         Err(_) => return false,
     };
@@ -798,9 +809,10 @@ pub fn combine_signatures(
     sign_task: crate::WireSignTask,
     signing_key: &super::KeyContext,
     all_binonces: &[ParticipantBinonces],
+    randomness: &RemoteSignRandomness,
     all_shares: &[&ParticipantSignatureShares],
 ) -> Result<Vec<EncodedSignature>, CombineSignatureError> {
-    let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces)
+    let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces, randomness)
         .map_err(CombineSignatureError::SignTask)?;
     let n_signatures = sessions.len();
 
