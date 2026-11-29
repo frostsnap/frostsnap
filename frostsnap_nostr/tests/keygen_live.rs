@@ -504,12 +504,11 @@ async fn lobby_full_lifecycle() {
     );
 }
 
-/// Spin up an n-participant lobby on a fresh MockRelay, register everyone's
-/// devices, and have the host (index 0) publish StartKeygen with all
-/// participants selected. Returns the relay handle (held to keep it alive),
-/// per-participant clients, lobby handles + nostr keys, the event receiver,
-/// and the StartKeygen event id (resolved from the host's `KeygenResolved`).
-async fn setup_post_start_keygen(
+/// Spin up an n-participant lobby on a fresh MockRelay and register everyone's
+/// devices. Returns the relay handle (held to keep it alive), per-participant
+/// clients, lobby handles + nostr keys, the event receiver, and the host's
+/// selection of every participant.
+async fn setup_registered_lobby(
     n: usize,
     seed: u64,
 ) -> (
@@ -518,7 +517,7 @@ async fn setup_post_start_keygen(
     Vec<LobbyHandle>,
     Vec<Keys>,
     mpsc::Receiver<(usize, TestEvent)>,
-    EventId,
+    Vec<SelectedCoordinator>,
 ) {
     let _ = tracing_subscriber::fmt::try_init();
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
@@ -591,24 +590,46 @@ async fn setup_post_start_keygen(
     })
     .await;
 
-    // Host publishes StartKeygen including everyone.
     let selected: Vec<SelectedCoordinator> = (0..n)
         .map(|i| SelectedCoordinator {
             register_event_id: register_event_ids[i],
             pubkey: nostr_keys[i].public_key().into(),
         })
         .collect();
+    (
+        relay,
+        clients,
+        lobby_handles,
+        nostr_keys,
+        event_rx,
+        selected,
+    )
+}
+
+/// [`setup_registered_lobby`], then the host (index 0) publishes StartKeygen
+/// with all participants selected. Returns the StartKeygen event id (resolved
+/// from the host's `KeygenResolved`) in place of the selection.
+async fn setup_post_start_keygen(
+    n: usize,
+    seed: u64,
+) -> (
+    MockRelay,
+    Vec<Client>,
+    Vec<LobbyHandle>,
+    Vec<Keys>,
+    mpsc::Receiver<(usize, TestEvent)>,
+    EventId,
+) {
+    let (relay, clients, lobby_handles, nostr_keys, mut event_rx, selected) =
+        setup_registered_lobby(n, seed).await;
     lobby_handles[0]
         .start_keygen(&nostr_keys[0], &selected, n.min(2) as u16)
         .await
         .unwrap();
 
     // Wait for *every* selected participant's `KeygenResolved` before
-    // returning. If we returned as soon as the host saw it, the joiner
-    // might still be processing the StartKeygen event when the test
-    // calls `ack_keygen` next, and their own ack would echo back into a
-    // `lobby.keygen == None` state and get rejected as "AckKeygen
-    // before StartKeygen".
+    // returning, so each test starts from a lobby where everyone has
+    // resolved the same keygen.
     let start_event_id = wait_for_keygen_resolved_all(&mut event_rx, n).await;
 
     (
@@ -782,6 +803,38 @@ async fn ack_with_wrong_etag_ignored() {
                 .contains(&PublicKey::from(nostr_keys[0].public_key())),
             "participant {i}'s acked set should contain the host",
         );
+    }
+}
+
+#[tokio::test]
+async fn start_with_unmeetable_threshold_ignored() {
+    let n = 2;
+    let (_relay, _clients, lobby_handles, nostr_keys, mut event_rx, selected) =
+        setup_registered_lobby(n, 19).await;
+
+    for threshold in [0, n as u16 + 1] {
+        lobby_handles[0]
+            .start_keygen(&nostr_keys[0], &selected, threshold)
+            .await
+            .unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, event_rx.recv()).await {
+            Ok(Some((i, TestEvent::Lobby(LobbyEvent::LobbyChanged(snapshot))))) => {
+                assert!(
+                    snapshot.state.keygen.is_none(),
+                    "participant {i} resolved a keygen whose threshold can't be met",
+                );
+            }
+            Ok(Some((_, TestEvent::Lobby(LobbyEvent::KeygenResolved { .. })))) => {
+                panic!("KeygenResolved fired for a threshold that can't be met")
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => break,
+        }
     }
 }
 

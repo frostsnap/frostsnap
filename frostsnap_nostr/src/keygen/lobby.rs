@@ -733,10 +733,44 @@ async fn process_event(
         KeygenLobbyMessage::Register { devices } => {
             lobby.process_register(author, event_id, devices);
             sink.send(snapshot(lobby, members));
+            // A start that arrived before this Register was held back; retry it now. If the
+            // host retried while we waited, take the earliest so we agree with everyone else.
+            if lobby.keygen.is_none() {
+                let held_start = events_by_id
+                    .values()
+                    .filter(|event| {
+                        extract_e_tags(event).contains(&event_id)
+                            && matches!(
+                                decode_bincode(event),
+                                Ok(KeygenLobbyMessage::StartKeygen { .. })
+                            )
+                    })
+                    .min_by_key(|event| (event.created_at, event.id))
+                    .cloned();
+                if let Some(start) = held_start {
+                    Box::pin(process_event(
+                        &start,
+                        lobby,
+                        members,
+                        events_by_id,
+                        sink,
+                        client,
+                        channel_keys,
+                        local_nostr_keys,
+                    ))
+                    .await;
+                }
+            }
         }
         KeygenLobbyMessage::StartKeygen { invites, threshold } => {
             if !is_initiator {
                 tracing::warn!(event_id = %event_id, author = %author, "StartKeygen from non-initiator, ignoring");
+                return;
+            }
+            // The first start wins. A host can retry a start that a relay stored without
+            // confirming, and taking the retry would drop the acks already given.
+            if lobby.keygen.is_some() {
+                tracing::warn!(event_id = %event_id, "StartKeygen after a keygen already started, ignoring");
                 return;
             }
             // `key_name` and `purpose` ride on the `ChannelCreation`
@@ -770,28 +804,12 @@ async fn process_event(
                 }
             }
 
-            let mut participants = Vec::new();
+            let mut registers = Vec::new();
             for &reg_id in register_event_ids {
                 match events_by_id.get(&reg_id) {
                     Some(reg_event) => match decode_bincode::<KeygenLobbyMessage>(reg_event) {
                         Ok(KeygenLobbyMessage::Register { devices }) => {
-                            // Make sure the lobby's `participants` map
-                            // covers everyone in the selected set, even
-                            // when their `Register` was fetched
-                            // on-demand via the relay (e.g. we joined
-                            // late and never saw it land live). Without
-                            // this, the FFI's `pending.participants`
-                            // filter_map would silently drop them.
-                            let reg_author: PublicKey = reg_event.pubkey.into();
-                            lobby.process_register(
-                                reg_author,
-                                reg_event.id.into(),
-                                devices.clone(),
-                            );
-                            participants.push(SelectedParticipant {
-                                pubkey: reg_author,
-                                devices,
-                            });
+                            registers.push((PublicKey::from(reg_event.pubkey), reg_id, devices));
                         }
                         Ok(other) => {
                             tracing::warn!(%reg_id, msg_type = ?std::mem::discriminant(&other), "e-tag references non-Register event");
@@ -801,10 +819,34 @@ async fn process_event(
                         }
                     },
                     None => {
-                        tracing::warn!(%reg_id, "referenced register event not found after fetch");
+                        // Dropping the member would leave us with a different keygen from
+                        // everyone else, so wait: the Register arm retries this start.
+                        tracing::info!(%reg_id, "StartKeygen waiting for a Register it references");
+                        return;
                     }
                 }
             }
+
+            // Core panics on a threshold the selected devices can't meet, and an honest host
+            // can send one, so drop it here before any coordinator acts on it.
+            let n_devices: usize = registers.iter().map(|(_, _, devices)| devices.len()).sum();
+            if threshold == 0 || usize::from(threshold) > n_devices {
+                tracing::warn!(event_id = %event_id, threshold, n_devices, "StartKeygen threshold can't be met, ignoring");
+                return;
+            }
+
+            // Make sure the lobby's `participants` map covers everyone in
+            // the selected set, even when their `Register` was fetched
+            // on-demand via the relay (e.g. we joined late and never saw it
+            // land live). Without this, the FFI's `pending.participants`
+            // filter_map would silently drop them.
+            let participants = registers
+                .into_iter()
+                .map(|(pubkey, reg_id, devices)| {
+                    lobby.process_register(pubkey, reg_id, devices.clone());
+                    SelectedParticipant { pubkey, devices }
+                })
+                .collect();
 
             // Resolve the keygen for *every* receiver, selected or
             // not. The participants list, threshold, and event id are
@@ -815,7 +857,7 @@ async fn process_event(
             // appropriate "started without me" banner; FFI consumers
             // detect their own inclusion via
             // `FfiPendingKeygen::includes(my_pubkey)`.
-            let resolved = ResolvedKeygen {
+            let mut resolved = ResolvedKeygen {
                 keygen_event_id: event_id,
                 participants,
                 threshold,
@@ -825,6 +867,18 @@ async fn process_event(
                 // counts as the host's implicit ack.
                 acked: vec![author],
             };
+            // A member catching up can get an ack before the start it refers to (relays
+            // needn't return events oldest first), so count the acks already seen.
+            for ack in events_by_id.values() {
+                let ack_author = PublicKey::from(ack.pubkey);
+                if extract_e_tags(ack).first() == Some(&event_id)
+                    && resolved.includes(&ack_author)
+                    && !resolved.acked.contains(&ack_author)
+                    && matches!(decode_bincode(ack), Ok(KeygenLobbyMessage::AckKeygen))
+                {
+                    resolved.acked.push(ack_author);
+                }
+            }
             lobby.keygen = Some(resolved.clone());
             sink.send(snapshot(lobby, members));
 
@@ -922,6 +976,193 @@ mod tests {
 
         assert_ne!(decrypted.channel_id.0, [0u8; 32]);
         assert_ne!(decrypted.shared_secret, [0u8; 32]);
+    }
+
+    async fn lobby_event(keys: &Keys, msg: KeygenLobbyMessage, e_tags: Vec<EventId>) -> Event {
+        ChannelMessageDraft::app(KIND_FROSTSNAP_KEYGEN_LOBBY, &msg, e_tags)
+            .unwrap()
+            .prepare(keys)
+            .await
+            .unwrap()
+    }
+
+    /// A host and one joiner, each registered with one device.
+    struct TwoMembers {
+        host: Keys,
+        joiner: Keys,
+        host_register: Event,
+        joiner_register: Event,
+    }
+
+    impl TwoMembers {
+        async fn new() -> Self {
+            let host = Keys::generate();
+            let joiner = Keys::generate();
+            let register = |i: u8| KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: DeviceId([i; 33]),
+                    name: format!("device-{i}"),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            };
+            let host_register = lobby_event(&host, register(0), vec![]).await;
+            let joiner_register = lobby_event(&joiner, register(1), vec![]).await;
+            Self {
+                host,
+                joiner,
+                host_register,
+                joiner_register,
+            }
+        }
+
+        async fn start(&self, threshold: u16) -> Event {
+            let selected: Vec<_> = [
+                (&self.host_register, &self.host),
+                (&self.joiner_register, &self.joiner),
+            ]
+            .into_iter()
+            .map(|(event, keys)| SelectedCoordinator {
+                register_event_id: event.id.into(),
+                pubkey: keys.public_key().into(),
+            })
+            .collect();
+            lobby_event(
+                &self.host,
+                KeygenLobbyMessage::StartKeygen {
+                    invites: build_subchannel_invites(&self.host, &selected).unwrap(),
+                    threshold,
+                },
+                selected.iter().map(|s| s.register_event_id).collect(),
+            )
+            .await
+        }
+
+        async fn ack(&self, start: &Event) -> Event {
+            lobby_event(
+                &self.joiner,
+                KeygenLobbyMessage::AckKeygen,
+                vec![start.id.into()],
+            )
+            .await
+        }
+
+        /// Feeds `events` in order to the joiner's lobby; returns its state and what it emitted.
+        async fn joiner_processes(&self, events: &[&Event]) -> (LobbyState, Vec<LobbyEvent>) {
+            let mut lobby = LobbyState {
+                initiator: Some(self.host.public_key().into()),
+                key_name: Some("wallet".into()),
+                purpose: Some(KeyPurpose::Test),
+                ..Default::default()
+            };
+            let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = {
+                let emitted = emitted.clone();
+                ().inspect(move |event: &LobbyEvent| emitted.lock().unwrap().push(event.clone()))
+            };
+            let channel_keys =
+                ChannelKeys::from_access_structure_id(&frostsnap_core::AccessStructureId([0; 32]));
+            let mut events_by_id = HashMap::new();
+            for event in events {
+                process_event(
+                    event,
+                    &mut lobby,
+                    &[],
+                    &mut events_by_id,
+                    &sink,
+                    &Client::default(),
+                    &channel_keys,
+                    &self.joiner,
+                )
+                .await;
+            }
+            let emitted = emitted.lock().unwrap().clone();
+            (lobby, emitted)
+        }
+    }
+
+    #[tokio::test]
+    async fn ack_seen_before_its_start_still_counts() {
+        let members = TwoMembers::new().await;
+        let start = members.start(2).await;
+        let ack = members.ack(&start).await;
+
+        let (lobby, emitted) = members
+            .joiner_processes(&[
+                &members.host_register,
+                &members.joiner_register,
+                &ack,
+                &start,
+            ])
+            .await;
+
+        assert!(lobby.keygen.unwrap().all_acked());
+        assert!(emitted
+            .iter()
+            .any(|event| matches!(event, LobbyEvent::AllAcked)));
+    }
+
+    #[tokio::test]
+    async fn start_waits_for_a_register_it_references() {
+        let members = TwoMembers::new().await;
+        // Threshold 1 so a start missing the joiner would still be valid on its own.
+        let start = members.start(1).await;
+
+        let (lobby, _) = members
+            .joiner_processes(&[&members.host_register, &start, &members.joiner_register])
+            .await;
+
+        let keygen = lobby
+            .keygen
+            .expect("start resolves once the Register arrives");
+        assert_eq!(keygen.keygen_event_id, EventId::from(start.id));
+        assert_eq!(keygen.participants.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn held_starts_resolve_to_the_earliest() {
+        let members = TwoMembers::new().await;
+        let starts = [members.start(1).await, members.start(2).await];
+        let earliest = starts
+            .iter()
+            .min_by_key(|event| (event.created_at, event.id))
+            .unwrap();
+
+        for order in [[0, 1], [1, 0]] {
+            let (lobby, _) = members
+                .joiner_processes(&[
+                    &members.host_register,
+                    &starts[order[0]],
+                    &starts[order[1]],
+                    &members.joiner_register,
+                ])
+                .await;
+            assert_eq!(
+                lobby.keygen.unwrap().keygen_event_id,
+                EventId::from(earliest.id)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retried_start_keeps_the_first_and_its_acks() {
+        let members = TwoMembers::new().await;
+        let first = members.start(2).await;
+        let ack = members.ack(&first).await;
+        let retry = members.start(1).await;
+
+        let (lobby, _) = members
+            .joiner_processes(&[
+                &members.host_register,
+                &members.joiner_register,
+                &first,
+                &ack,
+                &retry,
+            ])
+            .await;
+
+        let keygen = lobby.keygen.unwrap();
+        assert_eq!(keygen.keygen_event_id, EventId::from(first.id));
+        assert!(keygen.all_acked());
     }
 
     #[test]
