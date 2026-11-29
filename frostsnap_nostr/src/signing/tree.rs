@@ -49,6 +49,8 @@ struct RequestState {
     author: PublicKey,
     sign_task: WireSignTask,
     randomness: RemoteSignRandomness,
+    /// Nonces each offer must carry per share: one per item the task signs.
+    n_signatures: usize,
     /// Stored `ConfirmedSubsetEntry` because that's exactly what the
     /// `RoundConfirmed` emission needs — {event_id, author, timestamp,
     /// binonces}. Storing it in final shape saves a conversion.
@@ -146,12 +148,28 @@ impl SigningEventTree {
                     message,
                     randomness,
                 } => {
+                    let n_signatures = match sign_task
+                        .clone()
+                        .check(self.key_context.master_appkey(), self.key_context.purpose)
+                    {
+                        Ok(checked) => checked.sign_items().len(),
+                        Err(e) => {
+                            events.push(SigningEvent::Rejected {
+                                event_id: meta.event_id,
+                                author: meta.author,
+                                timestamp: meta.timestamp,
+                                reason: format!("sign task doesn't fit this key: {e}"),
+                            });
+                            continue;
+                        }
+                    };
                     self.requests.insert(
                         meta.event_id,
                         RequestState {
                             author: meta.author,
                             sign_task: sign_task.clone(),
                             randomness,
+                            n_signatures,
                             offers: HashMap::new(),
                             seen_share_indices: BTreeSet::new(),
                             confirmed: false,
@@ -193,6 +211,22 @@ impl SigningEventTree {
                             author: meta.author,
                             timestamp: meta.timestamp,
                             reason: "offer arrived after round was decided".into(),
+                        });
+                        continue;
+                    }
+
+                    // Building the session indexes every offer's nonces by sign item, and an
+                    // empty offer would count towards the threshold with no signer.
+                    if binonces.is_empty()
+                        || binonces
+                            .iter()
+                            .any(|b| b.binonces.len() != state.n_signatures)
+                    {
+                        events.push(SigningEvent::Rejected {
+                            event_id: meta.event_id,
+                            author: meta.author,
+                            timestamp: meta.timestamp,
+                            reason: "offer has the wrong number of nonces".into(),
                         });
                         continue;
                     }
@@ -611,6 +645,37 @@ mod tests {
                 TimerAction::Cancel { request_id } => (*request_id, "Cancel"),
             })
             .collect()
+    }
+
+    #[test]
+    fn offer_with_wrong_number_of_nonces_is_rejected() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let r = eid(1);
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+        let nonce = binonce::Nonce([Point::generator(), Point::generator()]);
+        let offers = [
+            vec![],
+            vec![ParticipantBinonces {
+                share_index: share_index(1),
+                binonces: vec![],
+            }],
+            vec![ParticipantBinonces {
+                share_index: share_index(1),
+                binonces: vec![nonce, nonce],
+            }],
+        ];
+        for (i, binonces) in offers.into_iter().enumerate() {
+            let o = eid(10 + i as u8);
+            let wire = WireEvent::Offer {
+                request_id: r,
+                binonces,
+            };
+            let out = tree.ingest_wire(meta(o, pk(), 200), wire);
+            assert_eq!(event_ids(&out.0), vec![(o, "Rejected")]);
+        }
+        // The rejected offers didn't claim share index 1.
+        let out = ingest_tuple(&mut tree, offer_with(eid(20), r, pk(), 300, 1));
+        assert_eq!(event_ids(&out.0), vec![(eid(20), "Offer")]);
     }
 
     #[test]
