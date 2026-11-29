@@ -1516,6 +1516,7 @@ impl FrostCoordinator {
                     .values()
                     .map(|device_nonces| device_nonces.stream_id)
             })
+            .chain(self.remote_signing.all_used_nonce_streams())
             .collect()
     }
 

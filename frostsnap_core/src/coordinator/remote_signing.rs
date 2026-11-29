@@ -78,6 +78,8 @@ impl State {
     pub fn all_used_nonce_streams(&self) -> BTreeSet<crate::nonce_stream::NonceStreamId> {
         self.remote_sign_sessions
             .values()
+            // A completed session's nonces were consumed when it was used, so its stream is free.
+            .filter(|r| !matches!(r.status, RemoteSignStatus::Completed { .. }))
             .map(|r| r.nonce_state.stream_id)
             .collect()
     }
@@ -293,17 +295,12 @@ impl FrostCoordinator {
             });
         }
 
-        let used_streams: BTreeSet<_> = self
-            .all_used_nonce_streams()
-            .union(&self.remote_signing.all_used_nonce_streams())
-            .copied()
-            .collect();
         let local_nonces_map = self
             .nonce_cache
             .new_signing_session(
                 &[device_id].into_iter().collect(),
                 n_signatures,
-                &used_streams,
+                &self.all_used_nonce_streams(),
             )
             .map_err(StartSignError::NotEnoughNoncesForDevice)?;
 
@@ -719,6 +716,7 @@ pub enum CombineSignatureError {
     SignTask(SignTaskError),
     NotEnoughShares { got: usize, threshold: usize },
     WrongNumberOfShares { got: usize, expected: usize },
+    SharesDontMatchSigners,
     InvalidShare,
 }
 
@@ -731,6 +729,9 @@ impl fmt::Display for CombineSignatureError {
             }
             CombineSignatureError::WrongNumberOfShares { got, expected } => {
                 write!(f, "wrong number of shares: got {got}, expected {expected}")
+            }
+            CombineSignatureError::SharesDontMatchSigners => {
+                write!(f, "signature shares don't match the session's signers")
             }
             CombineSignatureError::InvalidShare => write!(f, "invalid signature share"),
         }
@@ -815,6 +816,18 @@ pub fn combine_signatures(
     let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces, randomness)
         .map_err(CombineSignatureError::SignTask)?;
     let n_signatures = sessions.len();
+
+    // Every signer's nonce is in the aggregate nonce, so a missing or repeated signer makes the
+    // combined signature invalid even when each share verifies.
+    let signers: BTreeSet<_> = all_binonces.iter().map(|b| b.share_index).collect();
+    let mut share_indices = BTreeSet::new();
+    if !all_shares
+        .iter()
+        .all(|s| share_indices.insert(s.share_index))
+        || share_indices != signers
+    {
+        return Err(CombineSignatureError::SharesDontMatchSigners);
+    }
 
     let threshold = signing_key.app_shared_key.key.threshold();
     if all_shares.len() < threshold {

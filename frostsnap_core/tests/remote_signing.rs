@@ -1,5 +1,7 @@
 use frostsnap_core::coordinator::remote_signing::RemoteSignSessionId;
-use frostsnap_core::coordinator::signing::{ParticipantSignatureShares, RemoteSignRandomness};
+use frostsnap_core::coordinator::signing::{
+    CombineSignatureError, ParticipantSignatureShares, RemoteSignRandomness,
+};
 use frostsnap_core::coordinator::{CoordinatorToUserMessage, CoordinatorToUserSigningMessage};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::test::{Env, Run, RunSingleCoordinator, TestEnv, TEST_ENCRYPTION_KEY};
@@ -79,6 +81,15 @@ fn two_coordinator_remote_signing() {
         message: "remote signing test".into(),
     };
 
+    let device_0 = *run.participants[0].devices.keys().next().unwrap();
+    let free_streams = |run: &Run| {
+        run.participants[0]
+            .coordinator
+            .nonces_available(device_0)
+            .len()
+    };
+    let streams_before = free_streams(&run);
+
     let randomness = RemoteSignRandomness::random(&mut rng);
     let mut all_binonces = vec![];
     for i in 0..2 {
@@ -94,6 +105,8 @@ fn two_coordinator_remote_signing() {
             .unwrap();
         all_binonces.push(offer.participant_binonces.clone());
     }
+    // Local signing must not pick the stream the offer reserved.
+    assert_eq!(free_streams(&run), streams_before - 1);
 
     for i in 0..2 {
         let device_id = *run.participants[i].devices.keys().next().unwrap();
@@ -111,6 +124,11 @@ fn two_coordinator_remote_signing() {
     }
 
     run.run_until_finished(&mut env, &mut rng).unwrap();
+    assert_eq!(
+        free_streams(&run),
+        streams_before,
+        "a completed session frees its stream"
+    );
 
     let group_request = frostsnap_core::message::GroupSignReq::from_binonces(
         sign_task.clone(),
@@ -166,6 +184,22 @@ fn two_coordinator_remote_signing() {
         &all_shares_refs,
     )
     .unwrap();
+
+    for wrong_signers in [
+        vec![&all_shares[0], &all_shares[0]],
+        vec![&all_shares[0], &all_shares[1], &all_shares[1]],
+    ] {
+        assert!(matches!(
+            frostsnap_core::coordinator::remote_signing::combine_signatures(
+                sign_task.clone(),
+                &signing_key,
+                &all_binonces,
+                &randomness,
+                &wrong_signers,
+            ),
+            Err(CombineSignatureError::SharesDontMatchSigners)
+        ));
+    }
 
     let schnorr = Schnorr::<sha2::Sha256>::verify_only();
     let checked_task = sign_task
