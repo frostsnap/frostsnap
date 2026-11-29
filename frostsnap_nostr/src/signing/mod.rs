@@ -19,7 +19,9 @@ use crate::{
 use anyhow::{anyhow, Result};
 use frostsnap_coordinator::Sink;
 use frostsnap_core::{
-    coordinator::{KeyContext, ParticipantBinonces, ParticipantSignatureShares},
+    coordinator::{
+        KeyContext, ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness,
+    },
     WireSignTask,
 };
 use nostr_sdk::{Client, Event, Keys, Kind};
@@ -400,7 +402,11 @@ impl ChannelHandle {
         sign_task: WireSignTask,
         message: String,
     ) -> Result<EventId> {
-        let signing_msg = SigningMessage::Request { sign_task, message };
+        let signing_msg = SigningMessage::Request {
+            sign_task,
+            message,
+            randomness: RemoteSignRandomness::random(&mut rand_core::OsRng),
+        };
         self.send_signing_event(keys, &signing_msg, None).await
     }
 
@@ -545,7 +551,15 @@ fn process_signing_inner_event(
     })?;
 
     let wire = match message {
-        SigningMessage::Request { sign_task, message } => WireEvent::Request { sign_task, message },
+        SigningMessage::Request {
+            sign_task,
+            message,
+            randomness,
+        } => WireEvent::Request {
+            sign_task,
+            message,
+            randomness,
+        },
         SigningMessage::Offer { binonces } => {
             let request_id = extract_e_tag(inner_event)
                 .ok_or_else(|| err("signing offer missing e-tag".into()))?;

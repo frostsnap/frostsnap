@@ -12,7 +12,7 @@
 use crate::channel::ParticipantShares;
 use crate::{EventId, PublicKey};
 use frostsnap_core::{
-    coordinator::{ParticipantBinonces, ParticipantSignatureShares},
+    coordinator::{ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness},
     SignSessionId, WireSignTask,
 };
 use nostr_sdk::{Event, TagKind};
@@ -200,6 +200,7 @@ pub enum SigningEvent {
         subset: Vec<ConfirmedSubsetEntry>,
         session_id: SignSessionId,
         sign_task: WireSignTask,
+        randomness: RemoteSignRandomness,
         timestamp: u64,
     },
     /// Emitted when the settling timer expires with fewer than `threshold`
@@ -277,6 +278,7 @@ pub(crate) enum SigningMessage {
     Request {
         sign_task: WireSignTask,
         message: String,
+        randomness: RemoteSignRandomness,
     },
     Offer {
         binonces: Vec<ParticipantBinonces>,
