@@ -17,12 +17,16 @@ use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::schnorr_fun::Schnorr;
 use frostsnap_core::test::{Env, Run, TEST_ENCRYPTION_KEY};
 use frostsnap_core::{SignSessionId, WireSignTask};
-use frostsnap_nostr::channel::ChannelInitData;
+use frostsnap_nostr::channel::{ChannelInitData, ChannelKeys, ChannelSecret};
+use frostsnap_nostr::channel_runner::{
+    ChannelMessageDraft, ChannelRunner, ChannelRunnerEvent, ChannelRunnerHandle,
+};
 use frostsnap_nostr::signing::{ChannelClient, ChannelEvent, ConfirmedSubsetEntry, SigningEvent};
 use frostsnap_nostr::EventId;
 use frostsnap_nostr::{NostrIdentity, Nsec, ToBech32};
 use nostr_relay_builder::prelude::*;
-use nostr_sdk::{Client, Keys};
+use nostr_sdk::prelude::{MemoryDatabase, MemoryDatabaseOptions};
+use nostr_sdk::{Alphabet, Client, Event, Filter, Keys, Kind, SingleLetterTag};
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -229,6 +233,153 @@ async fn deterministic_subset_regardless_of_send_order() {
             (pair[0].timestamp, pair[0].event_id) <= (pair[1].timestamp, pair[1].event_id),
             "subset not in deterministic order",
         );
+    }
+}
+
+/// The app's database stores every channel event, so reopening a busy
+/// channel replays more events than the runner's event queue holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_replay_of_many_cached_events_does_not_hang() {
+    const N_MSGS: usize = 70;
+    // MockRelay's rate limit would reject this many notes.
+    let relay = LocalRelay::new(RelayBuilder::default().rate_limit(RateLimit {
+        max_reqs: 500,
+        notes_per_minute: 100_000,
+    }));
+    relay.run().await.unwrap();
+    let url = relay.url().await;
+    let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([7u8; 16]));
+
+    let publisher = Client::builder().build();
+    publisher.add_relay(&url).await.unwrap();
+    publisher.connect().await;
+    let (handle, mut rx) = ChannelRunner::new(channel_keys.clone())
+        .with_identity(identity_from_keys(&Keys::generate(), "publisher"))
+        .unwrap()
+        .run(publisher)
+        .await
+        .unwrap();
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    for i in 0..N_MSGS {
+        let outcome = handle
+            .publish_signed(ChannelMessageDraft::text(format!("m{i}"), vec![]))
+            .await
+            .unwrap();
+        assert!(outcome.any_relay_success(), "{:?}", outcome.relay_failed);
+    }
+
+    let reader = Client::builder()
+        .database(MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        }))
+        .build();
+    reader.add_relay(&url).await.unwrap();
+    reader.connect().await;
+    // Fill the local database the way an earlier session would have.
+    let filter = Filter::new()
+        .custom_tag(
+            SingleLetterTag::lowercase(Alphabet::H),
+            channel_keys.channel_id_hex(),
+        )
+        .kind(Kind::Custom(4));
+    reader
+        .fetch_events(filter.clone(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(reader.database().query(filter).await.unwrap().len() >= N_MSGS);
+
+    let (_handle, mut rx) = tokio::time::timeout(
+        Duration::from_secs(10),
+        ChannelRunner::new(channel_keys)
+            .with_identity(identity_from_keys(&Keys::generate(), "reader"))
+            .unwrap()
+            .run(reader),
+    )
+    .await
+    .expect("run() hung replaying cached events")
+    .unwrap();
+    let mut chats = BTreeSet::new();
+    while chats.len() < N_MSGS {
+        let event = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timeout waiting for replayed chat")
+            .expect("event channel closed");
+        if let ChannelRunnerEvent::ChatMessage { message_id, .. } = event {
+            chats.insert(message_id);
+        }
+    }
+}
+
+/// A sign request's dispatch waits for the channel task to apply it,
+/// while the same task may be publishing a chat through the runner.
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_during_sign_request_does_not_deadlock() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut rng = ChaCha20Rng::seed_from_u64(5);
+    let mut env = SigningEnv::default();
+    let run = Run::start_after_remote_keygen(
+        &[1, 1],
+        2,
+        "chat key",
+        KeyPurpose::Test,
+        &mut env,
+        &mut rng,
+    );
+    let (key_context, init_data, _key_data) = extract_key_artifacts(&run);
+    let (relay_url, _relay) = start_relay().await;
+    let (event_tx, _event_rx) = mpsc::channel::<(usize, ChannelEvent)>(512);
+    let sides = spawn_sides(&run, 1, &relay_url, &key_context, &init_data, event_tx).await;
+    settle_subscriptions().await;
+    let side = &sides[0];
+
+    for trial in 0..10 {
+        let handle = side.handle.clone();
+        let keys = side.keys.clone();
+        let request = tokio::spawn(async move {
+            let sign_task = WireSignTask::Test {
+                message: format!("trial {trial}"),
+            };
+            handle
+                .send_sign_request(&keys, sign_task, "please".into())
+                .await
+        });
+        side.handle
+            .send_message(format!("chat {trial}"), None, &side.keys)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), request)
+            .await
+            .unwrap_or_else(|_| panic!("sign request {trial} deadlocked behind a chat"))
+            .unwrap()
+            .unwrap();
+    }
+}
+
+/// The signing channel's creation event is signed by a throwaway key, so
+/// its author must not show up as a member.
+#[tokio::test]
+async fn signing_channel_creation_author_is_not_a_member() {
+    let mut rng = ChaCha20Rng::seed_from_u64(6);
+    let mut env = SigningEnv::default();
+    let run = Run::start_after_remote_keygen(
+        &[1, 1],
+        2,
+        "member key",
+        KeyPurpose::Test,
+        &mut env,
+        &mut rng,
+    );
+    let (key_context, init_data, _key_data) = extract_key_artifacts(&run);
+    let (relay_url, _relay) = start_relay().await;
+    let (event_tx, _event_rx) = mpsc::channel::<(usize, ChannelEvent)>(512);
+    let sides = spawn_sides(&run, 2, &relay_url, &key_context, &init_data, event_tx).await;
+
+    for side in &sides {
+        let runner = &side.handle.runner_handle;
+        let creation = wait_for_creation_event(runner).await;
+        let members: Vec<_> = runner.group_members().iter().map(|m| m.pubkey).collect();
+        assert!(!members.contains(&creation.pubkey.into()));
     }
 }
 
@@ -496,6 +647,19 @@ async fn spawn_sides(
     }
     drop(event_tx);
     sides
+}
+
+async fn wait_for_creation_event(runner: &ChannelRunnerHandle) -> Event {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(creation) = runner.creation_event() {
+                return creation;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timeout waiting for creation event")
 }
 
 /// Wrap raw nostr `Keys` in a `NostrIdentity` for `run()` — tests

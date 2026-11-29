@@ -32,14 +32,11 @@ impl serde::Serialize for PublicKey {
 impl<'de> serde::Deserialize<'de> for PublicKey {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let s = <&str>::deserialize(d)?;
-        if s.len() != 64 {
-            return Err(D::Error::custom("pubkey hex must be 64 chars"));
-        }
+        // An owned `String`, since `&str` fails on deserializers that can't borrow, such as
+        // `serde_json::from_value`.
+        let s = String::deserialize(d)?;
         let mut bytes = [0u8; 32];
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(D::Error::custom)?;
-        }
+        hex::decode_to_slice(&s, &mut bytes).map_err(D::Error::custom)?;
         Ok(PublicKey(bytes))
     }
 }
@@ -153,5 +150,17 @@ impl std::fmt::Display for EventId {
 impl std::fmt::Debug for EventId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "EventId({})", self.to_hex())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_key_deserializes_without_borrowing() {
+        let pubkey = PublicKey([7; 32]);
+        let json = serde_json::to_value(pubkey).unwrap();
+        assert_eq!(serde_json::from_value::<PublicKey>(json).unwrap(), pubkey);
     }
 }
