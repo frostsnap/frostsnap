@@ -69,7 +69,13 @@ impl State {
                 };
             }
             RemoteSigningMutation::CancelRemoteSignSession { id } => {
+                let before = self.remote_sign_sessions.len();
                 self.remote_sign_sessions.retain(|(rid, _), _| *rid != id);
+                // Cancels also arrive for requests we never offered on. Logging those would
+                // leave rows tied to no key, which no key deletion ever prunes.
+                if self.remote_sign_sessions.len() == before {
+                    return None;
+                }
             }
         }
         Some(mutation)
@@ -78,6 +84,8 @@ impl State {
     pub fn all_used_nonce_streams(&self) -> BTreeSet<crate::nonce_stream::NonceStreamId> {
         self.remote_sign_sessions
             .values()
+            // A completed session's nonces were consumed when it was used, so its stream is free.
+            .filter(|r| !matches!(r.status, RemoteSignStatus::Completed { .. }))
             .map(|r| r.nonce_state.stream_id)
             .collect()
     }
@@ -210,8 +218,8 @@ pub struct RemoteSignSession {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, bincode::Encode, bincode::Decode)]
 pub enum RemoteSignStatus {
-    /// Reservation created. Binonces reserved in the nonce cache but never
-    /// handed to the device.
+    /// Reservation created. Its nonce stream is held back from other signing sessions, but
+    /// the binonces were never handed to the device.
     Open,
     /// Sign request emitted to the device. Carries the FROST verification
     /// context and session id.
@@ -293,17 +301,12 @@ impl FrostCoordinator {
             });
         }
 
-        let used_streams: BTreeSet<_> = self
-            .all_used_nonce_streams()
-            .union(&self.remote_signing.all_used_nonce_streams())
-            .copied()
-            .collect();
         let local_nonces_map = self
             .nonce_cache
             .new_signing_session(
                 &[device_id].into_iter().collect(),
                 n_signatures,
-                &used_streams,
+                &self.all_used_nonce_streams(),
             )
             .map_err(StartSignError::NotEnoughNoncesForDevice)?;
 
@@ -454,6 +457,12 @@ impl FrostCoordinator {
         );
         let session_id = group_request.session_id();
 
+        // Before any mutation: the device's share may have been deleted since it offered.
+        let (rootkey, coord_share_decryption_contrib) = key_data
+            .complete_key
+            .coord_share_decryption_contrib(access_structure_id, device_id, encryption_key)
+            .ok_or(StartSignError::CouldntDecryptRootKey)?;
+
         let local_nonces_for_device = match &remote_session.status {
             RemoteSignStatus::Open => {
                 let sessions = build_sign_sessions(
@@ -516,11 +525,6 @@ impl FrostCoordinator {
             }
         };
 
-        let (rootkey, coord_share_decryption_contrib) = key_data
-            .complete_key
-            .coord_share_decryption_contrib(access_structure_id, device_id, encryption_key)
-            .expect("must be able to decrypt rootkey");
-
         Ok(RequestDeviceSign {
             device_id,
             request_sign: RequestSign {
@@ -572,7 +576,9 @@ impl FrostCoordinator {
         signature_shares: &[SignatureShare],
         message_kind: &'static str,
     ) -> MessageResult<Vec<CoordinatorSend>> {
-        let ((remote_sign_session_id, remote_device_id), active) = self
+        // Every local device in one remote session shares its `SignSessionId`, so the device
+        // picks the row.
+        let ((remote_sign_session_id, _), active) = self
             .remote_signing
             .remote_sign_sessions
             .iter()
@@ -580,21 +586,12 @@ impl FrostCoordinator {
                 RemoteSignStatus::Used {
                     sign_session_id: sid,
                     active,
-                } if *sid == session_id => Some((*key, active.clone())),
+                } if *sid == session_id && key.1 == from => Some((*key, active.clone())),
                 _ => None,
             })
             .ok_or_else(|| {
                 Error::coordinator_invalid_message(message_kind, "no such signing session")
             })?;
-
-        // We only hand out sign requests for the local device that reserved
-        // local_nonces under this session. A share from any other device is bogus.
-        if from != remote_device_id {
-            return Err(Error::coordinator_invalid_message(
-                message_kind,
-                "share did not come from the local signing device",
-            ));
-        }
 
         let sessions = &active.progress;
         let n_signatures = sessions.len();
@@ -719,6 +716,7 @@ pub enum CombineSignatureError {
     SignTask(SignTaskError),
     NotEnoughShares { got: usize, threshold: usize },
     WrongNumberOfShares { got: usize, expected: usize },
+    SharesDontMatchSigners,
     InvalidShare,
 }
 
@@ -731,6 +729,9 @@ impl fmt::Display for CombineSignatureError {
             }
             CombineSignatureError::WrongNumberOfShares { got, expected } => {
                 write!(f, "wrong number of shares: got {got}, expected {expected}")
+            }
+            CombineSignatureError::SharesDontMatchSigners => {
+                write!(f, "signature shares don't match the session's signers")
             }
             CombineSignatureError::InvalidShare => write!(f, "invalid signature share"),
         }
@@ -815,6 +816,18 @@ pub fn combine_signatures(
     let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces, randomness)
         .map_err(CombineSignatureError::SignTask)?;
     let n_signatures = sessions.len();
+
+    // Every signer's nonce is in the aggregate nonce, so a missing or repeated signer makes the
+    // combined signature invalid even when each share verifies.
+    let signers: BTreeSet<_> = all_binonces.iter().map(|b| b.share_index).collect();
+    let mut share_indices = BTreeSet::new();
+    if !all_shares
+        .iter()
+        .all(|s| share_indices.insert(s.share_index))
+        || share_indices != signers
+    {
+        return Err(CombineSignatureError::SharesDontMatchSigners);
+    }
 
     let threshold = signing_key.app_shared_key.key.threshold();
     if all_shares.len() < threshold {

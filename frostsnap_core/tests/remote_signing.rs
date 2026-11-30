@@ -1,6 +1,10 @@
-use frostsnap_core::coordinator::remote_signing::RemoteSignSessionId;
-use frostsnap_core::coordinator::signing::{ParticipantSignatureShares, RemoteSignRandomness};
-use frostsnap_core::coordinator::{CoordinatorToUserMessage, CoordinatorToUserSigningMessage};
+use frostsnap_core::coordinator::remote_signing::{RemoteSignSessionId, RemoteSignStatus};
+use frostsnap_core::coordinator::signing::{
+    CombineSignatureError, ParticipantSignatureShares, RemoteSignRandomness,
+};
+use frostsnap_core::coordinator::{
+    CoordinatorToUserMessage, CoordinatorToUserSigningMessage, StartSignError,
+};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::test::{Env, Run, RunSingleCoordinator, TestEnv, TEST_ENCRYPTION_KEY};
 use frostsnap_core::{SignSessionId, WireSignTask};
@@ -79,6 +83,15 @@ fn two_coordinator_remote_signing() {
         message: "remote signing test".into(),
     };
 
+    let device_0 = *run.participants[0].devices.keys().next().unwrap();
+    let free_streams = |run: &Run| {
+        run.participants[0]
+            .coordinator
+            .nonces_available(device_0)
+            .len()
+    };
+    let streams_before = free_streams(&run);
+
     let randomness = RemoteSignRandomness::random(&mut rng);
     let mut all_binonces = vec![];
     for i in 0..2 {
@@ -94,6 +107,8 @@ fn two_coordinator_remote_signing() {
             .unwrap();
         all_binonces.push(offer.participant_binonces.clone());
     }
+    // Local signing must not pick the stream the offer reserved.
+    assert_eq!(free_streams(&run), streams_before - 1);
 
     for i in 0..2 {
         let device_id = *run.participants[i].devices.keys().next().unwrap();
@@ -111,6 +126,11 @@ fn two_coordinator_remote_signing() {
     }
 
     run.run_until_finished(&mut env, &mut rng).unwrap();
+    assert_eq!(
+        free_streams(&run),
+        streams_before,
+        "a completed session frees its stream"
+    );
 
     let group_request = frostsnap_core::message::GroupSignReq::from_binonces(
         sign_task.clone(),
@@ -181,6 +201,23 @@ fn two_coordinator_remote_signing() {
     )
     .unwrap();
 
+    for wrong_signers in [
+        vec![&all_shares[0]],
+        vec![&all_shares[0], &all_shares[0]],
+        vec![&all_shares[0], &all_shares[1], &all_shares[1]],
+    ] {
+        assert!(matches!(
+            frostsnap_core::coordinator::remote_signing::combine_signatures(
+                sign_task.clone(),
+                &signing_key,
+                &all_binonces,
+                &randomness,
+                &wrong_signers,
+            ),
+            Err(CombineSignatureError::SharesDontMatchSigners)
+        ));
+    }
+
     let schnorr = Schnorr::<sha2::Sha256>::verify_only();
     let checked_task = sign_task
         .check(key_data.complete_key.master_appkey, KeyPurpose::Test)
@@ -190,6 +227,133 @@ fn two_coordinator_remote_signing() {
         .map(|s| (*s).into_decoded().unwrap())
         .collect();
     assert!(checked_task.verify_final_signatures(&schnorr, &decoded));
+}
+
+#[test]
+fn one_coordinator_signs_with_two_local_devices() {
+    let mut rng = ChaCha20Rng::from_seed([43u8; 32]);
+    let mut env = RemoteSigningEnv::default();
+    let mut run = Run::start_after_remote_keygen(
+        &[2, 1],
+        2,
+        "two local devices",
+        KeyPurpose::Test,
+        &mut env,
+        &mut rng,
+    );
+    run.replenish_all_nonces(2, &mut env, &mut rng);
+
+    let id = RemoteSignSessionId::new([1u8; 32]);
+    let access_structure_ref = run.participants[0]
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let sign_task = WireSignTask::Test {
+        message: "two local devices".into(),
+    };
+    let randomness = RemoteSignRandomness::random(&mut rng);
+
+    let devices: Vec<_> = run.participants[0].devices.keys().copied().collect();
+    let all_binonces: Vec<_> = devices
+        .iter()
+        .map(|device_id| {
+            run.participants[0]
+                .coordinator
+                .offer_to_sign(id, access_structure_ref, sign_task.clone(), *device_id)
+                .unwrap()
+                .participant_binonces
+        })
+        .collect();
+    let sign_reqs: Vec<_> = devices
+        .iter()
+        .map(|device_id| {
+            run.participants[0]
+                .coordinator
+                .sign_with_nonce_reservation(
+                    id,
+                    *device_id,
+                    &all_binonces,
+                    &randomness,
+                    TEST_ENCRYPTION_KEY,
+                )
+                .unwrap()
+        })
+        .collect();
+
+    // The device that sorts last answers first.
+    for sign_req in sign_reqs.into_iter().rev() {
+        run.extend_from_coordinator(0, sign_req);
+        run.run_until_finished(&mut env, &mut rng).unwrap();
+    }
+
+    let session_id = frostsnap_core::message::GroupSignReq::from_binonces(
+        sign_task,
+        access_structure_ref.access_structure_id,
+        &all_binonces,
+        &randomness,
+    )
+    .session_id();
+    assert_eq!(env.shares[&(0, session_id)].len(), 2);
+}
+
+#[test]
+fn signing_after_deleting_the_offered_share_fails_cleanly() {
+    let mut rng = ChaCha20Rng::from_seed([44u8; 32]);
+    let mut env = RemoteSigningEnv::default();
+    let mut run = Run::start_after_remote_keygen(
+        &[1, 1],
+        2,
+        "deleted share",
+        KeyPurpose::Test,
+        &mut env,
+        &mut rng,
+    );
+    run.replenish_all_nonces(2, &mut env, &mut rng);
+
+    let id = RemoteSignSessionId::new([2u8; 32]);
+    let access_structure_ref = run.participants[0]
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let sign_task = WireSignTask::Test {
+        message: "deleted share".into(),
+    };
+    let device_ids: Vec<_> = (0..2)
+        .map(|i| *run.participants[i].devices.keys().next().unwrap())
+        .collect();
+    let all_binonces: Vec<_> = (0..2)
+        .map(|i| {
+            run.participants[i]
+                .coordinator
+                .offer_to_sign(id, access_structure_ref, sign_task.clone(), device_ids[i])
+                .unwrap()
+                .participant_binonces
+        })
+        .collect();
+
+    let coordinator = &mut run.participants[0].coordinator;
+    coordinator
+        .delete_share(access_structure_ref, device_ids[0])
+        .unwrap();
+    let result = coordinator.sign_with_nonce_reservation(
+        id,
+        device_ids[0],
+        &all_binonces,
+        &RemoteSignRandomness::random(&mut rng),
+        TEST_ENCRYPTION_KEY,
+    );
+    assert!(matches!(result, Err(StartSignError::CouldntDecryptRootKey)));
+    assert!(matches!(
+        coordinator
+            .get_remote_sign_session(id, device_ids[0])
+            .unwrap()
+            .status,
+        RemoteSignStatus::Open
+    ));
 }
 
 #[test]
@@ -224,6 +388,10 @@ fn cancel_remote_sign_session_reuses_nonces() {
         .unwrap();
     let binonces_1 = offer1.participant_binonces.binonces.clone();
 
+    // A cancel for a request this coordinator never offered on changes nothing, so the
+    // harness checks it isn't logged.
+    run.coordinator
+        .cancel_remote_sign_session(RemoteSignSessionId::new([9u8; 32]));
     run.coordinator.cancel_remote_sign_session(id1);
 
     let id2 = RemoteSignSessionId::new([2u8; 32]);

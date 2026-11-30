@@ -169,6 +169,12 @@ impl Participant {
                     .coordinator_log
                     .retain(|logged| logged.mutation.tied_to_restoration() != Some(restoration_id)),
                 _ => {
+                    if let Mutation::RemoteSigning(remote) = &staged.mutation {
+                        assert!(
+                            staged.tied_to_key.is_some(),
+                            "{remote:?} has the wrong key attribution"
+                        );
+                    }
                     if let Mutation::Signing(signing) = &staged.mutation {
                         let survives_key_deletion = matches!(
                             signing,
