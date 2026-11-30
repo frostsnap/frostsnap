@@ -85,6 +85,13 @@ impl Env for TestEnv {
                     );
 
                     if all_acks_received {
+                        // With several coordinators each one only hears its own devices' acks.
+                        if run.participants.len() == 1 {
+                            assert_eq!(
+                                self.coordinator_got_keygen_acks.len(),
+                                self.received_keygen_shares.len()
+                            );
+                        }
                         let send_finalize_keygen = run.participants[ci]
                             .coordinator
                             .finalize_keygen(

@@ -916,30 +916,18 @@ impl RunSingleCoordinator {
         env: &mut E,
         rng: &mut impl RngCore,
     ) -> MessageResult<()> {
-        self.0.run_until_finished(env, rng)
+        self.run_until(env, rng, |_| false)
     }
 
+    /// Delivers messages in the order they were sent, as the one USB link to the devices does.
     pub fn run_until<E: Env>(
         &mut self,
         env: &mut E,
         rng: &mut impl RngCore,
         mut until: impl FnMut(&mut RunSingleCoordinator) -> bool,
     ) -> MessageResult<()> {
-        loop {
-            if until(self) {
-                break;
-            }
-            if self.0.message_queue.is_empty() {
-                break;
-            }
-            let mut done = false;
-            self.0.run_until(env, rng, |_| {
-                if done {
-                    return true;
-                }
-                done = true;
-                false
-            })?;
+        while !until(self) && !self.0.message_queue.is_empty() {
+            self.0.deliver_one_message(0, env, rng)?;
         }
         Ok(())
     }

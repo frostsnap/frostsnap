@@ -244,11 +244,14 @@ fn dropped_certification_halts_keygen() {
     })
     .unwrap();
 
-    assert!(
-        run.participants
-            .iter()
-            .any(|p| p.coordinator.iter_keys().count() == 0),
-        "at least one coordinator should not complete with dropped certification"
+    let n_keys: usize = run
+        .participants
+        .iter()
+        .map(|p| p.coordinator.iter_keys().count())
+        .sum();
+    assert_eq!(
+        n_keys, 0,
+        "keygen should not complete with dropped certification"
     );
 }
 

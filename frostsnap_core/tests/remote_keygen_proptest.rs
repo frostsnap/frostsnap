@@ -296,8 +296,19 @@ impl StateMachineTest for RemoteKeygenTest {
                     rng,
                 );
                 let keygen_id = begin.keygen_id;
+                let n_devices = begin.devices_in_order.len();
                 run.start_remote_keygen(begin, rng);
                 run.run_until_finished(env, rng).unwrap();
+
+                // Every device must show the same session hash for the user to compare.
+                let phases = &env.device_keygen_phases[&keygen_id];
+                assert_eq!(phases.len(), n_devices);
+                let hashes: BTreeSet<_> = phases.values().map(|p| p.session_hash()).collect();
+                assert_eq!(
+                    hashes.len(),
+                    1,
+                    "session hash mismatch across devices in keygen {keygen_id:?}: {hashes:?}"
+                );
                 waiting_for_acks_ids.push(keygen_id);
             }
             Transition::DKeygenAck {
@@ -333,15 +344,6 @@ impl StateMachineTest for RemoteKeygenTest {
             }
             Transition::CKeygenConfirm { keygen_index } => {
                 let keygen_id = waiting_for_confirm_ids.remove(keygen_index);
-
-                // Session hash agreement check
-                if let Some(phases) = env.device_keygen_phases.get(&keygen_id) {
-                    let hashes: BTreeSet<_> = phases.values().map(|p| p.session_hash()).collect();
-                    assert!(
-                        hashes.len() <= 1,
-                        "session hash mismatch across devices in keygen {keygen_id:?}: {hashes:?}"
-                    );
-                }
 
                 // Finalize on each coordinator (user verified session hash out-of-band)
                 for ci in 0..run.participants.len() {

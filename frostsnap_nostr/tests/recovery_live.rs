@@ -337,12 +337,13 @@ async fn three_participant_recovery_convergence() {
     tracing::info!("recovery lobby converged + persisted across 3 participants!");
 }
 
-/// A leader who publishes `Finish` with a bogus subset (swapped
-/// share_image bytes) triggers `FinishVerificationFailed` on non-
-/// leaders — the RecoveringAccessStructure::new call on those
-/// share_images doesn't reconstruct.
+/// A leader who publishes `Finish` with a subset that can't reconstruct
+/// the key triggers `FinishVerificationFailed`. The subset is two shares
+/// under a threshold of three, so it fails whatever the shares are. Wrong
+/// shares wouldn't do: the test fingerprint has so few bits that they
+/// sometimes pass.
 #[tokio::test]
-async fn bogus_finish_yields_verification_failed() {
+async fn finish_that_cannot_reconstruct_fails_verification() {
     let _ = tracing_subscriber::fmt::try_init();
     let mut rng = ChaCha20Rng::from_seed([13u8; 32]);
     let mut env = TestEnv::default();
@@ -417,8 +418,7 @@ async fn bogus_finish_yields_verification_failed() {
     }
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-    // Both post their legitimate share, then leader posts a BOGUS post
-    // (swapped share_image bytes) and Finish-refs to it.
+    // Both post their legitimate share, then the leader finishes on just those two.
     let mut share_event_ids = Vec::new();
     for i in 0..2 {
         let (device_id, backup) = &fixture_backups[i];
@@ -433,25 +433,6 @@ async fn bogus_finish_yields_verification_failed() {
         share_event_ids.push(outcome.inner_event_id);
     }
 
-    // Leader publishes a bogus SharePost — same device_id/index but
-    // scrambled share_image bytes.
-    let (bogus_device_id, backup) = &fixture_backups[2];
-    // Corrupt: keep the legitimate share_image but pair it with a
-    // DIFFERENT participant's index. This guarantees `shared_key
-    // .share_image(index) != share_image` at Finish verification
-    // time — the point-of-index-i differs from the point-of-index-j
-    // for a well-formed shared key.
-    let mut bogus_image = fixture_backups[0].1.share_image().non_zero().unwrap();
-    bogus_image.index = backup.share_image().non_zero().unwrap().index;
-    let bogus_post = SharePost {
-        device_id: *bogus_device_id,
-        device_name: "bogus".into(),
-        device_kind: DeviceKind::Frostsnap,
-        share_image: bogus_image,
-        needs_consolidation: true,
-    };
-    let bogus_outcome = participants[0].handle.post_share(bogus_post).await.unwrap();
-    share_event_ids.push(bogus_outcome.inner_event_id);
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
     participants[0]
@@ -584,12 +565,15 @@ async fn recovery_completes_without_threshold_hint() {
         if let Ok(Some((0, RecoveryLobbyEvent::RecoveryAvailable(recovered)))) =
             tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
         {
-            winning_refs = Some(recovered.winning_share_refs);
+            // With two shares posted a wrong line can pass the test fingerprint's two bits,
+            // so wait for the recovery that uses all three.
+            if recovered.winning_share_refs.len() == 3 {
+                winning_refs = Some(recovered.winning_share_refs);
+            }
         }
     }
     let winning_refs = winning_refs
         .expect("RecoveryAvailable must fire without a threshold hint (fuzzy inference)");
-    assert_eq!(winning_refs.len(), 3);
 
     // Finish verification (the second call site) must also infer.
     participants[0].handle.finish(winning_refs).await.unwrap();

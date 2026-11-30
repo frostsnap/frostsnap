@@ -488,7 +488,6 @@ async fn run_signing_test(device_counts: &[usize], threshold: u16, seed: u64) {
     );
 
     let offer_subset_ids: Vec<EventId> = confirmed.subset.iter().map(|e| e.event_id).collect();
-    let mut all_shares: Vec<ParticipantSignatureShares> = Vec::with_capacity(t);
     for (i, _) in &offered_pairs {
         let shares = env.shares[&(*i, session_id)][0].clone();
         sides[*i]
@@ -497,15 +496,16 @@ async fn run_signing_test(device_counts: &[usize], threshold: u16, seed: u64) {
                 &sides[*i].keys,
                 request_id,
                 offer_subset_ids.clone(),
-                shares.clone(),
+                shares,
             )
             .await
             .unwrap();
-        all_shares.push(shares);
     }
-    wait_for_partials(&mut event_rx, n, t, request_id).await;
+    // Combine what came over nostr, so a bad decode or session id fails here.
+    let received = wait_for_partials(&mut event_rx, n, t, request_id, session_id).await;
+    assert_eq!(received.len(), t);
 
-    let all_shares_refs: Vec<_> = all_shares.iter().collect();
+    let all_shares_refs: Vec<_> = received.iter().collect();
     let signatures = remote_signing::combine_signatures(
         confirmed.sign_task.clone(),
         &key_context,
@@ -778,29 +778,44 @@ async fn wait_for_round_pending(
     per_side.into_values().collect()
 }
 
+/// Waits until every side has seen all `t` Partials and returns the shares side 0 received.
 async fn wait_for_partials(
     rx: &mut mpsc::Receiver<(usize, ChannelEvent)>,
     n: usize,
     t: usize,
     request_id: EventId,
-) {
+    session_id: SignSessionId,
+) -> Vec<ParticipantSignatureShares> {
     let target = n * t;
     let mut count = 0;
+    let mut received = Vec::with_capacity(t);
     while count < target {
-        let (_i, event) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        let (i, event) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
             .expect("timeout waiting for Partials")
             .expect("event channel closed");
         if let ChannelEvent::Signing {
-            event: SigningEvent::Partial {
-                request_id: rid, ..
-            },
+            event:
+                SigningEvent::Partial {
+                    request_id: rid,
+                    session_id: sid,
+                    signature_shares,
+                    ..
+                },
             ..
         } = event
         {
             if rid == request_id {
+                assert_eq!(
+                    sid, session_id,
+                    "Partial's session id should match the round"
+                );
                 count += 1;
+                if i == 0 {
+                    received.push(signature_shares);
+                }
             }
         }
     }
+    received
 }
