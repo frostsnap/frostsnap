@@ -30,7 +30,8 @@ impl ChannelSecret {
     }
 
     pub fn from_access_structure_id(id: &AccessStructureId) -> Self {
-        // 🧪 bump counter to create fresh channels during testing
+        // Frozen: every wallet finds its signing channel through this string, so changing it
+        // cuts every existing wallet off from its channel history.
         let hash = prefix_hash("NOSTR_CHANNEL_SECRET/6", &id.0);
         let mut secret = [0u8; 16];
         secret.copy_from_slice(&hash[..16]);
@@ -244,33 +245,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_keys_deterministic() {
-        let as_id = AccessStructureId([0x42; 32]);
-        let keys1 = ChannelKeys::from_access_structure_id(&as_id);
-        let keys2 = ChannelKeys::from_access_structure_id(&as_id);
-
-        assert_eq!(keys1.channel_id, keys2.channel_id);
-        assert_eq!(keys1.shared_secret, keys2.shared_secret);
-    }
-
-    #[test]
-    fn different_ids_produce_different_keys() {
-        let as_id1 = AccessStructureId([0x42; 32]);
-        let as_id2 = AccessStructureId([0x43; 32]);
-
-        let keys1 = ChannelKeys::from_access_structure_id(&as_id1);
-        let keys2 = ChannelKeys::from_access_structure_id(&as_id2);
-
-        assert_ne!(keys1.channel_id, keys2.channel_id);
-        assert_ne!(keys1.shared_secret, keys2.shared_secret);
-    }
-
-    #[test]
-    fn channel_id_and_shared_secret_are_different() {
-        let as_id = AccessStructureId([0x42; 32]);
-        let keys = ChannelKeys::from_access_structure_id(&as_id);
-
-        assert_ne!(keys.channel_id.0, keys.shared_secret);
+    fn channel_keys_from_access_structure_id_are_pinned() {
+        let keys = ChannelKeys::from_access_structure_id(&AccessStructureId([0x42; 32]));
+        assert_eq!(
+            keys.channel_id.to_hex(),
+            "1313de94eb60f7f5b4958b5d213217e3f385d6a7763921ec58248b47559a4af2"
+        );
+        assert_eq!(
+            hex::encode(keys.shared_secret),
+            "ecd65643e33beb64b70f3d8560dbd517ee90a861c560c3400752a6bc2f9f2fc1"
+        );
     }
 
     #[test]
