@@ -9,6 +9,8 @@ use frostsnap_core::{
 };
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use rand_core::RngCore;
+use schnorr_fun::frost::ShareIndex;
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 struct DefaultEnv;
 impl Env for DefaultEnv {}
@@ -25,8 +27,34 @@ fn two_coordinators() {
         KeyPurpose::Test,
         &mut rng,
     );
+    let devices_in_order = begin.devices_in_order.clone();
     run.start_remote_keygen(begin, &mut rng);
     run.run_until_finished(&mut DefaultEnv, &mut rng).unwrap();
+
+    // Each coordinator records shares for its own devices only, at the index the keygen gave them.
+    for participant in &run.participants {
+        let access_structure = participant
+            .coordinator
+            .iter_access_structures()
+            .next()
+            .unwrap();
+        assert_eq!(access_structure.threshold(), 2);
+        let expected: BTreeMap<_, _> = participant
+            .devices
+            .keys()
+            .map(|device_id| {
+                let position = devices_in_order
+                    .iter()
+                    .position(|d| d == device_id)
+                    .unwrap();
+                (
+                    *device_id,
+                    ShareIndex::from(NonZeroU32::new(position as u32 + 1).unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(access_structure.device_to_share_indicies(), expected);
+    }
 
     let keys: Vec<_> = run
         .participants

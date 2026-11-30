@@ -1,17 +1,13 @@
 use super::{
-    keys::{BeginKeygen, KeyMutation},
-    BroadcastPayload, CompleteKey, CoordinatorSend, CoordinatorToUserKeyGenMessage,
-    CoordinatorToUserMessage, KeyPurpose, Mutation,
+    keys::BeginKeygen, BroadcastPayload, CoordinatorSend, CoordinatorToUserKeyGenMessage,
+    CoordinatorToUserMessage, KeyPurpose,
 };
 use crate::{
     message::{
         keygen::{self, Keygen},
         KeyGenAck, KeyGenResponse,
     },
-    symmetric_encryption::Ciphertext,
-    tweak::Xpub,
-    AccessStructureId, AccessStructureKind, AccessStructureRef, ActionError, DeviceId, Error,
-    KeygenId, MasterAppkey, SessionHash,
+    ActionError, DeviceId, Error, KeygenId, SessionHash,
 };
 use alloc::{
     boxed::Box,
@@ -96,6 +92,7 @@ pub(super) enum RemoteKeygenPhase {
     },
     NeedsFinalize {
         root_shared_key: SharedKey,
+        device_to_share_index: BTreeMap<DeviceId, ShareIndex>,
     },
     #[doc(hidden)]
     Transitioning,
@@ -279,12 +276,7 @@ fn process_remote_keygen_msg(
                 ]);
 
                 if state.local_devices.is_empty() {
-                    let root_shared_key = certified_keygen
-                        .verified_agg_input()
-                        .shared_key()
-                        .non_zero()
-                        .expect("can't be zero, we contributed to it");
-                    state.phase = RemoteKeygenPhase::NeedsFinalize { root_shared_key };
+                    state.phase = needs_finalize(&certified_keygen, &state.devices_in_order);
                 } else {
                     state.phase = RemoteKeygenPhase::WaitingForAcks {
                         certified_keygen,
@@ -331,17 +323,43 @@ fn process_remote_keygen_msg(
             })];
 
             if all_acks_received {
-                let root_shared_key = certified_keygen
-                    .verified_agg_input()
-                    .shared_key()
-                    .non_zero()
-                    .expect("can't be zero, we contributed to it");
-
-                state.phase = RemoteKeygenPhase::NeedsFinalize { root_shared_key };
+                state.phase = needs_finalize(certified_keygen, &state.devices_in_order);
             }
 
             Ok(outgoing)
         }
+    }
+}
+
+/// Takes each device's share index from the keygen's receiver keys, as local keygen does.
+fn needs_finalize(
+    certified_keygen: &certpedpop::CertifiedKeygen<vrf_cert::CertVrfProof>,
+    devices_in_order: &[DeviceId],
+) -> RemoteKeygenPhase {
+    let verified_agg_input = certified_keygen.verified_agg_input();
+    assert_eq!(
+        verified_agg_input.n_receivers(),
+        devices_in_order.len(),
+        "chilldkg receiver count must match devices_in_order"
+    );
+    let device_to_share_index = devices_in_order
+        .iter()
+        .zip(verified_agg_input.receiver_keys())
+        .map(|(device, (share_index, receiver_key))| {
+            assert_eq!(
+                device.pubkey(),
+                receiver_key,
+                "device order must match keygen receiver order"
+            );
+            (*device, share_index)
+        })
+        .collect();
+    RemoteKeygenPhase::NeedsFinalize {
+        root_shared_key: verified_agg_input
+            .shared_key()
+            .non_zero()
+            .expect("can't be zero, we contributed to it"),
+        device_to_share_index,
     }
 }
 
@@ -590,72 +608,32 @@ impl super::FrostCoordinator {
             .active_keygens
             .remove(&keygen_id)
             .ok_or_else(|| ActionError::StateInconsistent("no such remote keygen".into()))?;
-        let RemoteKeygenPhase::NeedsFinalize { root_shared_key } = state.phase else {
+        let RemoteKeygenPhase::NeedsFinalize {
+            root_shared_key,
+            device_to_share_index,
+        } = state.phase
+        else {
             self.remote_keygen.active_keygens.insert(keygen_id, state);
             return Err(ActionError::StateInconsistent(
                 "remote keygen not ready to finalize".into(),
             ));
         };
 
-        // Build the access-structure metadata. Same shape `mutate_new_key`
-        // produces for local keygen; reproduced here so the remote-keygen
-        // path stays self-contained and so we can constrain the per-device
-        // share mutations to *our* devices.
-        let rootkey = root_shared_key.public_key();
-        let xpub_root = Xpub::from_rootkey(root_shared_key);
-        let app_shared_key = xpub_root.rootkey_to_master_appkey();
-        let access_structure_id =
-            AccessStructureId::from_app_poly(app_shared_key.key.point_polynomial());
-        let encrypted_rootkey = Ciphertext::encrypt(encryption_key, &rootkey, rng);
-        let master_appkey = MasterAppkey::from_xpub_unchecked(&app_shared_key);
-        let key_id = master_appkey.key_id();
-        let access_structure_ref = AccessStructureRef {
-            key_id,
-            access_structure_id,
-        };
-
-        if self.get_frost_key(key_id).is_none() {
-            self.mutate(Mutation::Keygen(KeyMutation::NewKey {
-                key_name: state.pending_key_name,
-                purpose: state.purpose,
-                complete_key: CompleteKey {
-                    master_appkey,
-                    encrypted_rootkey,
-                    access_structures: Default::default(),
-                },
-            }));
-        }
-
-        self.mutate(Mutation::Keygen(KeyMutation::NewAccessStructure {
-            shared_key: app_shared_key,
-            kind: AccessStructureKind::Master,
-        }));
-
-        // Build the full device→share_index map for ALL devices.
-        let device_to_share_index: BTreeMap<DeviceId, ShareIndex> = state
-            .devices_in_order
+        // Record shares only for our own devices. We don't hold the other coordinators'
+        // encrypted shares, and claiming we do would mislead signing, recovery and backup.
+        let local_share_indices = device_to_share_index
             .iter()
-            .enumerate()
-            .map(|(i, device_id)| {
-                let share_index =
-                    ShareIndex::from(core::num::NonZeroU32::new((i as u32) + 1).expect("i+1 >= 1"));
-                (*device_id, share_index)
-            })
+            .filter(|(device_id, _)| state.local_devices.contains(device_id))
+            .map(|(device_id, share_index)| (*device_id, *share_index))
             .collect();
-
-        // Only record share-index mappings for *our local devices*.
-        // The other coordinators' devices participated in the keygen but we
-        // don't hold their encrypted shares — claiming we do via NewShare
-        // mutations would lie to every later code path that walks the
-        // access structure (signing, recovery, backup).
-        for device_id in &state.local_devices {
-            let share_index = device_to_share_index[device_id];
-            self.mutate(Mutation::Keygen(KeyMutation::NewShare {
-                access_structure_ref,
-                device_id: *device_id,
-                share_index,
-            }));
-        }
+        let access_structure_ref = self.mutate_new_key(
+            state.pending_key_name,
+            root_shared_key,
+            local_share_indices,
+            encryption_key,
+            state.purpose,
+            rng,
+        );
 
         Ok(super::SendFinalizeKeygen {
             local_devices: state.local_devices.iter().copied().collect(),
