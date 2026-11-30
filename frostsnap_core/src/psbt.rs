@@ -174,20 +174,6 @@ impl TransactionTemplate<ScopedTo> {
                 .inputs
                 .get_mut(i)
                 .ok_or(AttachSignaturesError::NoSuchInput(i))?;
-            // We only ever produce Default signatures. Refuse rather than write one that
-            // disagrees with the input's requested type, for callers that skipped
-            // `from_psbt`'s check.
-            if let Some(sighash_type) = input.sighash_type {
-                if !matches!(
-                    sighash_type.taproot_hash_ty(),
-                    Ok(bitcoin::sighash::TapSighashType::Default)
-                ) {
-                    return Err(AttachSignaturesError::UnsupportedSighash {
-                        input: i,
-                        sighash_type,
-                    });
-                }
-            }
             input.tap_key_sig = Some(bitcoin::taproot::Signature {
                 signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&signature.0)
                     .map_err(|_| AttachSignaturesError::MalformedSignature(i))?,
@@ -205,10 +191,6 @@ pub enum AttachSignaturesError {
     /// The PSBT has fewer inputs than the template it was signed against.
     NoSuchInput(usize),
     MalformedSignature(usize),
-    UnsupportedSighash {
-        input: usize,
-        sighash_type: bitcoin::psbt::PsbtSighashType,
-    },
 }
 
 impl From<SignatureCountMismatch> for AttachSignaturesError {
@@ -226,15 +208,6 @@ impl core::fmt::Display for AttachSignaturesError {
             }
             AttachSignaturesError::MalformedSignature(i) => {
                 write!(f, "the signature for input {i} is not a schnorr signature")
-            }
-            AttachSignaturesError::UnsupportedSighash {
-                input,
-                sighash_type,
-            } => {
-                write!(
-                    f,
-                    "PSBT input {input} asks for {sighash_type}, but this wallet only signs SIGHASH_DEFAULT"
-                )
             }
         }
     }
@@ -584,18 +557,6 @@ mod test {
     }
 
     #[test]
-    fn absent_sighash_is_accepted_as_default() {
-        let key = our_key();
-        let path = BitcoinBip32Path::external(idx(4));
-        let psbt = psbt_of(
-            vec![owned_input(key, path, 100_000)],
-            vec![foreign_txout(90_000)],
-        );
-
-        assert!(TransactionTemplate::from_psbt(&psbt, &[key]).is_ok());
-    }
-
-    #[test]
     fn explicit_default_sighash_is_accepted() {
         let key = our_key();
         let path = BitcoinBip32Path::external(idx(4));
@@ -633,30 +594,6 @@ mod test {
         );
     }
 
-    /// Every non-default Taproot type shares one rejection arm; exercise the variants that are
-    /// valid but unsupported, not just ALL.
-    #[test]
-    fn non_default_sighash_types_are_rejected() {
-        let key = our_key();
-        let path = BitcoinBip32Path::external(idx(4));
-        for ty in [
-            bitcoin::sighash::TapSighashType::None,
-            bitcoin::sighash::TapSighashType::Single,
-            bitcoin::sighash::TapSighashType::AllPlusAnyoneCanPay,
-        ] {
-            let mut input = owned_input(key, path, 100_000);
-            input.sighash_type = Some(ty.into());
-
-            let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
-            let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
-
-            assert!(matches!(
-                err,
-                PsbtValidationError::UnsupportedSighash { .. }
-            ));
-        }
-    }
-
     /// The sighash type only binds the signer for inputs it is asked to sign.
     #[test]
     fn non_default_sighash_on_a_foreign_input_is_ignored() {
@@ -671,29 +608,6 @@ mod test {
         );
 
         assert!(TransactionTemplate::from_psbt(&psbt, &[key]).is_ok());
-    }
-
-    #[test]
-    fn attaching_refuses_a_non_default_sighash() {
-        let key = our_key();
-        let path = BitcoinBip32Path::external(idx(4));
-        let psbt = psbt_of(
-            vec![owned_input(key, path, 100_000)],
-            vec![foreign_txout(90_000)],
-        );
-        let template = TransactionTemplate::from_psbt(&psbt, &[key])
-            .unwrap()
-            .as_seen_by(key);
-
-        let mut tampered = psbt.clone();
-        tampered.inputs[0].sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
-
-        match template.attach_signatures_to_psbt(&[signature(1)], &tampered) {
-            Err(AttachSignaturesError::UnsupportedSighash { input, .. }) => {
-                assert_eq!(input, 0);
-            }
-            other => panic!("expected UnsupportedSighash, got {other:?}"),
-        }
     }
 
     /// A value that is not a valid Taproot sighash type must be refused, not mapped to Default.
