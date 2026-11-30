@@ -502,7 +502,7 @@ pub fn my_local_devices(
 // =============================================================================
 
 fn upsert_participant(state: &mut RecoveryLobbyState, pubkey: PublicKey, joined_at_secs: u64) {
-    state
+    let entry = state
         .participants
         .entry(pubkey)
         .or_insert(RecoveryParticipantInfo {
@@ -511,6 +511,8 @@ fn upsert_participant(state: &mut RecoveryLobbyState, pubkey: PublicKey, joined_
             posted_shares: Vec::new(),
             left: false,
         });
+    // Posting again after a Leave means the member came back.
+    entry.left = false;
 }
 
 fn snapshot(state: &RecoveryLobbyState, members: &[GroupMember]) -> RecoveryLobbyEvent {
@@ -877,6 +879,15 @@ mod tests {
         let winning: BTreeSet<_> = recovered.winning_share_refs.iter().copied().collect();
         let expected: BTreeSet<_> = [eid(0xA0), eid(0xA1), eid(0xA2)].into_iter().collect();
         assert_eq!(winning, expected);
+    }
+
+    #[test]
+    fn member_who_posts_after_leaving_is_back() {
+        let mut state = base_state();
+        add_participant(&mut state, pk(1), vec![]);
+        state.participants.get_mut(&pk(1)).unwrap().left = true;
+        upsert_participant(&mut state, pk(1), 0);
+        assert!(!state.participants[&pk(1)].left);
     }
 
     /// Ghost posted_shares (event_id present on the participant but
