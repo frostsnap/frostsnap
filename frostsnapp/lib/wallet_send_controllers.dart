@@ -146,9 +146,25 @@ class AmountInputController with ChangeNotifier {
        _amount = amount,
        _textError = error {
     _textEditingController = TextEditingController();
-    _textEditingController.addListener(
-      () => amountText = _textEditingController.text,
-    );
+    _textEditingController.addListener(_onTextChanged);
+  }
+
+  // The text as of the last change, so a cursor move is not taken for an edit.
+  String _lastText = '';
+  // True while the controller itself rewrites the text, which is not an edit.
+  bool _isSettingText = false;
+
+  void _onTextChanged() {
+    final text = _textEditingController.text;
+    if (text != _lastText && !_isSettingText) _isFromRequest = false;
+    _lastText = text;
+    amountText = text;
+  }
+
+  void _setText(String text) {
+    _isSettingText = true;
+    _textEditingController.text = text;
+    _isSettingText = false;
   }
 
   @override
@@ -166,7 +182,7 @@ class AmountInputController with ChangeNotifier {
   set unit(AmountUnit value) {
     if (value == _unit) return;
     _unit = value;
-    _textEditingController.text = amountText;
+    _setText(amountText);
     notifyListeners();
   }
 
@@ -175,8 +191,45 @@ class AmountInputController with ChangeNotifier {
   int? get amount => _amount;
   set amount(int? v) {
     _amount = v;
-    _textEditingController.text = amountText;
+    _setText(amountText);
     notifyListeners();
+  }
+
+  // The BIP21 request whose amount last filled the field.
+  String? _request;
+  bool _isFromRequest = false;
+
+  /// Whether the field shows a request's amount the user has not edited.
+  bool get isFromRequest => _isFromRequest;
+
+  /// Whether [request] is the one whose amount last filled the field.
+  bool isSameRequest(String request) => request == _request;
+
+  /// Fill the field with the amount a BIP21 [request] asks for.
+  void fillFromRequest(String request, int sats) {
+    _request = request;
+    amount = sats;
+    _isFromRequest = true;
+    // Setting the text reports only when it changes; the owner hears anyway.
+    onAmountChanged(sats);
+  }
+
+  /// Forget the request that filled the field, so pasting it again fills
+  /// the field again. The amount it put there stays.
+  void forgetRequest() => _request = null;
+
+  /// Empty the field and forget the request that filled it.
+  void clear() {
+    _request = null;
+    _isFromRequest = false;
+    amount = null;
+    onAmountChanged(null);
+  }
+
+  /// Report the field's amount again, for when the owner's copy was replaced.
+  /// A field showing an error reports nothing: its amount is a stale one.
+  void reportAmount() {
+    if (error == null) onAmountChanged(_amount);
   }
 
   // Error that can be set externally.

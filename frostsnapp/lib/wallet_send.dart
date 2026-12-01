@@ -19,6 +19,7 @@ import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_send_controllers.dart';
 import 'package:frostsnap/wallet_send_feerate_picker.dart';
+import 'package:frostsnap/wallet_send_recipient.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 
 enum SendPageIndex { recipient, amount, signers }
@@ -683,7 +684,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   void recipientDone(BuildContext context) async {
     // Hardcoded recipient index for now - since only 1 recipient is supported.
-    final submitOkay = addrController.submit(0);
+    final submitOkay = submitRecipient(addrController, amountController);
     if (!submitOkay) {
       // So that we see the address input error.
       setState(() {});
