@@ -382,17 +382,23 @@ class AnimatedQr extends StatefulWidget {
 }
 
 class _AnimatedQrState extends State<AnimatedQr> {
-  late final QrEncoder qrEncoder;
   String? currentData;
+  String? error;
 
   @override
   void initState() {
     super.initState();
-    qrEncoder = QrEncoder(bytes: widget.input);
-    run();
+    final QrEncoder qrEncoder;
+    try {
+      qrEncoder = QrEncoder(bytes: widget.input);
+    } catch (e) {
+      error = displayExceptionMessage(e);
+      return;
+    }
+    run(qrEncoder);
   }
 
-  void run() async {
+  void run(QrEncoder qrEncoder) async {
     while (true) {
       final next = await qrEncoder.nextPart();
       if (!mounted) return;
@@ -403,6 +409,15 @@ class _AnimatedQrState extends State<AnimatedQr> {
 
   @override
   Widget build(BuildContext context) {
+    final error = this.error;
+    if (error != null) {
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(error, textAlign: TextAlign.center),
+        ),
+      );
+    }
     final data = currentData;
     if (data == null) return SizedBox.shrink();
 
