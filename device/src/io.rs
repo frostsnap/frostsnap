@@ -13,6 +13,7 @@ use frostsnap_comms::Direction;
 use frostsnap_comms::MagicBytes;
 use frostsnap_comms::ReceiveSerial;
 use frostsnap_comms::BINCODE_CONFIG;
+use frostsnap_comms::RESET_SIGNAL_BYTE;
 
 use crate::uart_interrupt::{UartHandle, UartNum, UartReceiver};
 
@@ -134,6 +135,14 @@ where
         self.flush();
 
         Ok(())
+    }
+
+    /// Best effort, unlike [`Self::send_reset_signal`]: one byte that never waits for the other side
+    /// to read it. On USB it is dropped if the TX FIFO is full; on UART it waits for one FIFO slot,
+    /// which the line frees at the baud rate.
+    pub fn send_reset_signal_nb(&mut self) {
+        let _ = self.io.write_byte_nb(RESET_SIGNAL_BYTE);
+        self.io.nb_flush();
     }
 
     /// Blocking flush
