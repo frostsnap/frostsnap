@@ -173,10 +173,15 @@ impl Coordinator {
         self.0.start()
     }
 
+    // Sync, like `send_cancel`: each only queues a message, and run from the worker pool they
+    // could reach the device in another order than the app sent them, even after a keygen or a
+    // backup entry the app started later, whose own name preview they would then undo.
+    #[frb(sync)]
     pub fn update_name_preview(&self, id: DeviceId, name: String) -> Result<()> {
         self.0.update_name_preview(id, &name)
     }
 
+    #[frb(sync)]
     pub fn send_cancel(&self, id: DeviceId) {
         event!(Level::WARN, "dart sent cancel");
         self.0.send_cancel(id);

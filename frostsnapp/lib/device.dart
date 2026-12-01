@@ -440,7 +440,7 @@ class _DeviceDetailsState extends State<DeviceDetails> {
               : OutlinedButton(
                   child: Text('Cancel'),
                   onPressed: () async {
-                    await coord.sendCancel(id: id);
+                    coord.sendCancel(id: id);
                     await controller.clearAllActionsNeeded();
                   },
                 ),
