@@ -198,28 +198,6 @@ impl SuperWallet {
             .collect())
     }
 
-    #[frb(sync)]
-    pub fn calculate_available(
-        &self,
-        master_appkey: MasterAppkey,
-        target_addresses: Vec<RustAutoOpaque<Address>>,
-        feerate: f32,
-        max_inputs: Option<u32>,
-    ) -> u64 {
-        let mut wallet = self.inner.lock().unwrap();
-        wallet
-            .calculate_avaliable_value(
-                master_appkey,
-                target_addresses
-                    .into_iter()
-                    .map(|a| a.blocking_read().clone()),
-                feerate,
-                max_inputs.map(|n| n as usize),
-                &CoinChoice::Automatic,
-            )
-            .max(0) as u64
-    }
-
     /// Start building transaction.
     ///
     /// Returns `None` if wallet under `master_appkey` is incomplete.
@@ -242,6 +220,7 @@ impl SuperWallet {
                 confirmation_target: super::transaction::ConfirmationTarget::default(),
                 recipients: Vec::new(),
                 access_id: None,
+                coins: CoinChoice::Automatic,
             })),
         };
         Some(state)
@@ -283,8 +262,8 @@ impl SuperWallet {
     }
 
     /// How many spendable coins a standard restore could miss and would be worth rescuing at
-    /// `feerate`, and their total sats — the wallet's next outgoing transaction consolidates them
-    /// automatically.
+    /// `feerate`, and their total sats — the next outgoing transaction whose coins the wallet
+    /// chooses consolidates them automatically. Frozen coins are not counted.
     ///
     /// `feerate` is the bar for mentioning a coin at all, not a price: nothing is spent here, and
     /// the caller decides what counts as worth rescuing. What a rescue actually moves is decided
