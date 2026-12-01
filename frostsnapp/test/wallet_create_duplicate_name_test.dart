@@ -1,9 +1,9 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:frostsnap/device_setup_step.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/lib.dart';
-import 'package:frostsnap/wallet_create.dart';
 
 // Regression guard for PR #505's duplicate-device-name check (the false positive fixed here).
 // The wallet-create form retains a device's typed name after it disconnects, but only the

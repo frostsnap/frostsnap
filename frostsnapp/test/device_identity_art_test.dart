@@ -6,13 +6,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/device_colors.dart';
 import 'package:frostsnap/device_identity_art.dart';
+import 'package:frostsnap/device_setup_step.dart';
 import 'package:frostsnap/genuine_badge.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/firmware.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/theme.dart';
-import 'package:frostsnap/wallet_create.dart';
 import 'package:google_fonts/google_fonts.dart';
 
 import 'support/rust_lib.dart';
