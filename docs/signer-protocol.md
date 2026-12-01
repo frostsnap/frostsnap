@@ -514,7 +514,7 @@ bad, but how many run one maker's firmware.
   app working with the bad signer gets that one share anyway, which is still fewer than *t*.
 - **A signer must stay safe whatever the app does.** It never uses a nonce twice: it saves its nonce
   state before any signature share leaves, and never goes back to an earlier nonce (#694).
-- **Shared code:** signers built on the same libraries share their bugs. This protocol doesn't
+- **Shared code.** Signers built on the same libraries share their bugs. This protocol doesn't
   require any one implementation, and closer alignment with BIP 445 (section 9) would let signers
   share less.
 
