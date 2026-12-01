@@ -27,7 +27,7 @@ use frostsnap_coordinator::wait_for_single_device::{
 };
 use frostsnap_coordinator::{
     AppMessageBody, DeviceChange, DeviceMode, FirmwareVersion, Sink, UiProtocol, UiStack,
-    UsbSender, UsbSerialManager, ValidatedFirmwareBin, WaitForToUserMessage,
+    UsbSender, UsbSerialManager, ValidatedFirmwareBin, WaitForToUserMessage, Waiter,
 };
 use frostsnap_core::coordinator::restoration::{
     PendingConsolidation, PhysicalBackupPhase, RecoverShare, RestorationState, ToUserRestoration,
@@ -691,8 +691,8 @@ impl FfiCoordinator {
             if let Some(keygen_id) = keygen_id {
                 coordinator.MUTATE_NO_PERSIST().cancel_keygen(keygen_id);
             }
-            drop(ui_stack);
-            drop(coordinator);
+            // Queued before the stack is free again, so a protocol started next, such as a
+            // backup entry, queues its messages after this Cancel rather than ahead of it.
             self.usb_sender.send_cancel_all();
         }
     }
@@ -1158,8 +1158,23 @@ impl FfiCoordinator {
     pub fn tell_device_to_enter_physical_backup(
         &self,
         device_id: DeviceId,
+        device_name: &str,
         sink: impl Sink<EnterPhysicalBackupState>,
     ) -> Result<()> {
+        let device_name = match DeviceName::try_from(device_name) {
+            Ok(device_name) => device_name,
+            Err(e) => {
+                // An error returned here never reaches the Dart stream, so report it as an abort,
+                // which the restoration flow already handles.
+                sink.send(EnterPhysicalBackupState {
+                    device_id,
+                    entered: None,
+                    saved: false,
+                    abort: Some(format!("invalid device name: {e}")),
+                });
+                return Ok(());
+            }
+        };
         let device_list = self.device_list.clone();
         let coordinator = self.coordinator.clone();
         let key_event_stream = self.key_event_stream.clone();
@@ -1181,7 +1196,7 @@ impl FfiCoordinator {
                 }
             }
         });
-        let proto = EnterPhysicalBackup::new(sink, device_id);
+        let proto = EnterPhysicalBackup::new(sink, device_id, device_name);
         self.start_protocol(proto);
         Ok(())
     }
@@ -1218,34 +1233,17 @@ impl FfiCoordinator {
     }
 
     /// Returns whether the device confirmed the save. If it went first it may still have saved
-    /// the backup, but nothing says so.
+    /// the backup, but nothing says so. Fails, having sent nothing, if the backup's entry ended
+    /// or the restoration is gone.
     // XXX: Cannot be called during another UI protocol
     pub fn tell_device_to_save_physical_backup(
         &self,
         phase: PhysicalBackupPhase,
         restoration_id: RestorationId,
         device_name: String,
-    ) -> bool {
-        let request: Vec<_> = self
-            .coordinator
-            .lock()
-            .unwrap()
-            .MUTATE_NO_PERSIST()
-            .tell_device_to_save_physical_backup(phase, restoration_id)
-            .into_iter()
-            .collect();
-        if request.is_empty() {
-            // No such restoration, so there is nothing to ask the device.
-            return false;
-        }
-
-        {
-            let mut db = self.db.lock().unwrap();
-            self.commit_device_name_locally(&mut db, phase.from, &device_name);
-        }
-
+    ) -> Result<bool> {
         // hook into to user messages to see when it is successfully saved
-        let success = self.send_and_wait_for_confirmation(phase.from, request, move |to_user| {
+        let confirms = move |to_user: CoordinatorToUserMessage| {
             if let &CoordinatorToUserMessage::Restoration(
                 ToUserRestoration::PhysicalBackupSaved {
                     device_id,
@@ -1259,7 +1257,32 @@ impl FfiCoordinator {
                     && share_index == phase.backup.share_image.index;
             }
             false
-        });
+        };
+        let confirmation = {
+            let mut coord = self.coordinator.lock().unwrap();
+            // Held until the save is queued, so the worker can't end the entry in between.
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            backup_still_entered(&mut ui_stack, &phase)?;
+            let request: Vec<_> = coord
+                .MUTATE_NO_PERSIST()
+                .tell_device_to_save_physical_backup(phase, restoration_id)
+                .into_iter()
+                .collect();
+            if request.is_empty() {
+                // Nothing goes out, so the save is refused, not unconfirmed.
+                return Err(anyhow!(
+                    "the restoration this backup was going into no longer exists"
+                ));
+            }
+            self.send_with_waiter(&mut ui_stack, phase.from, request, confirms)
+        };
+
+        {
+            let mut db = self.db.lock().unwrap();
+            self.commit_device_name_locally(&mut db, phase.from, &device_name);
+        }
+
+        let success = confirmed(confirmation);
         if success {
             self.device_list.lock().unwrap().set_recovery_mode(
                 phase.from,
@@ -1274,7 +1297,7 @@ impl FfiCoordinator {
         }
         // Even unconfirmed: a confirmation taken before the waiting stopped still counted.
         self.emit_key_state();
-        success
+        Ok(success)
     }
 
     /// This is for telling a device that a physical backup it just entered is ready to be used
@@ -1289,24 +1312,8 @@ impl FfiCoordinator {
         encryption_key: SymmetricKey,
         device_name: String,
     ) -> Result<bool> {
-        let request = {
-            let mut coordinator = self.coordinator.lock().unwrap();
-            coordinator
-                .MUTATE_NO_PERSIST()
-                .tell_device_to_consolidate_physical_backup(
-                    phase,
-                    access_structure_ref,
-                    encryption_key,
-                )?
-        };
-
-        {
-            let mut db = self.db.lock().unwrap();
-            self.commit_device_name_locally(&mut db, phase.from, &device_name);
-        }
-
         // hook into to user messages to see when it is successfully consolidated
-        let success = self.send_and_wait_for_confirmation(phase.from, request, move |to_user| {
+        let confirms = move |to_user: CoordinatorToUserMessage| {
             if let &CoordinatorToUserMessage::Restoration(
                 ToUserRestoration::FinishedConsolidation {
                     device_id,
@@ -1320,8 +1327,29 @@ impl FfiCoordinator {
                     && share_index == phase.backup.share_image.index;
             }
             false
-        });
+        };
+        let confirmation = {
+            let mut coordinator = self.coordinator.lock().unwrap();
+            // Held until the consolidation is queued, so the worker can't end the entry in
+            // between.
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            backup_still_entered(&mut ui_stack, &phase)?;
+            let request = coordinator
+                .MUTATE_NO_PERSIST()
+                .tell_device_to_consolidate_physical_backup(
+                    phase,
+                    access_structure_ref,
+                    encryption_key,
+                )?;
+            self.send_with_waiter(&mut ui_stack, phase.from, request, confirms)
+        };
 
+        {
+            let mut db = self.db.lock().unwrap();
+            self.commit_device_name_locally(&mut db, phase.from, &device_name);
+        }
+
+        let success = confirmed(confirmation);
         if !success {
             self.coordinator
                 .lock()
@@ -1347,26 +1375,34 @@ impl FfiCoordinator {
         request: impl IntoIterator<Item = CoordinatorSend>,
         confirms: impl FnMut(CoordinatorToUserMessage) -> bool + Send + 'static,
     ) -> bool {
-        let (waiting, confirmed) = WaitForToUserMessage::new([device_id], confirms);
-        {
-            // The worker removes a device from the list and tells the UI protocols it went under
-            // one `ui_stack` lock, so checking the list under it leaves no gap for a disconnect.
-            let mut ui_stack = self.ui_stack.lock().unwrap();
-            if self
-                .device_list
-                .lock()
-                .unwrap()
-                .get_device(device_id)
-                .is_none()
-            {
-                return false;
-            }
-            ui_stack.push(waiting);
-        }
-        // Only once something is listening: the device may answer at once.
-        self.usb_sender.send_from_core(request);
+        let confirmation = self.send_with_waiter(
+            &mut self.ui_stack.lock().unwrap(),
+            device_id,
+            request,
+            confirms,
+        );
+        confirmed(confirmation)
+    }
 
-        confirmed.recv().expect("unreachable")
+    /// Puts a waiter for the message to the user that `confirms` on `ui_stack`, then queues
+    /// `request` for `device_id`. Returns the waiter's answer to come, or `None`, having sent
+    /// nothing, if the device isn't connected.
+    ///
+    /// The caller holds `ui_stack` throughout. The worker removes a device from the list and tells
+    /// the UI protocols it went under that lock, so checking the list leaves no gap for a
+    /// disconnect, and the waiter is listening before the device can answer.
+    fn send_with_waiter(
+        &self,
+        ui_stack: &mut UiStack,
+        device_id: DeviceId,
+        request: impl IntoIterator<Item = CoordinatorSend>,
+        confirms: impl FnMut(CoordinatorToUserMessage) -> bool + Send + 'static,
+    ) -> Option<Waiter> {
+        self.device_list.lock().unwrap().get_device(device_id)?;
+        let (waiting, confirmation) = WaitForToUserMessage::new([device_id], confirms);
+        ui_stack.push(waiting);
+        self.usb_sender.send_from_core(request);
+        Some(confirmation)
     }
 
     /// i.e. do a consolidation
@@ -1549,6 +1585,26 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
     api::coordinator::KeyState { keys, restoring }
 }
 
+/// Waits for the answer from [`FfiCoordinator::send_with_waiter`]. False if nothing was sent, or
+/// the device went before it confirmed.
+fn confirmed(confirmation: Option<Waiter>) -> bool {
+    confirmation.is_some_and(|confirmation| confirmation.recv().expect("unreachable"))
+}
+
+/// A save or consolidation asks the device for the backup it entered. An unplug or reconnect ends
+/// the entry and drops the backup on the device, which would then panic at the request.
+fn backup_still_entered(ui_stack: &mut UiStack, phase: &PhysicalBackupPhase) -> Result<()> {
+    let entered = ui_stack
+        .get_mut::<EnterPhysicalBackup>()
+        .is_some_and(|entry| entry.holds(phase));
+    if !entered {
+        return Err(anyhow!(
+            "the device was unplugged or reconnected after the backup was entered, so it needs entering again"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1694,6 +1750,72 @@ mod test {
             .is_none());
     }
 
+    /// An unplug or reconnect ends a backup entry and drops the backup on the device, which a
+    /// save or consolidation of its phase would then panic. Without the entry nothing is sent,
+    /// and the call returns at once instead of waiting for a device that can't answer.
+    #[test]
+    fn saving_a_backup_whose_entry_ended_sends_nothing() {
+        use frostsnap_core::schnorr_fun::{
+            frost::ShareImage,
+            fun::{marker::*, Scalar},
+        };
+        let mut rng = rand::thread_rng();
+        let ffi = ffi_coordinator();
+        let restoration_id = ffi
+            .start_restoring_wallet("w".into(), Some(1), KeyPurpose::Test)
+            .unwrap();
+        let phase = PhysicalBackupPhase {
+            backup: message::EnteredPhysicalBackup {
+                enter_physical_id: frostsnap_core::EnterPhysicalId::new(&mut rng),
+                share_image: ShareImage {
+                    index: Scalar::<Secret, NonZero>::one().public(),
+                    image: Point::random(&mut rng).mark_zero(),
+                },
+            },
+            from: DeviceId::new(Point::random(&mut rng)),
+        };
+
+        let (done, result) = std::sync::mpsc::channel();
+        let saver = ffi.clone();
+        std::thread::spawn(move || {
+            done.send(saver.tell_device_to_save_physical_backup(
+                phase,
+                restoration_id,
+                "Alpha".into(),
+            ))
+            .unwrap()
+        });
+        let saved = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the save waited for the device");
+        assert!(saved.unwrap_err().to_string().contains("entering again"));
+        // Had the save gone out, the coordinator would take the device's confirmation of it.
+        let confirmation = message::DeviceToCoordinatorMessage::Restoration(
+            message::DeviceRestoration::PhysicalSaved(phase.backup.share_image),
+        );
+        assert!(ffi
+            .coordinator
+            .lock()
+            .unwrap()
+            .MUTATE_NO_PERSIST()
+            .recv_device_message(phase.from, confirmation)
+            .is_err());
+
+        let consolidated = ffi.tell_device_to_consolidate_physical_backup(
+            AccessStructureRef {
+                key_id: KeyId([1; 32]),
+                access_structure_id: frostsnap_core::AccessStructureId([2; 32]),
+            },
+            phase,
+            SymmetricKey([3; 32]),
+            "Alpha".into(),
+        );
+        assert!(consolidated
+            .unwrap_err()
+            .to_string()
+            .contains("entering again"));
+    }
+
     #[test]
     fn request_device_sign_takes_coordinator_first() {
         let ffi = ffi_coordinator();
@@ -1807,14 +1929,23 @@ mod test {
         call.join().unwrap()
     }
 
-    /// A request that runs `device` as it is sent, like a device answering at once.
+    /// A request that, as it is sent, has `device` answer from a thread of its own, like a device
+    /// answering at once. The answer reaches the UI protocols, as the worker's would, once the
+    /// caller lets go of `ui_stack`. The request must go out while the caller holds `ui_stack`,
+    /// the hold in which the waiter goes up, or the answer could come before anything listens.
     fn request_answered_by(
+        ffi: &Arc<FfiCoordinator>,
         device: impl FnOnce() + Send + 'static,
     ) -> impl IntoIterator<Item = CoordinatorSend> + Send + 'static {
+        let ffi = ffi.clone();
         let mut device = Some(device);
         std::iter::from_fn(move || {
             if let Some(device) = device.take() {
-                device();
+                assert!(
+                    ffi.ui_stack.try_lock().is_err(),
+                    "the request went out without ui_stack held"
+                );
+                std::thread::spawn(device);
             }
             None
         })
@@ -1839,7 +1970,7 @@ mod test {
     fn a_confirmation_sent_straight_back_is_not_missed() {
         let ffi = ffi_coordinator();
         plug_in(&ffi, DEVICE);
-        let request = request_answered_by({
+        let request = request_answered_by(&ffi, {
             let ffi = ffi.clone();
             move || tell_user(&ffi, saved(DEVICE))
         });
@@ -1855,7 +1986,7 @@ mod test {
     fn a_disconnect_as_the_request_goes_out_is_not_missed() {
         let ffi = ffi_coordinator();
         plug_in(&ffi, DEVICE);
-        let request = request_answered_by({
+        let request = request_answered_by(&ffi, {
             let ffi = ffi.clone();
             move || unplug(&ffi, DEVICE)
         });
@@ -1955,6 +2086,30 @@ mod test {
         }
     }
 
+    /// Has `from` enter a backup of `share_image`, as the restoration flow does before it saves or
+    /// consolidates the phase this returns. Without the entry, neither would go out.
+    fn entered_backup(
+        ffi: &FfiCoordinator,
+        from: DeviceId,
+        share_image: ShareImage,
+    ) -> PhysicalBackupPhase {
+        ffi.tell_device_to_enter_physical_backup(from, "d", ())
+            .unwrap();
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        let entry = ui_stack.get_mut::<EnterPhysicalBackup>().unwrap();
+        let phase = PhysicalBackupPhase {
+            backup: message::EnteredPhysicalBackup {
+                enter_physical_id: entry.enter_physical_id(),
+                share_image,
+            },
+            from,
+        };
+        ui_stack.process_to_user_message(CoordinatorToUserMessage::Restoration(
+            ToUserRestoration::PhysicalBackupEntered(Box::new(phase)),
+        ));
+        phase
+    }
+
     /// A 2-of-n key with the fingerprint restorations look for, so its backups restore it.
     fn backed_up_key(ffi: &FfiCoordinator) -> SharedKey {
         let mut rng = rand::thread_rng();
@@ -1981,6 +2136,7 @@ mod test {
     ) -> std::thread::JoinHandle<bool> {
         spawn_waiting_call(ffi, move |ffi| {
             ffi.tell_device_to_save_physical_backup(phase, restoration_id, "d".into())
+                .expect("the backup's entry ended")
         })
     }
 
@@ -2012,7 +2168,7 @@ mod test {
         ffi.sub_key_events(key_states.clone());
         let key = backed_up_key(&ffi);
         let restoration_id = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
         plug_in(&ffi, DEVICE);
 
         let saving = save_physical_backup(&ffi, phase, restoration_id);
@@ -2032,7 +2188,7 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let restoration_id = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
 
         unconfirmed_save(&ffi, phase, restoration_id);
 
@@ -2048,10 +2204,10 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let restoration_id = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
         unconfirmed_save(&ffi, phase, restoration_id);
 
-        let again = physical_backup(DEVICE, phase.backup.share_image);
+        let again = entered_backup(&ffi, DEVICE, phase.backup.share_image);
         let check = ffi
             .inner()
             .check_physical_backup_compatible_with_restoration(restoration_id, again, WALLET_KEY);
@@ -2071,7 +2227,7 @@ mod test {
         ffi.sub_key_events(key_states.clone());
         let key = backed_up_key(&ffi);
         let restoration_id = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
         unconfirmed_save(&ffi, phase, restoration_id);
 
         let held = held_after_save(phase);
@@ -2118,7 +2274,7 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let first = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
         unconfirmed_save(&ffi, phase, first);
         let second = start_restoring(&ffi);
 
@@ -2149,7 +2305,7 @@ mod test {
         ffi.sub_key_events(key_states.clone());
         let key = backed_up_key(&ffi);
         let first = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
         plug_in(&ffi, DEVICE);
         let saving = save_physical_backup(&ffi, phase, first);
         {
@@ -2184,7 +2340,7 @@ mod test {
         let access_structure_ref = restore_from_physical_backups(&ffi, &key);
         let key_states = KeyStates::default();
         ffi.sub_key_events(key_states.clone());
-        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 3));
         plug_in(&ffi, DEVICE);
         let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
         {
@@ -2210,7 +2366,7 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let first = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
         unconfirmed_save(&ffi, phase, first);
 
         ffi.cancel_restoration(first).unwrap();
@@ -2218,19 +2374,20 @@ mod test {
         assert_eq!(kept_for(&ffi, phase.backup.share_image), None);
     }
 
-    /// Nothing is sent for a restoration the coordinator doesn't have, so nothing will confirm it.
+    /// Nothing is sent for a restoration the coordinator doesn't have, so the save is refused
+    /// rather than left unconfirmed, where the app would offer to try the restoration again.
     #[test]
-    fn save_to_a_missing_restoration_is_not_confirmed() {
+    fn a_save_to_a_missing_restoration_is_refused() {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         plug_in(&ffi, DEVICE);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
 
         let saving = spawn_call(&ffi, move |ffi| {
             ffi.tell_device_to_save_physical_backup(phase, RestorationId([9; 16]), "d".into())
         });
 
-        assert!(!join_in_time(saving));
+        assert!(join_in_time(saving).is_err());
     }
 
     #[test]
@@ -2238,10 +2395,10 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let restoration_id = start_restoring(&ffi);
-        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
         unconfirmed_save(&ffi, phase, restoration_id);
 
-        let replacement = physical_backup(DeviceId([5; 33]), phase.backup.share_image);
+        let replacement = entered_backup(&ffi, DeviceId([5; 33]), phase.backup.share_image);
         let check = ffi
             .inner()
             .check_physical_backup_compatible_with_restoration(
@@ -2263,7 +2420,11 @@ mod test {
     ) -> AccessStructureRef {
         let restoration_id = start_restoring(ffi);
         for index in [1, 2] {
-            let phase = physical_backup(DeviceId([10 + index as u8; 33]), share_image(key, index));
+            let phase = entered_backup(
+                ffi,
+                DeviceId([10 + index as u8; 33]),
+                share_image(key, index),
+            );
             plug_in(ffi, phase.from);
             let saving = save_physical_backup(ffi, phase, restoration_id);
             device_says(ffi, phase.from, saved_message(phase));
@@ -2303,7 +2464,7 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let access_structure_ref = restore_from_physical_backups(&ffi, &key);
-        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 3));
         plug_in(&ffi, DEVICE);
 
         let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
@@ -2326,7 +2487,7 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let access_structure_ref = restore_from_physical_backups(&ffi, &key);
-        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 3));
         plug_in(&ffi, DEVICE);
 
         let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
@@ -2351,7 +2512,7 @@ mod test {
         let ffi = ffi_coordinator();
         let key = backed_up_key(&ffi);
         let access_structure_ref = restore_from_physical_backups(&ffi, &key);
-        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 3));
         plug_in(&ffi, DEVICE);
         let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
         unplug(&ffi, DEVICE);
@@ -2376,5 +2537,35 @@ mod test {
             access_structure_ref,
             phase.backup.share_image.index
         ));
+    }
+
+    /// A Rust error from a stream call never reaches the Dart stream, so a name the device can't
+    /// take comes back as an abort, which the restoration flow already handles.
+    #[test]
+    fn enter_physical_backup_reports_an_invalid_name_as_an_abort() {
+        #[derive(Clone, Default)]
+        struct Collect(Arc<Mutex<Vec<EnterPhysicalBackupState>>>);
+        impl Sink<EnterPhysicalBackupState> for Collect {
+            fn send(&self, state: EnterPhysicalBackupState) {
+                self.0.lock().unwrap().push(state);
+            }
+        }
+
+        let ffi = ffi_coordinator();
+        let states = Collect::default();
+        let too_long =
+            "x".repeat(frostsnap_coordinator::frostsnap_comms::DEVICE_NAME_MAX_LENGTH + 1);
+        ffi.tell_device_to_enter_physical_backup(DeviceId([1; 33]), &too_long, states.clone())
+            .unwrap();
+
+        let states = states.0.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(states[0].abort.is_some());
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+            .is_none());
     }
 }

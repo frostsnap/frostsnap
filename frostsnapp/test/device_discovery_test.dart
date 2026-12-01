@@ -135,6 +135,7 @@ class _FakeCoordinator extends _Stub implements Coordinator {
   @override
   Stream<EnterPhysicalBackupState> tellDeviceToEnterPhysicalBackup({
     required DeviceId deviceId,
+    required String deviceName,
   }) => (backupEntry = StreamController()).stream;
 
   @override
