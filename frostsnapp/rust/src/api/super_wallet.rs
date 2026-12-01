@@ -78,6 +78,43 @@ impl SuperWallet {
         Ok(wallet)
     }
 
+    /// The returned handler owns the receiving ends of the client's channels, so keep it alive for
+    /// as long as the wallet is used.
+    #[cfg(test)]
+    pub(crate) fn in_memory(
+        network: BitcoinNetwork,
+    ) -> (
+        SuperWallet,
+        frostsnap_coordinator::bitcoin::chain_sync::ConnectionHandler,
+    ) {
+        use frostsnap_coordinator::bitcoin::{chain_sync::ElectrumConfig, tofu::trusted_certs};
+        use frostsnap_coordinator::{persist::Persisted, settings::ElectrumEnabled};
+
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let trusted = {
+            let mut conn = db.lock().unwrap();
+            Persisted::<trusted_certs::TrustedCertificates>::new(&mut *conn, network).unwrap()
+        };
+        let (chain_sync, handler) = ChainClient::new(
+            bitcoin::constants::genesis_block(network).block_hash(),
+            ElectrumConfig {
+                enabled: ElectrumEnabled::None,
+                primary: String::new(),
+                backup: String::new(),
+            },
+            trusted,
+            db.clone(),
+        );
+        let inner = CoordSuperWallet::load_or_init(db, network, chain_sync.clone()).unwrap();
+        let wallet = SuperWallet {
+            inner: Arc::new(Mutex::new(inner)),
+            wallet_streams: Default::default(),
+            chain_sync,
+            network,
+        };
+        (wallet, handler)
+    }
+
     pub fn sub_tx_state(
         &self,
         master_appkey: MasterAppkey,

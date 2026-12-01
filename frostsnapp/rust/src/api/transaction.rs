@@ -361,8 +361,10 @@ impl BuildTxState {
         Ok(SendPlan(plan))
     }
 
-    #[frb(sync)]
-    pub fn set_recipient_with_uri(&self, recipient: u32, uri: &str) -> Result<(), String> {
+    /// Sets only the address. Returns the URI's amount, if it carried one, for the amount field to
+    /// take up: the field is the one writer of the recipient's amount.
+    #[frb(sync, type_64bit_int)]
+    pub fn set_recipient_with_uri(&self, recipient: u32, uri: &str) -> Result<Option<u64>, String> {
         let info = self
             .super_wallet
             .network
@@ -370,21 +372,12 @@ impl BuildTxState {
 
         let mut inner = self.inner.write().unwrap();
         let r = inner.get_or_create_recipient(recipient);
-
-        let mut changed = false;
         if r.address.as_ref() != Some(&info.address) {
             r.address = Some(info.address);
-            changed = true;
-        }
-        if r.amount != info.amount.map(AmountType::Value) {
-            r.amount = info.amount.map(AmountType::Value);
-            changed = true;
-        }
-        if changed {
             self._trigger_changed();
         }
 
-        Ok(())
+        Ok(info.amount)
     }
 
     #[frb(sync)]
@@ -584,6 +577,64 @@ pub fn parse_amount(text: &str, denomination: AmountDenomination) -> Result<u64,
 #[cfg(test)]
 mod test {
     use super::*;
+    use frostsnap_core::coordinator::{CompleteKey, CoordFrostKey};
+    use frostsnap_core::schnorr_fun::fun::{g, G};
+    use frostsnap_core::{device::KeyPurpose, SymmetricKey};
+
+    // The BIP173 test vector: the address of private key 1, so nobody's funds.
+    const TESTNET_ADDR: &str = "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx";
+
+    fn build_tx_state() -> (
+        BuildTxState,
+        frostsnap_coordinator::bitcoin::chain_sync::ConnectionHandler,
+    ) {
+        let network = bitcoin::Network::Signet;
+        let (super_wallet, handler) = SuperWallet::in_memory(network);
+        let rootkey = g!(2 * G).normalize();
+        let master_appkey = MasterAppkey::derive_from_rootkey(rootkey);
+        let frost_key = FrostKey(CoordFrostKey {
+            key_id: master_appkey.key_id(),
+            complete_key: CompleteKey {
+                master_appkey,
+                encrypted_rootkey: frostsnap_core::Ciphertext::encrypt(
+                    SymmetricKey([0; 32]),
+                    &rootkey,
+                    &mut rand::thread_rng(),
+                ),
+                access_structures: Default::default(),
+            },
+            key_name: "test".into(),
+            purpose: KeyPurpose::Bitcoin(network),
+        });
+        let state = BuildTxState {
+            super_wallet,
+            frost_key,
+            broadcast: Broadcast::default(),
+            is_refreshing: Arc::new(AtomicBool::new(false)),
+            inner: Arc::new(RwLock::new(BuildTxInner {
+                confirmation_estimates: None,
+                confirmation_target: ConfirmationTarget::default(),
+                recipients: Vec::new(),
+                access_id: None,
+            })),
+        };
+        (state, handler)
+    }
+
+    #[test]
+    fn a_uri_sets_only_the_address_and_hands_back_its_amount() {
+        let (state, _handler) = build_tx_state();
+        state.set_amount(0, 5_000);
+
+        let uri_amount = state
+            .set_recipient_with_uri(0, &format!("bitcoin:{TESTNET_ADDR}?amount=0.0001"))
+            .unwrap();
+
+        assert_eq!(uri_amount, Some(10_000));
+        let recipient = state.recipient(0).unwrap();
+        assert_eq!(recipient.address.unwrap().to_string(), TESTNET_ADDR);
+        assert!(recipient.amount == Some(AmountType::Value(5_000)));
+    }
 
     fn btc(text: &str) -> Result<u64, ParseAmountError> {
         parse_amount(text, AmountDenomination::Bitcoin)

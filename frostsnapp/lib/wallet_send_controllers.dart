@@ -5,12 +5,24 @@ import 'package:frostsnap/theme.dart';
 
 const satoshisInOneBtc = 100000000;
 
+sealed class RecipientSubmit {}
+
+class RecipientInvalid extends RecipientSubmit {}
+
+class RecipientUnchanged extends RecipientSubmit {}
+
+class RecipientApplied extends RecipientSubmit {
+  final int? uriAmount;
+  RecipientApplied(this.uriAmount);
+}
+
 class AddressInputController with ChangeNotifier {
   late final TextEditingController controller;
   late final BuildTxState state;
 
   String? _errorText;
   String? _lastSubmitted;
+  String? _applied;
 
   AddressInputController(BuildTxState state) {
     controller = TextEditingController();
@@ -31,20 +43,27 @@ class AddressInputController with ChangeNotifier {
     notifyListeners();
   }
 
-  bool submit(int recipient) {
-    // TODO: There is the URI thing we're not doing here.
+  /// Text already applied is not re-applied: stepping back through the flow re-submits it, and
+  /// re-applying a URI would reset an amount the user has since edited.
+  RecipientSubmit submit(int recipient) {
     _lastSubmitted = controller.text;
+    if (controller.text == _applied) return RecipientUnchanged();
 
+    final int? uriAmount;
     try {
-      state.setRecipientWithUri(recipient: recipient, uri: controller.text);
+      uriAmount = state.setRecipientWithUri(
+        recipient: recipient,
+        uri: controller.text,
+      );
     } on String catch (e) {
       _errorText = e;
-      return false;
+      return RecipientInvalid();
     }
+    _applied = controller.text;
 
     // We always notify listeners on submit (don't check for changes) for simplicity and safety.
     notifyListeners();
-    return true;
+    return RecipientApplied(uriAmount);
   }
 
   String? get errorText => _errorText;
@@ -174,6 +193,12 @@ class AmountInputController with ChangeNotifier {
   int? get amount => _amount;
   set amount(int? v) {
     _amount = v;
+    // Not left to the text listener, which doesn't fire when the text is already the same.
+    if (v != null) {
+      state.setAmount(recipient: 0, amount: v);
+    } else {
+      state.clearAmount(recipient: 0);
+    }
     _textEditingController.text = amountText;
     notifyListeners();
   }
