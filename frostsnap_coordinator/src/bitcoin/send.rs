@@ -5,12 +5,12 @@
 //! keychain indices.
 
 use super::coin_select::{self, SelectCoinsError};
+use super::coins::bip32_path;
 use super::wallet::{CoordSuperWallet, KeychainId};
 use anyhow::{anyhow, Result};
 use bdk_chain::{
     bitcoin::{self, Amount, OutPoint, TxOut},
     indexer::keychain_txout,
-    CanonicalizationParams,
 };
 use bdk_coin_select::{
     Candidate, ChangePolicy, CoinSelector, Drain, DrainWeights, FeeRate, InsufficientFunds, Target,
@@ -21,15 +21,33 @@ use frostsnap_core::{
     tweak::{BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex},
     MasterAppkey,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
-/// A coin a restore with this scan window cannot reach gets force-spent by every plan. From
-/// last used index p a restore derives p+1..=p+window and stalls where no history appears; 20
+/// A coin a restore with this scan window cannot reach gets force-spent by every automatic plan.
+/// From last used index p a restore derives p+1..=p+window and stalls where no history appears; 20
 /// is BIP44's gap limit, the strictest convention in common use, and defending it covers every
 /// wider window too (bdk's default 25 included) — whatever a 20-window crawl reaches, a wider
 /// one reaches a fortiori. It must stay below the wallet's own lookahead — a coin past a bigger
 /// gap never enters the UTXO set, so there is nothing to force.
 const RISKY_GAP: u32 = 20;
+
+/// Which coins a send may spend.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CoinChoice {
+    /// The wallet chooses: the lowest-fee selection from every coin the user has not frozen, plus
+    /// any coin a restore would miss (see [`RISKY_GAP`]).
+    #[default]
+    Automatic,
+    /// The user chose: the send spends exactly these coins, every one of them and nothing else, as
+    /// Bitcoin Core's and Sparrow's coin control do. Choosing is about which coins a transaction
+    /// links on-chain, so the wallet neither drops a coin the user named nor adds one they left
+    /// out — not even a gap-stranded coin it would otherwise rescue, and not to fit an input cap.
+    /// A set, so no coin can be named twice.
+    Manual(BTreeSet<OutPoint>),
+}
 
 /// A finished coin selection that has reserved nothing.
 ///
@@ -211,6 +229,39 @@ impl core::fmt::Display for ConsolidateError {
 
 impl std::error::Error for ConsolidateError {}
 
+/// Why the coins a caller named cannot go into a plan.
+///
+/// Typed rather than a message because a caller that let the user pick coins has to tell this
+/// apart from a balance that falls short: here the choice itself needs fixing, and which coin is
+/// what the user needs to hear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnspendableCoin {
+    /// No coin was named. Spending nothing is not a send, and reading it as "let the wallet
+    /// choose" would spend coins nobody chose.
+    NoneChosen,
+    /// Not an unspent coin of this key: spent since the caller listed it, or never this key's.
+    NotHeld(OutPoint),
+    /// Frozen by the user, and not spent until they unfreeze it.
+    Frozen(OutPoint),
+}
+
+impl fmt::Display for UnspendableCoin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoneChosen => write!(f, "no coins were chosen to spend"),
+            Self::NotHeld(outpoint) => {
+                write!(f, "{outpoint} is not an unspent coin of this wallet")
+            }
+            Self::Frozen(outpoint) => write!(
+                f,
+                "{outpoint} is frozen, and a frozen coin is not spent until it is unfrozen"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UnspendableCoin {}
+
 fn input_candidate(value: u64) -> Candidate {
     Candidate {
         input_count: 1,
@@ -224,7 +275,14 @@ fn worth_moving(value: u64, rate: FeeRate) -> bool {
     input_candidate(value).effective_value(rate) > 0.0
 }
 
-fn group_digits(n: u64) -> String {
+/// A selector with every one of `candidates` selected: what a manual choice spends.
+fn select_all(candidates: &[Candidate]) -> CoinSelector<'_> {
+    let mut cs = CoinSelector::new(candidates);
+    cs.select_all();
+    cs
+}
+
+pub(super) fn group_digits(n: u64) -> String {
     let digits = n.to_string();
     let mut grouped = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -236,7 +294,7 @@ fn group_digits(n: u64) -> String {
     grouped
 }
 
-/// What a send pays.
+/// What a send pays, and from which coins.
 #[derive(Clone, Debug, Default)]
 pub struct SendRequest {
     /// Fixed amounts. May be empty when there is a drain.
@@ -244,7 +302,12 @@ pub struct SendRequest {
     /// Send max: everything left after `recipients` and the fee goes here, with no change back to
     /// the wallet.
     pub drain: Option<bitcoin::Address>,
+    /// The coins the send may spend.
+    pub coins: CoinChoice,
 }
+
+/// A coin as a plan pins it: derivation path, outpoint, and the value it carries.
+type PlannedCoin = (BitcoinBip32Path, OutPoint, u64);
 
 impl CoordSuperWallet {
     /// Coin-select for a send. Reads the wallet and reserves nothing, so a display path may call
@@ -252,6 +315,12 @@ impl CoordSuperWallet {
     ///
     /// With `max_inputs` the plan spends at most that many coins, failing with
     /// [`SelectCoinsError::InputLimitExceeded`] when that can't reach the amount.
+    ///
+    /// Which coins the send may draw on is `request.coins`. A manual choice is spent whole: send
+    /// max is the named coins' total less the fee for spending all of them, and a choice of more
+    /// coins than `max_inputs` fails with the same input-limit error rather than being trimmed. A
+    /// manual choice naming a coin that cannot be spent fails with an [`UnspendableCoin`], so the
+    /// caller can tell a choice that needs fixing from a balance that falls short.
     pub fn plan_send(
         &mut self,
         master_appkey: MasterAppkey,
@@ -260,28 +329,11 @@ impl CoordSuperWallet {
         max_inputs: Option<usize>,
     ) -> Result<SendPlan> {
         self.lazily_initialize_key(master_appkey);
-
-        let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
-            self.tx_graph
-                .graph()
-                .filter_chain_unspents(
-                    self.chain.as_ref(),
-                    self.chain.tip().block_id(),
-                    CanonicalizationParams::default(),
-                    self.tx_graph
-                        .index
-                        .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
-                )
-                .unzip();
-
-        let candidates = utxos
+        let (pool, stranded) = self.coin_pool(master_appkey, &request.coins, max_inputs)?;
+        let manual = matches!(request.coins, CoinChoice::Manual(_));
+        let candidates = pool
             .iter()
-            .map(|utxo| Candidate {
-                input_count: 1,
-                value: utxo.txout.value.to_sat(),
-                weight: TR_KEYSPEND_TXIN_WEIGHT,
-                is_segwit: true,
-            })
+            .map(|&(_, _, value)| input_candidate(value))
             .collect::<Vec<_>>();
 
         let feerate = FeeRate::from_sat_per_vb(feerate);
@@ -303,7 +355,11 @@ impl CoordSuperWallet {
         };
         let (cs, change_value) = match request.drain {
             Some(address) => {
-                let cs = coin_select::select_spendable(&candidates, feerate, max_inputs);
+                let cs = if manual {
+                    select_all(&candidates)
+                } else {
+                    coin_select::select_spendable(&candidates, feerate, max_inputs)
+                };
                 let script_pubkey = address.script_pubkey();
                 // drain_value wants strictly more than min_value, and an output of exactly the
                 // dust limit is standard.
@@ -373,22 +429,36 @@ impl CoordSuperWallet {
                     long_term_feerate_guess,
                 );
 
-                let mut cs = CoinSelector::new(&candidates);
-                for position in self.gap_stranded(master_appkey, &keychain_indices) {
-                    // A coin below its spend cost is the same coin `calculate_avaliable_value`
-                    // leaves out of the spendable figure, so forcing it would both destroy value
-                    // and set a target the selection can no longer fund.
-                    if candidates[position].effective_value(feerate) > 0.0 {
-                        cs.select(position);
+                let cs = if manual {
+                    // Every chosen coin and nothing else, so there is nothing to search.
+                    let cs = select_all(&candidates);
+                    let excess = cs.excess(target, Drain::NONE);
+                    if excess < 0 {
+                        let missing = excess.unsigned_abs();
+                        return Err(SelectCoinsError::InsufficientFunds(InsufficientFunds {
+                            missing,
+                        })
+                        .into());
                     }
-                }
-                let cs = coin_select::select_coins(
-                    cs,
-                    target,
-                    change_policy,
-                    long_term_feerate_guess,
-                    max_inputs,
-                )?;
+                    cs
+                } else {
+                    let mut cs = CoinSelector::new(&candidates);
+                    for position in stranded {
+                        // A coin below its spend cost is the same coin `calculate_avaliable_value`
+                        // leaves out of the spendable figure, so forcing it would both destroy
+                        // value and set a target the selection can no longer fund.
+                        if candidates[position].effective_value(feerate) > 0.0 {
+                            cs.select(position);
+                        }
+                    }
+                    coin_select::select_coins(
+                        cs,
+                        target,
+                        change_policy,
+                        long_term_feerate_guess,
+                        max_inputs,
+                    )?
+                };
                 let change_value = cs.drain_value(target, change_policy);
                 (cs, change_value)
             }
@@ -397,18 +467,7 @@ impl CoordSuperWallet {
         let selected = cs
             .selected_indices()
             .iter()
-            .map(|&position| {
-                let ((_, account_keychain), index) = keychain_indices[position];
-                (
-                    BitcoinBip32Path {
-                        account_keychain,
-                        index: NormalIndex::new(index)
-                            .expect("bdk indexed this utxo against a spk it derived"),
-                    },
-                    utxos[position].outpoint,
-                    utxos[position].txout.value.to_sat(),
-                )
-            })
+            .map(|&position| pool[position])
             .collect();
 
         let recipient_value: u64 = target_outputs.iter().map(|txo| txo.value.to_sat()).sum();
@@ -421,6 +480,54 @@ impl CoordSuperWallet {
         SendPlan::new(master_appkey, selected, target_outputs, change_value, fee)
     }
 
+    /// The coins a send may draw on, and the positions among them of the gap-stranded coins an
+    /// automatic plan forces in. A manual choice is resolved coin by coin before anything is
+    /// priced, so a chosen coin that went stale or was frozen is the error reported rather than
+    /// the shortfall its absence would cause. A manual choice the devices could not sign whole is
+    /// refused as the input limit it hits.
+    fn coin_pool(
+        &mut self,
+        master_appkey: MasterAppkey,
+        coins: &CoinChoice,
+        max_inputs: Option<usize>,
+    ) -> Result<(Vec<PlannedCoin>, Vec<usize>)> {
+        let outpoints = match coins {
+            CoinChoice::Automatic => return Ok(self.automatic_pool(master_appkey)),
+            CoinChoice::Manual(outpoints) if outpoints.is_empty() => {
+                return Err(UnspendableCoin::NoneChosen.into())
+            }
+            CoinChoice::Manual(outpoints) => outpoints,
+        };
+        let chosen = self.owned_unspent(master_appkey, outpoints.iter().copied())?;
+        match max_inputs {
+            Some(max_inputs) if chosen.len() > max_inputs => {
+                Err(SelectCoinsError::InputLimitExceeded { max_inputs }.into())
+            }
+            _ => Ok((chosen, Vec::new())),
+        }
+    }
+
+    /// The coins automatic selection draws on — every unspent coin the user has not frozen — and
+    /// the positions among them of coins a [`RISKY_GAP`]-window restore would miss. Frozen coins
+    /// are gone before any cap applies, so they never take a place under it.
+    fn automatic_pool(&mut self, master_appkey: MasterAppkey) -> (Vec<PlannedCoin>, Vec<usize>) {
+        let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
+            self.unfrozen_unspent(master_appkey).into_iter().unzip();
+        let stranded = self.gap_stranded(master_appkey, &keychain_indices);
+        let pool = keychain_indices
+            .into_iter()
+            .zip(utxos)
+            .map(|(keychain_index, utxo)| {
+                (
+                    bip32_path(keychain_index),
+                    utxo.outpoint,
+                    utxo.txout.value.to_sat(),
+                )
+            })
+            .collect();
+        (pool, stranded)
+    }
+
     /// Positions in `coins` of ones a [`RISKY_GAP`]-window restore cannot discover, found by
     /// simulating its crawl per keychain: the window starts covering the first RISKY_GAP indices,
     /// and each REACHABLE used index u extends it through u + RISKY_GAP. Reachability is
@@ -430,8 +537,9 @@ impl CoordSuperWallet {
     /// "Used" is the indexer's is_used semantics — some txout was indexed there, spent or not —
     /// because spent history feeds a restore's crawl just the same.
     ///
-    /// Only a send without a drain consults this: a drain (send max) already spends every coin
-    /// worth spending, stranded or not, up to the cap.
+    /// Only an automatic send without a drain consults this: a drain (send max) already spends
+    /// every coin worth spending, stranded or not, up to the cap, and a manual choice spends what it
+    /// names (see [`CoinChoice::Manual`]).
     fn gap_stranded(&self, master_appkey: MasterAppkey, coins: &[(KeychainId, u32)]) -> Vec<usize> {
         let mut used: BTreeMap<KeychainId, BTreeSet<u32>> = BTreeMap::new();
         for ((keychain, index), _) in self
@@ -460,21 +568,48 @@ impl CoordSuperWallet {
             .map(|(position, _)| position)
             .collect()
     }
-    /// How many coins the wallet holds — what the "Consolidate (n)" menu action shows and gates on
-    /// (one coin into one coin is a pure fee burn). A plain count: which of them a consolidation
-    /// actually spends depends on the rate the user has not picked yet.
+
+    /// How many coins a whole-wallet consolidation could draw on — every coin the user has not
+    /// frozen. It is what the "Consolidate (n)" menu action shows and gates on (one coin into one
+    /// coin is a pure fee burn). A plain count: which of them a consolidation actually spends
+    /// depends on the rate the user has not picked yet.
     pub fn utxo_count(&mut self, master_appkey: MasterAppkey) -> usize {
-        self.all_unspent(master_appkey).len()
+        self.unfrozen_unspent(master_appkey).len()
     }
 
-    /// Resolve a plan's outpoints into the identities it pins: derivation path and the value each
-    /// carries right now. Every one must still be an unspent coin of this key, since a plan can
-    /// outlive a sync that spends one of its coins.
+    /// Whether every coin `coins` names can still be spent: an unspent coin of this key, and not
+    /// frozen. An automatic choice always can.
+    ///
+    /// For a form still being filled in. The spendable figure skips a chosen coin that has gone
+    /// away, so on its own the form would blame the amount; this says what actually happened, in
+    /// the terms planning would refuse it with.
+    pub fn check_coin_choice(
+        &mut self,
+        master_appkey: MasterAppkey,
+        coins: &CoinChoice,
+    ) -> Result<(), UnspendableCoin> {
+        match coins {
+            CoinChoice::Automatic => Ok(()),
+            CoinChoice::Manual(outpoints) if outpoints.is_empty() => {
+                Err(UnspendableCoin::NoneChosen)
+            }
+            CoinChoice::Manual(outpoints) => self
+                .owned_unspent(master_appkey, outpoints.iter().copied())
+                .map(|_| ()),
+        }
+    }
+
+    /// Resolve outpoints the caller named into the identities a plan pins: derivation path and
+    /// the value each carries right now. Every one must still be an unspent coin of this key — a
+    /// plan can outlive a sync that spends one of its coins, and a manual choice can be made from
+    /// a stale list — and saying which coin is what lets the caller recover. None may be frozen:
+    /// naming a coin is how every explicit spend reaches one, so this is where a freeze is
+    /// enforced against them all.
     fn owned_unspent(
         &mut self,
         master_appkey: MasterAppkey,
         outpoints: impl IntoIterator<Item = OutPoint>,
-    ) -> Result<Vec<(BitcoinBip32Path, OutPoint, u64)>> {
+    ) -> Result<Vec<PlannedCoin>, UnspendableCoin> {
         let held: BTreeMap<OutPoint, (BitcoinBip32Path, u64)> = self
             .all_unspent(master_appkey)
             .into_iter()
@@ -485,34 +620,22 @@ impl CoordSuperWallet {
             .map(|outpoint| {
                 let &(path, value) = held
                     .get(&outpoint)
-                    .ok_or_else(|| anyhow!("{outpoint} is not an unspent coin of this wallet"))?;
+                    .ok_or(UnspendableCoin::NotHeld(outpoint))?;
+                if self.is_frozen(&outpoint) {
+                    return Err(UnspendableCoin::Frozen(outpoint));
+                }
                 Ok((path, outpoint, value))
             })
             .collect()
     }
 
-    /// Every unspent coin, as consolidation identities.
-    fn all_unspent(
-        &mut self,
-        master_appkey: MasterAppkey,
-    ) -> Vec<(BitcoinBip32Path, OutPoint, u64)> {
-        self.lazily_initialize_key(master_appkey);
-        self.tx_graph
-            .graph()
-            .filter_chain_unspents(
-                self.chain.as_ref(),
-                self.chain.tip().block_id(),
-                CanonicalizationParams::default(),
-                self.tx_graph
-                    .index
-                    .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
-            )
-            .map(|(((_, account_keychain), index), utxo)| {
+    /// Every unspent coin, frozen or not, as plan identities.
+    fn all_unspent(&mut self, master_appkey: MasterAppkey) -> Vec<PlannedCoin> {
+        self.unspent(master_appkey)
+            .into_iter()
+            .map(|(keychain_index, utxo)| {
                 (
-                    BitcoinBip32Path {
-                        account_keychain,
-                        index: NormalIndex::new(index).expect("bdk never derives a hardened index"),
-                    },
+                    bip32_path(keychain_index),
                     utxo.outpoint,
                     utxo.txout.value.to_sat(),
                 )
@@ -523,36 +646,14 @@ impl CoordSuperWallet {
     /// The coins a [`RISKY_GAP`]-window restore cannot reach, found the way
     /// [`Self::gap_stranded`] finds them: what the nudge counts and the rescue moves, from one
     /// source, so the remedy always clears the nudge of every coin it is worth moving.
-    fn gap_stranded_coins(
-        &mut self,
-        master_appkey: MasterAppkey,
-    ) -> Vec<(BitcoinBip32Path, OutPoint, u64)> {
-        self.lazily_initialize_key(master_appkey);
-        let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
-            self.tx_graph
-                .graph()
-                .filter_chain_unspents(
-                    self.chain.as_ref(),
-                    self.chain.tip().block_id(),
-                    CanonicalizationParams::default(),
-                    self.tx_graph
-                        .index
-                        .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
-                )
-                .unzip();
-        self.gap_stranded(master_appkey, &keychain_indices)
+    ///
+    /// A frozen coin a restore would miss is left out on purpose. The remedy cannot move it, so
+    /// counting it would raise a nudge nothing clears, and keeping it apart was the user's call.
+    fn gap_stranded_coins(&mut self, master_appkey: MasterAppkey) -> Vec<PlannedCoin> {
+        let (pool, stranded) = self.automatic_pool(master_appkey);
+        stranded
             .into_iter()
-            .map(|position| {
-                let ((_, account_keychain), index) = keychain_indices[position];
-                (
-                    BitcoinBip32Path {
-                        account_keychain,
-                        index: NormalIndex::new(index).expect("bdk never derives a hardened index"),
-                    },
-                    utxos[position].outpoint,
-                    utxos[position].txout.value.to_sat(),
-                )
-            })
+            .map(|position| pool[position])
             .collect()
     }
 
@@ -574,7 +675,9 @@ impl CoordSuperWallet {
             })
     }
 
-    /// Plan merging every coin worth moving at `feerate` into one change output.
+    /// Plan merging every coin worth moving at `feerate` into one change output. A frozen coin is
+    /// left where it is, and it is gone before any cap applies, so the largest coins under the cap
+    /// are the largest the user lets the wallet move.
     ///
     /// Refuses when that would be one coin into one coin, which only pays a fee.
     pub fn plan_consolidate_wallet(
@@ -583,7 +686,8 @@ impl CoordSuperWallet {
         feerate: f32,
         max_inputs: Option<usize>,
     ) -> Result<SendPlan> {
-        let coins = self.all_unspent(master_appkey);
+        let mut coins = self.all_unspent(master_appkey);
+        coins.retain(|(_, outpoint, _)| !self.is_frozen(outpoint));
         self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 2)
     }
 
@@ -610,7 +714,7 @@ impl CoordSuperWallet {
     fn plan_consolidation(
         &mut self,
         master_appkey: MasterAppkey,
-        coins: Vec<(BitcoinBip32Path, OutPoint, u64)>,
+        coins: Vec<PlannedCoin>,
         feerate: f32,
         max_inputs: Option<usize>,
         min_inputs: usize,
@@ -683,9 +787,9 @@ impl CoordSuperWallet {
     /// templates whose indices are at or below the frontier.
     ///
     /// The plan pinned its inputs' immutable identities, so committing re-canonicalizes only
-    /// the plan's own outpoints to re-check the one mutable fact: each must still be unspent —
-    /// a plan can outlive a sync that spends one of its coins. The plan is dead then; the
-    /// caller builds a new one.
+    /// the plan's own outpoints to re-check the two mutable facts: each must still be unspent —
+    /// a plan can outlive a sync that spends one of its coins — and none may have been frozen
+    /// since. The plan is dead then; the caller builds a new one.
     ///
     /// [`FrostCoordinator::reserved_change_indices`]:
     ///     frostsnap_core::coordinator::FrostCoordinator::reserved_change_indices
@@ -785,12 +889,16 @@ pub(crate) mod test {
     use crate::persist::Persisted;
     use crate::settings::ElectrumEnabled;
     use bdk_chain::{
-        bitcoin::{hashes::Hash, BlockHash, TxIn},
-        BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate,
+        bitcoin::{
+            bip32::{ChildNumber, DerivationPath},
+            hashes::Hash,
+            BlockHash, Psbt, TxIn, XOnlyPublicKey,
+        },
+        BlockId, CanonicalizationParams, CheckPoint, ConfirmationBlockTime, TxUpdate,
     };
     use bdk_coin_select::{CoinSelector, Drain};
     use frostsnap_core::schnorr_fun::fun::Point;
-    use frostsnap_core::tweak::NormalIndex;
+    use frostsnap_core::tweak::{AppTweak, AppTweakKind, NormalIndex};
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
 
@@ -822,17 +930,42 @@ pub(crate) mod test {
         )
     }
 
+    /// One input of a fixture PSBT. `claimed` is whether the PSBT names this key as its signer;
+    /// an unclaimed one is read as foreign, and the key does not sign it.
+    struct PsbtInput {
+        coin: OutPoint,
+        path: BitcoinBip32Path,
+        value: u64,
+        claimed: bool,
+    }
+
     struct Fixture {
         wallet: CoordSuperWallet,
         handler: ConnectionHandler,
         master_appkey: MasterAppkey,
         recipient: bitcoin::Address,
         blocks: Vec<BlockId>,
+        /// Where an [`on_disk`](Self::on_disk) fixture keeps its database file.
+        dir: Option<tempfile::TempDir>,
     }
 
     impl Fixture {
+        const DB_FILE: &str = "wallet.sql";
+
         fn new() -> Self {
-            let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+            Self::with_db(rusqlite::Connection::open_in_memory().unwrap(), None)
+        }
+
+        /// A fixture whose database is a file, so [`restart`](Self::restart) can open it afresh
+        /// the way a relaunch does: whatever only the old connection held is gone.
+        fn on_disk() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = rusqlite::Connection::open(dir.path().join(Self::DB_FILE)).unwrap();
+            Self::with_db(conn, Some(dir))
+        }
+
+        fn with_db(conn: rusqlite::Connection, dir: Option<tempfile::TempDir>) -> Self {
+            let db = Arc::new(Mutex::new(conn));
             let (client, handler) = chain_client(&db);
             let master_appkey =
                 MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
@@ -852,6 +985,7 @@ pub(crate) mod test {
                     height: 0,
                     hash: bitcoin::constants::genesis_block(NETWORK).block_hash(),
                 }],
+                dir,
             }
         }
 
@@ -980,6 +1114,93 @@ pub(crate) mod test {
                 .unwrap();
         }
 
+        /// Load a fresh wallet over a fresh connection to the same database file, as relaunching
+        /// the app does.
+        fn restart(&mut self) {
+            let dir = self
+                .dir
+                .as_ref()
+                .expect("only an on-disk fixture can restart");
+            let conn = rusqlite::Connection::open(dir.path().join(Self::DB_FILE)).unwrap();
+            let db = Arc::new(Mutex::new(conn));
+            let (client, handler) = chain_client(&db);
+            self.wallet = CoordSuperWallet::load_or_init(db, NETWORK, client).unwrap();
+            self.handler = handler;
+        }
+
+        /// Make the database refuse writes, the way a full disk or a locked file does.
+        fn refuse_writes(&self, refuse: bool) {
+            self.wallet
+                .db
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("PRAGMA query_only = {refuse}"))
+                .unwrap();
+        }
+
+        /// A PSBT spending `inputs` as another wallet watching this key builds one: each prevout,
+        /// and for each input the PSBT `claimed` for this key, the key origin that lets it sign.
+        fn psbt_spending(&self, inputs: &[PsbtInput]) -> Psbt {
+            let fingerprint = self
+                .master_appkey
+                .derive_appkey(AppTweakKind::Bitcoin)
+                .fingerprint();
+            let total: u64 = inputs.iter().map(|input| input.value).sum();
+            let mut psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: inputs
+                    .iter()
+                    .map(|input| TxIn {
+                        previous_output: input.coin,
+                        ..Default::default()
+                    })
+                    .collect(),
+                output: vec![TxOut {
+                    value: Amount::from_sat(total - 1_000),
+                    script_pubkey: self.recipient.script_pubkey(),
+                }],
+            })
+            .unwrap();
+            for (psbt_input, input) in psbt.inputs.iter_mut().zip(inputs) {
+                psbt_input.witness_utxo = Some(TxOut {
+                    value: Amount::from_sat(input.value),
+                    script_pubkey: crate::bitcoin::peek_spk(self.master_appkey, input.path),
+                });
+                if input.claimed {
+                    let internal_key: XOnlyPublicKey = AppTweak::Bitcoin(input.path)
+                        .derive_xonly_key(&self.master_appkey.to_xpub())
+                        .into();
+                    let derivation: DerivationPath = input
+                        .path
+                        .path_segments_from_bitcoin_appkey()
+                        .map(|i| {
+                            ChildNumber::from_normal_idx(i).expect("a wallet path is unhardened")
+                        })
+                        .collect();
+                    psbt_input.tap_internal_key = Some(internal_key);
+                    psbt_input.tap_key_origins =
+                        [(internal_key, (vec![], (fingerprint, derivation)))].into();
+                }
+            }
+            psbt
+        }
+
+        fn freeze(&mut self, coin: OutPoint) {
+            self.wallet
+                .set_coin_frozen(self.master_appkey, coin, true)
+                .unwrap();
+        }
+
+        fn is_listed_frozen(&mut self, coin: OutPoint) -> bool {
+            self.wallet
+                .list_coins(self.master_appkey)
+                .into_iter()
+                .find(|listed| listed.outpoint == coin)
+                .expect("the coin is unspent, so it is listed")
+                .frozen
+        }
+
         fn last_revealed_internal(&self) -> Option<u32> {
             self.wallet
                 .tx_graph
@@ -998,17 +1219,67 @@ pub(crate) mod test {
         }
 
         fn plan(&mut self, sats: u64) -> SendPlan {
-            self.wallet
-                .plan_send(
-                    self.master_appkey,
-                    SendRequest {
-                        recipients: vec![(self.recipient.clone(), sats)],
-                        drain: None,
-                    },
-                    1.0,
-                    None,
-                )
+            self.try_plan(sats).unwrap()
+        }
+
+        fn try_plan(&mut self, sats: u64) -> Result<SendPlan> {
+            self.plan_with(CoinChoice::Automatic, Some(sats), 1.0, None)
+        }
+
+        fn plan_max(&mut self) -> SendPlan {
+            self.plan_with(CoinChoice::Automatic, None, 1.0, None)
                 .unwrap()
+        }
+
+        /// A send of `sats` (send max when `None`) from exactly `coins`.
+        fn plan_from(
+            &mut self,
+            coins: impl IntoIterator<Item = OutPoint>,
+            sats: Option<u64>,
+            feerate: f32,
+        ) -> Result<SendPlan> {
+            let coins = CoinChoice::Manual(coins.into_iter().collect());
+            self.plan_with(coins, sats, feerate, None)
+        }
+
+        /// A send of `sats` (send max when `None`) to the fixture's recipient.
+        fn plan_with(
+            &mut self,
+            coins: CoinChoice,
+            sats: Option<u64>,
+            feerate: f32,
+            max_inputs: Option<usize>,
+        ) -> Result<SendPlan> {
+            let request = match sats {
+                Some(sats) => SendRequest {
+                    recipients: vec![(self.recipient.clone(), sats)],
+                    drain: None,
+                    coins,
+                },
+                None => SendRequest {
+                    recipients: vec![],
+                    drain: Some(self.recipient.clone()),
+                    coins,
+                },
+            };
+            self.wallet
+                .plan_send(self.master_appkey, request, feerate, max_inputs)
+        }
+
+        /// What the amount field offers for a send from exactly `coins`.
+        fn available_from(
+            &mut self,
+            coins: impl IntoIterator<Item = OutPoint>,
+            feerate: f32,
+            max_inputs: Option<usize>,
+        ) -> i64 {
+            self.wallet.calculate_avaliable_value(
+                self.master_appkey,
+                [self.recipient.clone()],
+                feerate,
+                max_inputs,
+                &CoinChoice::Manual(coins.into_iter().collect()),
+            )
         }
     }
 
@@ -1066,6 +1337,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![(f.recipient.clone(), 20_000)],
                     drain: None,
+                    ..Default::default()
                 },
                 1.0,
                 None,
@@ -1533,10 +1805,12 @@ pub(crate) mod test {
             SendRequest {
                 recipients: vec![(f.recipient.clone(), 250_000)],
                 drain: None,
+                ..Default::default()
             },
             SendRequest {
                 recipients: vec![],
                 drain: Some(f.recipient.clone()),
+                ..Default::default()
             },
         ] {
             let err = f
@@ -1557,6 +1831,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![(f.recipient.clone(), 250_000)],
                     drain: None,
+                    ..Default::default()
                 },
                 1.0,
                 Some(2),
@@ -1574,6 +1849,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![(f.recipient.clone(), 400_000)],
                     drain: None,
+                    ..Default::default()
                 },
                 1.0,
                 Some(2),
@@ -1604,6 +1880,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![(f.recipient.clone(), 100_000)],
                     drain: None,
+                    ..Default::default()
                 },
                 1.0,
                 None,
@@ -1622,6 +1899,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![(f.recipient.clone(), 100_000)],
                     drain: None,
+                    ..Default::default()
                 },
                 1.0,
                 Some(1),
@@ -1833,14 +2111,19 @@ pub(crate) mod test {
         f.fund(0, 1_000_000, 100);
         let dust = f.fund(21, 300, 101); // past the risky gap, under its own spend cost here
 
-        let available =
-            f.wallet
-                .calculate_avaliable_value(f.master_appkey, [f.recipient.clone()], 10.0, None);
+        let available = f.wallet.calculate_avaliable_value(
+            f.master_appkey,
+            [f.recipient.clone()],
+            10.0,
+            None,
+            &CoinChoice::Automatic,
+        );
         let plan = match f.wallet.plan_send(
             f.master_appkey,
             SendRequest {
                 recipients: vec![],
                 drain: Some(f.recipient.clone()),
+                ..Default::default()
             },
             10.0,
             None,
@@ -1866,6 +2149,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![],
                     drain: Some(f.recipient.clone()),
+                    ..Default::default()
                 },
                 1.0,
                 None,
@@ -1892,6 +2176,7 @@ pub(crate) mod test {
                 [f.recipient.clone()],
                 10.0,
                 max_inputs,
+                &CoinChoice::Automatic,
             );
             let plan = f
                 .wallet
@@ -1900,6 +2185,7 @@ pub(crate) mod test {
                     SendRequest {
                         recipients: vec![],
                         drain: Some(f.recipient.clone()),
+                        ..Default::default()
                     },
                     10.0,
                     max_inputs,
@@ -1925,6 +2211,7 @@ pub(crate) mod test {
             [f.recipient.clone(), f.recipient.clone()],
             10.0,
             None,
+            &CoinChoice::Automatic,
         );
         let plan = f
             .wallet
@@ -1933,6 +2220,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![(f.recipient.clone(), 100_000)],
                     drain: Some(f.recipient.clone()),
+                    ..Default::default()
                 },
                 10.0,
                 None,
@@ -1958,6 +2246,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![],
                     drain: Some(f.recipient.clone()),
+                    ..Default::default()
                 },
                 1.0,
                 None,
@@ -2062,7 +2351,13 @@ pub(crate) mod test {
                 .unwrap();
 
             assert!(
-                wallet.calculate_avaliable_value(master_appkey, [recipient.clone()], 1.0, None) > 0,
+                wallet.calculate_avaliable_value(
+                    master_appkey,
+                    [recipient.clone()],
+                    1.0,
+                    None,
+                    &CoinChoice::Automatic
+                ) > 0,
                 "the coin is spendable in the session that discovered it"
             );
         }
@@ -2077,7 +2372,13 @@ pub(crate) mod test {
             Some(far),
             "the frontier the sync established must be on disk"
         );
-        let available = wallet.calculate_avaliable_value(master_appkey, [recipient], 1.0, None);
+        let available = wallet.calculate_avaliable_value(
+            master_appkey,
+            [recipient],
+            1.0,
+            None,
+            &CoinChoice::Automatic,
+        );
         assert!(
             available > 0,
             "balance and send max must agree across a restart; send max saw {available}"
@@ -2205,6 +2506,7 @@ pub(crate) mod test {
                 SendRequest {
                     recipients: vec![(own_address, 500_000)],
                     drain: None,
+                    ..Default::default()
                 },
                 1.0,
                 None,
@@ -2237,5 +2539,1088 @@ pub(crate) mod test {
         // instead of dividing by a foreign value of zero.
         assert_eq!(prompt.foreign_value(), None);
         assert_eq!(prompt.value_at_risk(), prompt.value_moved());
+    }
+    /// The coin list is every unspent coin and nothing else, in an order that does not shuffle
+    /// between rebuilds: unconfirmed first, then newest confirmation first. A coin a send has
+    /// spent is gone the moment the send is in the graph, and the change it paid is listed under
+    /// the keychain it came back on.
+    #[test]
+    fn list_coins_describes_every_unspent_coin_newest_first() {
+        let mut f = Fixture::new();
+        let spent = f.fund(0, 100_000, 100);
+        let older = f.fund(1, 200_000, 101);
+        let newer = f.fund_keychain(BitcoinAccountKeychain::internal(), 4, 300_000, 102);
+
+        let plan = f.plan_from([spent], Some(10_000), 1.0).unwrap();
+        let tx = f
+            .wallet
+            .commit_send(&plan, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx.clone());
+        // Change is the first output a commit writes.
+        let change = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        f.freeze(older);
+
+        let coins = f.wallet.list_coins(f.master_appkey);
+        assert_eq!(
+            coins.iter().map(|coin| coin.outpoint).collect::<Vec<_>>(),
+            vec![change, newer, older],
+        );
+
+        let [change_coin, newer_coin, older_coin] = &coins[..] else {
+            unreachable!("three coins, checked above");
+        };
+        assert_eq!(change_coin.value, plan.change_value().unwrap());
+        assert_eq!(
+            change_coin.path,
+            BitcoinBip32Path::internal(NormalIndex::ZERO)
+        );
+        assert!(change_coin.confirmation.is_none(), "broadcast, not mined");
+
+        assert_eq!(newer_coin.value, 300_000);
+        assert_eq!(
+            newer_coin.path,
+            BitcoinBip32Path::internal(NormalIndex::new(4).unwrap())
+        );
+        assert!(!newer_coin.frozen);
+
+        let older_path = BitcoinBip32Path::external(NormalIndex::new(1).unwrap());
+        assert_eq!(older_coin.path, older_path);
+        assert_eq!(
+            older_coin.address,
+            bitcoin::Address::from_script(
+                &crate::bitcoin::peek_spk(f.master_appkey, older_path),
+                NETWORK
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            older_coin
+                .confirmation
+                .as_ref()
+                .map(|confirmation| (confirmation.height, confirmation.time)),
+            Some((101, 1_700_000_000))
+        );
+        assert!(older_coin.frozen);
+    }
+
+    /// A freeze is a standing instruction, so it has to outlive the session that gave it — and so
+    /// does lifting one, or the coin comes back frozen on the next launch.
+    #[test]
+    fn a_freeze_and_its_lifting_both_survive_a_restart() {
+        let mut f = Fixture::on_disk();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+
+        f.freeze(coin);
+        f.restart();
+        assert!(f.is_listed_frozen(coin), "the freeze is on disk");
+        assert!(
+            !f.plan_max().selected_outpoints().any(|op| op == coin),
+            "and the reloaded wallet acts on it, not only reports it"
+        );
+
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, false)
+            .unwrap();
+        f.restart();
+        assert!(!f.is_listed_frozen(coin), "and so is lifting it");
+        assert!(
+            f.plan_max().selected_outpoints().any(|op| op == coin),
+            "an unfrozen coin is spendable again"
+        );
+    }
+
+    /// A freeze whose write failed is written by the retry. The failed attempt changed nothing,
+    /// so the retry is a freeze like any other and must write its row: taken for a repeat with
+    /// nothing to write, it would report success with nothing on disk, and the next launch would
+    /// spend the coin.
+    #[test]
+    fn a_freeze_whose_write_failed_is_written_by_the_retry() {
+        let mut f = Fixture::on_disk();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+
+        f.refuse_writes(true);
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, true)
+            .expect_err("the database refuses the write");
+        f.refuse_writes(false);
+        f.freeze(coin);
+
+        f.restart();
+        assert!(f.is_listed_frozen(coin), "the retry put the freeze on disk");
+    }
+
+    /// A freeze the database refused is not a freeze. The coin list must not show one the next
+    /// launch would forget, and the button must not flip to "unfreeze" for a coin that is not frozen.
+    #[test]
+    fn a_failed_freeze_leaves_the_coin_unfrozen() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+
+        f.refuse_writes(true);
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, true)
+            .expect_err("the database refuses the write");
+        assert!(!f.wallet.is_frozen(&coin));
+        assert!(!f.is_listed_frozen(coin));
+    }
+
+    /// And an unfreeze the database refused leaves the coin frozen — in the list, which still
+    /// says so, and in what the wallet will spend, which must agree with the list: automatic
+    /// selection leaves it alone, and a plan made before the freeze still cannot commit it.
+    #[test]
+    fn a_failed_unfreeze_leaves_the_coin_frozen() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+        // Send max, so it has no change and committing it writes nothing: the commit below can
+        // only fail on the freeze, not on the refused writes.
+        let planned_before = f.plan_max();
+        assert!(planned_before.selected_outpoints().any(|op| op == coin));
+        f.freeze(coin);
+
+        f.refuse_writes(true);
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, false)
+            .expect_err("the database refuses the write");
+        assert!(f.is_listed_frozen(coin));
+        assert!(
+            !f.plan_max().selected_outpoints().any(|op| op == coin),
+            "automatic selection still leaves it alone"
+        );
+        let err = f.wallet.commit_send(&planned_before, []).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("{coin} is frozen")),
+            "got: {err}"
+        );
+    }
+
+    /// A PSBT is built elsewhere — by a watch-only wallet that knows nothing of this app's freezes,
+    /// say — and the signing device shows where the money goes, not which coins it comes from.
+    /// Importing it is the last moment a frozen coin can be noticed, so the import refuses it and
+    /// names it, and takes the same PSBT once the coin is unfrozen.
+    #[test]
+    fn a_psbt_spending_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let mut f = Fixture::new();
+        let path = BitcoinBip32Path::external(NormalIndex::new(3).unwrap());
+        let coin = f.fund(3, 500_000, 100);
+        let psbt = f.psbt_spending(&[PsbtInput {
+            coin,
+            path,
+            value: 500_000,
+            claimed: true,
+        }]);
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("an unfrozen coin's PSBT is read as before");
+
+        f.freeze(coin);
+        let err = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .unwrap_err();
+        // Named by what the coin list shows, value and the ends of the address, since the list
+        // never shows an outpoint.
+        let address = bitcoin::Address::from_script(
+            &crate::bitcoin::peek_spk(f.master_appkey, path),
+            NETWORK,
+        )
+        .unwrap()
+        .to_string();
+        let n = address.len();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "This PSBT spends the frozen coin of 500,000 sats at {} {} … {} {}. To sign this \
+                 PSBT, unfreeze the coin on the Coins page.",
+                &address[..4],
+                &address[4..8],
+                &address[n - 8..n - 4],
+                &address[n - 4..],
+            )
+        );
+
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, false)
+            .unwrap();
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("and again once it is unfrozen");
+    }
+
+    /// The check covers every input, not just the first: a frozen coin second in line is found.
+    #[test]
+    fn a_psbt_whose_second_input_is_frozen_is_refused() {
+        let mut f = Fixture::new();
+        let first = f.fund(3, 500_000, 100);
+        let second = f.fund(4, 200_000, 101);
+        let at = |index| BitcoinBip32Path::external(NormalIndex::new(index).unwrap());
+        let psbt = f.psbt_spending(&[
+            PsbtInput {
+                coin: first,
+                path: at(3),
+                value: 500_000,
+                claimed: true,
+            },
+            PsbtInput {
+                coin: second,
+                path: at(4),
+                value: 200_000,
+                claimed: true,
+            },
+        ]);
+
+        f.freeze(second);
+        let err = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("This PSBT spends the frozen coin of 200,000 sats at "),
+            "got: {err}"
+        );
+    }
+
+    /// Nor only the inputs this key signs. A PSBT that leaves a frozen coin unclaimed — so the key
+    /// would sign only the rest — still builds a transaction that spends the coin and links it.
+    #[test]
+    fn a_psbt_is_refused_for_a_frozen_coin_the_key_does_not_sign() {
+        let mut f = Fixture::new();
+        let signed = f.fund(3, 500_000, 100);
+        let unsigned = f.fund(4, 200_000, 101);
+        let at = |index| BitcoinBip32Path::external(NormalIndex::new(index).unwrap());
+        let psbt = f.psbt_spending(&[
+            PsbtInput {
+                coin: signed,
+                path: at(3),
+                value: 500_000,
+                claimed: true,
+            },
+            PsbtInput {
+                coin: unsigned,
+                path: at(4),
+                value: 200_000,
+                claimed: false,
+            },
+        ]);
+        let template = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("one input is ours to sign");
+        assert!(
+            template.inputs()[1].owner().local_owner().is_none(),
+            "the unclaimed input is read as one this key does not sign"
+        );
+
+        f.freeze(unsigned);
+        let err = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("This PSBT spends the frozen coin of 200,000 sats at "),
+            "got: {err}"
+        );
+    }
+
+    /// Starting to sign is the last step before the device does, and a transaction can be built —
+    /// committed here, or read from a PSBT — before a coin it spends is frozen. So starting asks
+    /// the same question of the finished transaction: which of its coins, if any, is frozen now.
+    #[test]
+    fn a_built_transaction_names_a_coin_frozen_after_it_was_built() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 500_000, 101);
+        let plan = f.plan_from([coin], Some(10_000), 1.0).unwrap();
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        assert_eq!(f.wallet.frozen_input(&template), None);
+
+        f.freeze(coin);
+        let frozen = f
+            .wallet
+            .frozen_input(&template)
+            .expect("the coin is frozen");
+        assert_eq!(frozen.outpoint, coin);
+        assert_eq!(
+            frozen.shown_as.map(|(value, _)| value),
+            Some(500_000),
+            "named by the wallet's own record of the coin"
+        );
+
+        f.wallet
+            .set_coin_frozen(f.master_appkey, coin, false)
+            .unwrap();
+        assert_eq!(f.wallet.frozen_input(&template), None);
+    }
+
+    /// A refusal names the coin the way the coin list does — its value and the two ends of its
+    /// address — because that list is where the user goes to unfreeze it, and it never shows an
+    /// outpoint. Only a coin whose transaction the wallet has lost falls back to its outpoint.
+    #[test]
+    fn a_frozen_coin_is_named_the_way_the_coin_list_shows_it() {
+        use crate::bitcoin::coins::FrozenSpend;
+        let outpoint = OutPoint {
+            txid: bitcoin::Txid::from_byte_array([7; 32]),
+            vout: 1,
+        };
+        let address = bitcoin::Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .require_network(NETWORK)
+            .unwrap();
+        let named = |value| FrozenSpend {
+            outpoint,
+            shown_as: Some((value, address.clone())),
+        };
+
+        assert_eq!(
+            named(1_234_567).to_string(),
+            "1,234,567 sats at bc1q w508 … 7kv8 f3t4"
+        );
+        assert_eq!(named(330).to_string(), "330 sats at bc1q w508 … 7kv8 f3t4");
+        assert_eq!(
+            FrozenSpend {
+                outpoint,
+                shown_as: None
+            }
+            .to_string(),
+            outpoint.to_string()
+        );
+    }
+
+    /// Automatic selection never reaches for a frozen coin, even when it is the only coin that
+    /// could pay: the user is told the balance is short rather than having the coin spent.
+    #[test]
+    fn a_frozen_coin_is_never_chosen_automatically() {
+        let mut f = Fixture::new();
+        let small = f.fund(0, 100_000, 100);
+        let large = f.fund(1, 1_000_000, 101);
+        f.plan(500_000);
+
+        f.freeze(large);
+        f.try_plan(500_000)
+            .expect_err("only the frozen coin could pay this");
+        let plan = f.plan(50_000);
+        assert_eq!(
+            plan.selected_outpoints().collect::<Vec<_>>(),
+            vec![small],
+            "the coin left to spend pays"
+        );
+    }
+
+    /// Send max is the unfrozen coins' max: the figure the amount field offers and the plan that
+    /// pays it both leave the frozen coin out, so the two still agree.
+    #[test]
+    fn send_max_and_the_spendable_figure_leave_a_frozen_coin_out() {
+        let mut f = Fixture::new();
+        let kept = f.fund(0, 100_000, 100);
+        let frozen = f.fund(1, 1_000_000, 101);
+        let available = |f: &mut Fixture| {
+            f.wallet.calculate_avaliable_value(
+                f.master_appkey,
+                [f.recipient.clone()],
+                1.0,
+                None,
+                &CoinChoice::Automatic,
+            )
+        };
+        let before = available(&mut f);
+
+        f.freeze(frozen);
+        let after = available(&mut f);
+        assert!(
+            after < 100_000 && before - after > 1_000_000 - 100,
+            "the figure drops by the frozen coin and its input cost: {before} -> {after}"
+        );
+
+        let plan = f.plan_max();
+        assert_eq!(plan.selected_outpoints().collect::<Vec<_>>(), vec![kept]);
+        assert_eq!(plan.recipient_value(0), Some(after as u64));
+    }
+
+    /// Freezing a coin a restore would miss is the user's call about that coin, and both rescue
+    /// paths respect it. An ordinary send does not force it, the nudge does not count it, and the
+    /// nudge's remedy does not move it: a nudge its remedy cannot clear would never go away.
+    #[test]
+    fn a_frozen_stranded_coin_is_neither_forced_nor_nudged() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let stranded = f.fund(21, 500_000, 101);
+        assert_eq!(
+            f.wallet.gap_stranded_value(f.master_appkey, NUDGE_BAR),
+            (1, 500_000)
+        );
+
+        f.freeze(stranded);
+        assert!(!f.plan(10_000).selected_outpoints().any(|op| op == stranded));
+        assert_eq!(
+            f.wallet.gap_stranded_value(f.master_appkey, NUDGE_BAR),
+            (0, 0)
+        );
+        assert_eq!(
+            refusal(&f.plan_stranded(10.0).unwrap_err()),
+            ConsolidateError::TooFewCoins { held: 0 },
+            "and the rescue has nothing to move"
+        );
+    }
+
+    /// "Merge coins" means the coins the user lets the wallet move. The menu's count is the same
+    /// set, so it does not offer to merge two coins when one of them is frozen.
+    #[test]
+    fn whole_wallet_consolidation_leaves_a_frozen_coin_alone() {
+        let mut f = Fixture::new();
+        let a = f.fund(0, 1_000_000, 100);
+        let b = f.fund(1, 500_000, 101);
+        let frozen = f.fund(2, 700_000, 102);
+        f.freeze(frozen);
+
+        assert_eq!(f.wallet.utxo_count(f.master_appkey), 2);
+        assert_eq!(
+            f.plan_all(10.0)
+                .unwrap()
+                .selected_outpoints()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b])
+        );
+    }
+
+    /// A consolidation picks its own coins, so a freeze holds by those coins never being picked,
+    /// even the largest under a cap. A frozen coin is gone before the cap applies: it takes no
+    /// place under the cap, and it is not among the coins a capped merge counts itself against.
+    #[test]
+    fn no_consolidation_spends_a_frozen_coin_even_under_a_cap() {
+        let mut f = Fixture::new();
+        let frozen = f.fund(0, 3_000_000, 100);
+        let large = f.fund(1, 2_000_000, 101);
+        let medium = f.fund(2, 1_000_000, 102);
+        let small = f.fund(3, 500_000, 103);
+        let frozen_stranded = f.fund(30, 4_000_000, 104);
+        f.freeze(frozen);
+        f.freeze(frozen_stranded);
+
+        let capped = f
+            .wallet
+            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(2))
+            .unwrap();
+        assert_eq!(
+            capped.selected_outpoints().collect::<BTreeSet<_>>(),
+            BTreeSet::from([large, medium]),
+            "the two largest coins the user lets the wallet move"
+        );
+        let uncapped = f.plan_all(10.0).unwrap();
+        assert_eq!(
+            uncapped.selected_outpoints().collect::<BTreeSet<_>>(),
+            BTreeSet::from([large, medium, small]),
+            "merging 2 of 3 coins, not 2 of 5"
+        );
+        assert_eq!(
+            refusal(&f.plan_stranded(10.0).unwrap_err()),
+            ConsolidateError::TooFewCoins { held: 0 }
+        );
+    }
+
+    /// Coin control's whole promise: the transaction spends the coins the user chose, all of them
+    /// and nothing else — here two coins where lowest-fee selection would spend one. Dropping a
+    /// named coin or adding an unnamed one would each link coins the user did not mean to link.
+    #[test]
+    fn a_manual_choice_spends_exactly_the_named_coins() {
+        let mut f = Fixture::new();
+        let unnamed = f.fund(0, 1_000_000, 100);
+        let a = f.fund(1, 60_000, 101);
+        let b = f.fund(2, 50_000, 102);
+        assert_eq!(f.plan(20_000).input_count(), 1, "one coin pays this");
+
+        let plan = f.plan_from([a, b], Some(20_000), 1.0).unwrap();
+        assert_eq!(
+            plan.selected_outpoints().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b])
+        );
+        assert!(!plan.selected_outpoints().any(|op| op == unnamed));
+        assert!(
+            plan.change_value().is_some(),
+            "the rest comes back as change"
+        );
+    }
+
+    /// Send max from a manual choice is the named coins' total less the fee for spending all of
+    /// them, with no change. That includes a coin worth less than its own input cost: automatic
+    /// send max skips such a coin, but here the user named it, and leaving it behind would break
+    /// the promise above.
+    #[test]
+    fn a_manual_send_max_spends_every_named_coin_and_nothing_else() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let a = f.fund(1, 100_000, 101);
+        let dust = f.fund(2, 300, 102); // ~575 sats of input cost at 10 sat/vB
+
+        // The fee for both inputs and the one output at 10 sat/vB, priced from the transaction's
+        // shape alone rather than from the spendable figure the plan itself is built on.
+        let fee = {
+            let candidates = [100_000, 300].map(|value| Candidate {
+                input_count: 1,
+                value,
+                weight: TR_KEYSPEND_TXIN_WEIGHT,
+                is_segwit: true,
+            });
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            let recipient = TxOut {
+                value: Amount::ZERO,
+                script_pubkey: f.recipient.script_pubkey(),
+            };
+            cs.implied_fee(
+                Target {
+                    fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(10.0)),
+                    outputs: TargetOutputs::fund_outputs([(recipient.weight().to_wu(), 0)]),
+                },
+                DrainWeights::NONE,
+            )
+        };
+
+        let plan = f.plan_from([a, dust], None, 10.0).unwrap();
+        assert_eq!(
+            plan.selected_outpoints().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, dust])
+        );
+        assert_eq!(plan.change_value(), None);
+        assert_eq!(plan.fee(), fee, "the fee for spending both coins, no more");
+        assert_eq!(plan.recipient_value(0), Some(100_300 - fee));
+        assert_eq!(
+            f.available_from([a, dust], 10.0, None),
+            (100_300 - fee) as i64,
+            "the amount field offers what the plan pays"
+        );
+    }
+
+    /// The plan is what the user reviews; the committed template is what the device signs. Between
+    /// the two the inputs are looked up again, so the template is checked here directly: exactly
+    /// the chosen coins, each once, paying exactly the fee the plan showed.
+    #[test]
+    fn a_committed_manual_choice_spends_exactly_the_named_coins() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let a = f.fund(1, 60_000, 101);
+        let b = f.fund(2, 50_000, 102);
+
+        let plan = f.plan_from([a, b], Some(20_000), 1.0).unwrap();
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+
+        let spent: Vec<OutPoint> = template
+            .inputs()
+            .iter()
+            .map(|input| input.outpoint())
+            .collect();
+        assert_eq!(spent.len(), 2, "each chosen coin once");
+        assert_eq!(
+            spent.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([a, b])
+        );
+
+        // Two inputs, the recipient and change at 1 sat/vB, priced from the shape alone.
+        let fee = {
+            let candidates = [60_000, 50_000].map(|value| Candidate {
+                input_count: 1,
+                value,
+                weight: TR_KEYSPEND_TXIN_WEIGHT,
+                is_segwit: true,
+            });
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            let recipient = TxOut {
+                value: Amount::from_sat(20_000),
+                script_pubkey: f.recipient.script_pubkey(),
+            };
+            cs.implied_fee(
+                Target {
+                    fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(1.0)),
+                    outputs: TargetOutputs::fund_outputs([(recipient.weight().to_wu(), 20_000)]),
+                },
+                DrainWeights::TR_KEYSPEND,
+            )
+        };
+        assert_eq!(plan.fee(), fee);
+        assert_eq!(template.fee(), Some(fee), "the fee signed is the fee shown");
+    }
+
+    /// A fixed amount from a manual choice, right at the change threshold. The wallet's change
+    /// policy (bdk_coin_select's `min_value_and_waste`) makes change only when, after paying for
+    /// its own output, it would hold more than the output's waste: 430 sats to add the output at
+    /// 10 sat/vB plus 575 to spend it later at the 10 sat/vB long-term rate this fixture's graph
+    /// implies — 1,005 sats. At exactly that figure the remainder goes to the fee; one sat more
+    /// and it comes back as change. This pins the manual path to that policy, not the policy's
+    /// economics. Either way only the chosen coin is spent.
+    #[test]
+    fn a_manual_send_at_the_change_threshold() {
+        const CHANGE_THRESHOLD: u64 = 1_005;
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let coin = f.fund(1, 100_000, 101);
+
+        // One input, the recipient and a change output at 10 sat/vB.
+        let fee_with_change = {
+            let candidates = [Candidate {
+                input_count: 1,
+                value: 100_000,
+                weight: TR_KEYSPEND_TXIN_WEIGHT,
+                is_segwit: true,
+            }];
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            let recipient = TxOut {
+                value: Amount::ZERO,
+                script_pubkey: f.recipient.script_pubkey(),
+            };
+            cs.implied_fee(
+                Target {
+                    fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(10.0)),
+                    outputs: TargetOutputs::fund_outputs([(recipient.weight().to_wu(), 0)]),
+                },
+                DrainWeights::TR_KEYSPEND,
+            )
+        };
+
+        // Change here would be exactly the threshold, and the policy wants more than that.
+        let at_threshold = 100_000 - fee_with_change - CHANGE_THRESHOLD;
+        let plan = f.plan_from([coin], Some(at_threshold), 10.0).unwrap();
+        assert_eq!(plan.selected_outpoints().collect::<Vec<_>>(), vec![coin]);
+        assert_eq!(plan.change_value(), None);
+        assert_eq!(
+            plan.fee(),
+            100_000 - at_threshold,
+            "the remainder is absorbed into the fee"
+        );
+
+        let plan = f.plan_from([coin], Some(at_threshold - 1), 10.0).unwrap();
+        assert_eq!(plan.selected_outpoints().collect::<Vec<_>>(), vec![coin]);
+        assert_eq!(plan.change_value(), Some(CHANGE_THRESHOLD + 1));
+        assert_eq!(plan.fee(), fee_with_change);
+    }
+
+    /// The other floor under change: a change output must be worth relaying. Where change is cheap
+    /// to make and to spend later — a 1 sat/vB send, in a wallet whose priced history paid about
+    /// that — the waste rule above allows change far smaller than the 330-sat dust limit for a
+    /// taproot output, and only the dust limit stops it. A remainder of 200 or 329 sats goes to the
+    /// fee; one of 331 comes back as change, which also shows the waste rule is not what decides
+    /// here.
+    #[test]
+    fn change_below_the_dust_limit_is_never_made() {
+        let mut f = Fixture::new();
+        let funded = f.fund(0, 100_000, 100);
+        // A transaction whose fee the wallet can price, paid at 1 sat/vB, so the long-term rate it
+        // guesses from its history is low and so is the waste rule's figure.
+        let earlier = f.plan_from([funded], Some(10_000), 1.0).unwrap();
+        let tx = f
+            .wallet
+            .commit_send(&earlier, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx.clone());
+        // Its change, the first output a commit writes.
+        let coin = OutPoint {
+            txid: tx.compute_txid(),
+            vout: 0,
+        };
+        let value = earlier.change_value().unwrap();
+
+        // One input, the recipient and a change output at 1 sat/vB.
+        let fee_with_change = {
+            let candidates = [Candidate {
+                input_count: 1,
+                value,
+                weight: TR_KEYSPEND_TXIN_WEIGHT,
+                is_segwit: true,
+            }];
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            let recipient = TxOut {
+                value: Amount::ZERO,
+                script_pubkey: f.recipient.script_pubkey(),
+            };
+            cs.implied_fee(
+                Target {
+                    fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(1.0)),
+                    outputs: TargetOutputs::fund_outputs([(recipient.weight().to_wu(), 0)]),
+                },
+                DrainWeights::TR_KEYSPEND,
+            )
+        };
+        let paying = |remainder: u64| value - fee_with_change - remainder;
+
+        for remainder in [200, TR_DUST_RELAY_MIN_VALUE - 1] {
+            let plan = f.plan_from([coin], Some(paying(remainder)), 1.0).unwrap();
+            assert_eq!(
+                plan.change_value(),
+                None,
+                "{remainder} sats of change would be dust"
+            );
+            assert_eq!(plan.fee(), value - paying(remainder));
+        }
+        let above = TR_DUST_RELAY_MIN_VALUE + 1;
+        let plan = f.plan_from([coin], Some(paying(above)), 1.0).unwrap();
+        assert_eq!(plan.change_value(), Some(above));
+    }
+
+    /// The gap-stranded rescue is something the wallet does on its own initiative, so it rides
+    /// automatic sends only. Forcing a stranded coin into a manual choice would link it to coins
+    /// the user deliberately kept apart from it.
+    #[test]
+    fn a_manual_choice_forces_no_gap_stranded_coin() {
+        let mut f = Fixture::new();
+        let chosen = f.fund(0, 1_000_000, 100);
+        let stranded = f.fund(21, 500_000, 101);
+        assert!(
+            f.plan(10_000).selected_outpoints().any(|op| op == stranded),
+            "an automatic send rescues it"
+        );
+
+        let plan = f.plan_from([chosen], Some(10_000), 1.0).unwrap();
+        assert_eq!(plan.selected_outpoints().collect::<Vec<_>>(), vec![chosen]);
+    }
+
+    /// A choice made from a coin list the wallet has since moved past — a coin spent elsewhere, or
+    /// one that was never ours — is refused, and refused as a coin problem naming the coin, so the
+    /// app sends the user back to the list rather than calling it a short balance.
+    #[test]
+    fn a_manual_choice_naming_a_coin_the_wallet_does_not_hold_is_refused() {
+        let mut f = Fixture::new();
+        let spent = f.fund(0, 1_000_000, 100);
+        f.fund(1, 1_000_000, 101);
+        let plan = f.plan_from([spent], Some(10_000), 1.0).unwrap();
+        let tx = f
+            .wallet
+            .commit_send(&plan, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx);
+        let stranger = OutPoint {
+            txid: bitcoin::Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+
+        for coin in [spent, stranger] {
+            let err = f.plan_from([coin], Some(10_000), 1.0).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<UnspendableCoin>(),
+                Some(&UnspendableCoin::NotHeld(coin)),
+                "got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manual_choice_naming_a_frozen_coin_is_refused() {
+        let mut f = Fixture::new();
+        let a = f.fund(0, 1_000_000, 100);
+        let frozen = f.fund(1, 1_000_000, 101);
+        f.freeze(frozen);
+
+        let err = f.plan_from([a, frozen], Some(10_000), 1.0).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<UnspendableCoin>(),
+            Some(&UnspendableCoin::Frozen(frozen)),
+            "got: {err}"
+        );
+    }
+
+    /// The send form's question while the user is still choosing: has a chosen coin gone away?
+    /// Asked before any amount is planned, so the form can say a coin was spent or frozen instead
+    /// of blaming an amount the remaining coins cannot cover — and named coin by coin, the same
+    /// refusal planning gives.
+    #[test]
+    fn a_coin_choice_is_checked_coin_by_coin() {
+        let mut f = Fixture::new();
+        let kept = f.fund(0, 1_000_000, 100);
+        let frozen = f.fund(1, 500_000, 101);
+        let spent = f.fund(2, 300_000, 102);
+        f.freeze(frozen);
+        let plan = f.plan_from([spent], Some(10_000), 1.0).unwrap();
+        let tx = f
+            .wallet
+            .commit_send(&plan, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx);
+
+        let check = |f: &mut Fixture, coins: CoinChoice| {
+            f.wallet.check_coin_choice(f.master_appkey, &coins)
+        };
+        let manual = |coins: &[OutPoint]| CoinChoice::Manual(coins.iter().copied().collect());
+        assert_eq!(check(&mut f, CoinChoice::Automatic), Ok(()));
+        assert_eq!(check(&mut f, manual(&[kept])), Ok(()));
+        assert_eq!(
+            check(&mut f, manual(&[])),
+            Err(UnspendableCoin::NoneChosen),
+            "the same refusal planning gives an empty choice"
+        );
+        assert_eq!(
+            check(&mut f, manual(&[kept, frozen])),
+            Err(UnspendableCoin::Frozen(frozen))
+        );
+        assert_eq!(
+            check(&mut f, manual(&[kept, spent])),
+            Err(UnspendableCoin::NotHeld(spent))
+        );
+    }
+
+    /// Spending nothing is not a choice the wallet can carry out, and reading it as "automatic"
+    /// here would spend coins nobody chose. The app turns an empty selection into automatic
+    /// before it gets this far; the wallet refuses rather than guess.
+    #[test]
+    fn an_empty_manual_choice_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+
+        let err = f.plan_from([], Some(10_000), 1.0).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<UnspendableCoin>(),
+            Some(&UnspendableCoin::NoneChosen),
+            "a choice to fix, like any other, not a short balance: {err}"
+        );
+    }
+
+    /// Coins that cannot pay are a short balance, not a bad choice: the refusal is the ordinary
+    /// one, so the app words it as exceeding the chosen coins rather than as a coin gone missing.
+    #[test]
+    fn a_manual_choice_too_small_to_pay_is_a_short_balance() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let small = f.fund(1, 10_000, 101);
+
+        // 9,950 is under the coin's value but not under its value less the fee.
+        let err = f.plan_from([small], Some(9_950), 1.0).unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<SelectCoinsError>(),
+                Some(SelectCoinsError::InsufficientFunds(_))
+            ),
+            "got: {err}"
+        );
+    }
+
+    /// The spendable figure is the amount field's live hint while the user is still choosing, so
+    /// it skips a named coin that can no longer be spent instead of failing outright. Planning is
+    /// where the choice is held to account, and it refuses that coin by name.
+    #[test]
+    fn the_spendable_figure_skips_a_named_coin_that_can_no_longer_be_spent() {
+        let mut f = Fixture::new();
+        let a = f.fund(0, 100_000, 100);
+        let frozen = f.fund(1, 1_000_000, 101);
+        let stranger = OutPoint {
+            txid: bitcoin::Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        f.freeze(frozen);
+
+        assert_eq!(
+            f.available_from([a, frozen, stranger], 1.0, None),
+            f.available_from([a], 1.0, None)
+        );
+        assert!(f.available_from([a], 1.0, None) > 0);
+        f.plan_from([a, frozen], None, 1.0)
+            .expect_err("planning holds the choice to account");
+    }
+
+    /// A plan can outlive a freeze the same way it can outlive a sync. Committing is the last
+    /// moment before signing, so the freeze is checked there too, before anything is allocated.
+    #[test]
+    fn a_coin_frozen_after_planning_cannot_be_committed() {
+        let mut f = Fixture::new();
+        let coin = f.fund(0, 1_000_000, 100);
+        let plan = f.plan(10_000);
+
+        f.freeze(coin);
+        let err = f.wallet.commit_send(&plan, []).unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("{coin} is frozen")),
+            "got: {err}"
+        );
+        assert_eq!(
+            f.last_revealed_internal(),
+            None,
+            "a refused commit must not allocate"
+        );
+    }
+
+    /// Freezing names a coin the user can see, so an outpoint this key does not hold — a stale
+    /// list, or another key's coin in the same database — is refused rather than stored as a
+    /// freeze nothing will ever display. Lifting one restricts nothing, so it never fails.
+    #[test]
+    fn only_a_held_coin_can_be_frozen_but_anything_can_be_unfrozen() {
+        let mut f = Fixture::new();
+        let coin = f.fund(0, 1_000_000, 100);
+        let stranger = OutPoint {
+            txid: bitcoin::Txid::from_byte_array([7; 32]),
+            vout: 0,
+        };
+
+        let err = f
+            .wallet
+            .set_coin_frozen(f.master_appkey, stranger, true)
+            .expect_err("the wallet holds no such coin");
+        assert!(
+            err.to_string().contains("not an unspent coin"),
+            "got: {err}"
+        );
+
+        let other_key = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        f.wallet
+            .set_coin_frozen(other_key, coin, true)
+            .expect_err("the coin is this fixture's key's, not the other one's");
+        assert!(!f.is_listed_frozen(coin));
+
+        f.wallet
+            .set_coin_frozen(f.master_appkey, stranger, false)
+            .expect("unfreezing what was never frozen is a no-op");
+    }
+
+    /// A manual choice is spent whole, so one the devices could not sign whole is refused rather
+    /// than trimmed to the cap: dropping a chosen coin would break coin control's promise. It is
+    /// refused as the input limit it hits, not as a short balance, for a fixed amount and for
+    /// send max alike, and the amount field offers nothing to send from it. A choice that also
+    /// names a frozen coin is refused for that coin first, since the choice needs fixing anyway.
+    #[test]
+    fn a_manual_choice_over_the_cap_is_refused_as_the_input_limit() {
+        let mut f = Fixture::new();
+        let coins = [
+            f.fund(0, 1_000_000, 100),
+            f.fund(1, 1_000_000, 101),
+            f.fund(2, 1_000_000, 102),
+        ];
+        let manual = CoinChoice::Manual(coins.into());
+
+        for sats in [Some(10_000), None] {
+            let err = f.plan_with(manual.clone(), sats, 1.0, Some(2)).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<SelectCoinsError>(),
+                Some(&SelectCoinsError::InputLimitExceeded { max_inputs: 2 }),
+                "{sats:?}: got {err}"
+            );
+        }
+        assert_eq!(f.available_from(coins, 1.0, Some(2)), 0);
+        assert!(f.available_from(coins, 1.0, None) > 0);
+
+        let frozen = f.fund(3, 1_000_000, 103);
+        f.freeze(frozen);
+        let named = CoinChoice::Manual([coins[0], coins[1], frozen].into());
+        let err = f.plan_with(named, Some(10_000), 1.0, Some(2)).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<UnspendableCoin>(),
+            Some(&UnspendableCoin::Frozen(frozen))
+        );
+    }
+
+    /// At the cap a manual choice plans as usual: every chosen coin, for a fixed amount and for
+    /// send max.
+    #[test]
+    fn a_manual_choice_at_the_cap_plans() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let a = f.fund(1, 600_000, 101);
+        let b = f.fund(2, 500_000, 102);
+        let manual = CoinChoice::Manual([a, b].into());
+
+        for sats in [Some(10_000), None] {
+            let plan = f.plan_with(manual.clone(), sats, 1.0, Some(2)).unwrap();
+            assert_eq!(
+                plan.selected_outpoints().collect::<BTreeSet<_>>(),
+                BTreeSet::from([a, b]),
+                "{sats:?}"
+            );
+        }
+        assert!(f.available_from([a, b], 1.0, Some(2)) > 1_000_000);
+    }
+
+    /// Automatic selection leaves frozen coins out before it applies the cap, so a frozen coin
+    /// never takes a place under it. Here the frozen coin is the largest: had it been counted
+    /// among the two largest and dropped after, the capped selection would have one coin left and
+    /// could not pay. Send max and the spendable figure are capped the same way.
+    #[test]
+    fn automatic_selection_skips_frozen_coins_before_capping() {
+        let mut f = Fixture::new();
+        let frozen = f.fund(0, 3_000_000, 100);
+        let large = f.fund(1, 700_000, 101);
+        let medium = f.fund(2, 600_000, 102);
+        for i in 3..6 {
+            f.fund(i, 100_000, 100 + i);
+        }
+        f.freeze(frozen);
+
+        let plan = f
+            .plan_with(CoinChoice::Automatic, Some(1_200_000), 1.0, Some(2))
+            .unwrap();
+        assert_eq!(
+            plan.selected_outpoints().collect::<BTreeSet<_>>(),
+            BTreeSet::from([large, medium])
+        );
+
+        let max = f
+            .plan_with(CoinChoice::Automatic, None, 1.0, Some(2))
+            .unwrap();
+        assert_eq!(
+            max.selected_outpoints().collect::<BTreeSet<_>>(),
+            BTreeSet::from([large, medium])
+        );
+        let available = f.wallet.calculate_avaliable_value(
+            f.master_appkey,
+            [f.recipient.clone()],
+            1.0,
+            Some(2),
+            &CoinChoice::Automatic,
+        );
+        assert_eq!(max.recipient_value(0), Some(available as u64));
+    }
+
+    /// A chosen coin that has since been frozen or spent is skipped by the spendable figure, but
+    /// it still counts against the cap: the choice as made spends every coin it names, so the
+    /// figure must not offer a send that dropping the gone coin would make room for.
+    #[test]
+    fn a_chosen_coin_gone_since_still_counts_against_the_cap() {
+        let mut f = Fixture::new();
+        let a = f.fund(0, 1_000_000, 100);
+        let b = f.fund(1, 1_000_000, 101);
+        let gone = f.fund(2, 1_000_000, 102);
+        f.freeze(gone);
+
+        assert_eq!(f.available_from([a, b, gone], 1.0, Some(2)), 0);
+        assert!(f.available_from([a, b, gone], 1.0, Some(3)) > 1_000_000);
+    }
+
+    /// The figure with nothing frozen is what automatic send max would pay if the user unfroze
+    /// everything: the same number the wallet offered before the freeze. A form compares it with
+    /// the ordinary figure to tell an amount only frozen coins could cover from a short balance.
+    #[test]
+    fn the_figure_if_unfrozen_is_what_the_wallet_offered_before_the_freeze() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let frozen = f.fund(1, 1_000_000, 101);
+        let figures = |f: &mut Fixture| {
+            let recipient = [f.recipient.clone()];
+            (
+                f.wallet.calculate_avaliable_value(
+                    f.master_appkey,
+                    recipient.clone(),
+                    1.0,
+                    None,
+                    &CoinChoice::Automatic,
+                ),
+                f.wallet
+                    .calculate_avaliable_value_if_unfrozen(f.master_appkey, recipient, 1.0),
+            )
+        };
+        let (before, before_if_unfrozen) = figures(&mut f);
+        assert_eq!(before, before_if_unfrozen, "nothing is frozen yet");
+
+        f.freeze(frozen);
+        let (after, after_if_unfrozen) = figures(&mut f);
+        assert!(after < 100_000, "the frozen coin is held back: {after}");
+        assert_eq!(after_if_unfrozen, before);
     }
 }
