@@ -1,12 +1,16 @@
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/wallet_send_controllers.dart';
+import 'package:google_fonts/google_fonts.dart';
 
 import 'support/rust_lib.dart';
 
 void main() {
-  setUpAll(initRustLibForTests);
+  setUpAll(() async {
+    GoogleFonts.config.allowRuntimeFetching = false;
+    await initRustLibForTests();
+  });
 
   late List<int?> calls;
   late AmountInputController c;
@@ -167,9 +171,9 @@ void main() {
       expect(calls, [null]);
     });
 
-    // A parse error keeps the last good amount; it must not be reported as
-    // what the user asked for.
-    test('reports nothing while the field shows an error', () {
+    // A parse error keeps the last good amount, which must not be reported
+    // as what the user asked for. The owner hears "no amount" instead.
+    test('reports no amount while the field shows an error', () {
       c.textEditingController.text = '5000';
       c.nextUnit();
       c.textEditingController.text = '0.000200001';
@@ -178,7 +182,119 @@ void main() {
       c.reportAmount();
 
       expect(c.error, isNotNull);
-      expect(calls, isEmpty);
+      expect(calls, [null]);
+    });
+  });
+
+  group('AmountInput', () {
+    late List<String> submitted;
+
+    Future<void> pumpInput(WidgetTester tester) async {
+      submitted = [];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: AmountInput(model: c, onSubmitted: submitted.add),
+          ),
+        ),
+      );
+    }
+
+    // After a parse error the field keeps the last good amount, so the form
+    // still holds an amount the field no longer shows.
+    testWidgets('submitting while the field shows an error does nothing', (
+      tester,
+    ) async {
+      await pumpInput(tester);
+      await tester.enterText(find.byType(TextField), '10000');
+      c.nextUnit();
+      await tester.enterText(find.byType(TextField), '0.000200001');
+      await tester.pump();
+
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+
+      expect(find.text('Too many decimal places.'), findsOneWidget);
+      expect(submitted, isEmpty);
+    });
+
+    testWidgets('submitting a valid amount goes ahead', (tester) async {
+      await pumpInput(tester);
+      await tester.enterText(find.byType(TextField), '25000');
+
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+
+      expect(submitted, ['25000']);
+    });
+  });
+
+  group('canConfirmAmount', () {
+    for (final (name, formAmount, isSendMax, fieldError, want) in [
+      ('no amount in the form', null, false, null, false),
+      ('a valid amount', 10000, false, null, true),
+      (
+        'the field shows an error',
+        10000,
+        false,
+        'Too many decimal places.',
+        false,
+      ),
+      (
+        'Send Max hides the field',
+        10000,
+        true,
+        'Too many decimal places.',
+        true,
+      ),
+    ]) {
+      test(name, () {
+        expect(
+          canConfirmAmount(
+            formAmount: formAmount,
+            isSendMax: isSendMax,
+            fieldError: fieldError,
+          ),
+          want,
+        );
+      });
+    }
+  });
+
+  // The field keeps the last good amount through a parse error, but the
+  // owner must not: its form would hold an amount the field no longer shows.
+  group('a parse error', () {
+    setUp(() {
+      c.amount = 10000;
+      c.nextUnit();
+      c.textEditingController.text = '0.000100001';
+    });
+
+    test('reports no amount', () {
+      expect(c.error, isNotNull);
+      expect(calls.last, isNull);
+    });
+
+    // Here the text in the new unit is exactly what was typed, so setting it
+    // changes nothing the text listener would see.
+    test('a unit switch that shows the kept amount reports it', () {
+      c.nextUnit();
+      c.textEditingController.text = '25000';
+      c.textEditingController.text = '0.00025';
+      expect(c.error, isNotNull);
+
+      c.nextUnit();
+
+      expect(c.textEditingController.text, '0.00025');
+      expect(c.error, isNull);
+      expect(calls.last, 25000);
+    });
+
+    test('still reports no amount after a cursor move', () {
+      calls.clear();
+
+      c.textEditingController.selection = TextSelection.collapsed(offset: 0);
+
+      expect(calls, isNotEmpty);
+      expect(calls, everyElement(isNull));
     });
   });
 }

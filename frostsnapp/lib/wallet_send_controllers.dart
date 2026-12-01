@@ -183,6 +183,9 @@ class AmountInputController with ChangeNotifier {
     if (value == _unit) return;
     _unit = value;
     _setText(amountText);
+    // Parse and report in the new unit even when the text came out the same
+    // and the listener stayed quiet: this is where a kept amount comes back.
+    amountText = _textEditingController.text;
     notifyListeners();
   }
 
@@ -227,10 +230,9 @@ class AmountInputController with ChangeNotifier {
   }
 
   /// Report the field's amount again, for when the owner's copy was replaced.
-  /// A field showing an error reports nothing: its amount is a stale one.
-  void reportAmount() {
-    if (error == null) onAmountChanged(_amount);
-  }
+  /// A field showing an error reports no amount, since the one it keeps is
+  /// stale and the owner's copy may now hold something else.
+  void reportAmount() => onAmountChanged(error == null ? _amount : null);
 
   // Error that can be set externally.
   String? _customError;
@@ -306,8 +308,10 @@ class AmountInputController with ChangeNotifier {
       };
     }
 
+    // The field keeps the last good amount through a parse error, so a unit
+    // switch can still show it, but the owner hears "no amount".
     _amount = newAmount;
-    onAmountChanged(newAmount);
+    onAmountChanged(newError == null ? newAmount : null);
 
     var isChanged = newError != _textError;
     _textError = newError;
@@ -329,6 +333,12 @@ class AmountInput extends StatelessWidget {
   });
 
   onUnitButtonPressed() => model.nextUnit();
+
+  // The field keeps the last good amount through a parse error, so a submit
+  // then would go ahead with an amount the field no longer shows.
+  void _submitIfValid(String text) {
+    if (model.error == null) onSubmitted?.call(text);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -361,8 +371,18 @@ class AmountInput extends StatelessWidget {
         ),
         inputFormatters: [model.unit.formatter],
         autofocus: true,
-        onSubmitted: onSubmitted,
+        onSubmitted: onSubmitted == null ? null : _submitIfValid,
       ),
     );
   }
 }
+
+/// Whether the amount step may continue. The form must hold a valid amount,
+/// and the field must not show an error: after a parse error the form still
+/// holds the last good amount, not the one on screen. Send Max hides the
+/// field, so its error does not count then.
+bool canConfirmAmount({
+  required int? formAmount,
+  required bool isSendMax,
+  required String? fieldError,
+}) => formAmount != null && (isSendMax || fieldError == null);

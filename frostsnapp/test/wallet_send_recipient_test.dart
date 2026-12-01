@@ -268,8 +268,39 @@ void main() {
 
       submit(_addressA);
 
-      expect(reported, isEmpty);
+      expect(reported, [null]);
       expect(form.amountType, isNull);
+    });
+
+    // The submit writes the request's amount into the form again, but the
+    // field's error says the user no longer asks for it.
+    test('the same request over a field error leaves no amount', () {
+      submit(_requestA);
+      amount.nextUnit();
+      amount.textEditingController.text = '0.000200001';
+
+      submit(_requestA);
+
+      expect(amount.error, isNotNull);
+      expect(form.amountType, isNull);
+    });
+
+    test('a field error after a re-submit keeps the amount step closed', () {
+      submit(_addressA);
+      amount.textEditingController.text = '5000';
+      amount.nextUnit();
+      amount.textEditingController.text = '0.000200001';
+
+      submit(_addressA);
+
+      expect(
+        canConfirmAmount(
+          formAmount: form.sats,
+          isSendMax: form.isSendMaxOn,
+          fieldError: amount.error,
+        ),
+        isFalse,
+      );
     });
   });
 }
