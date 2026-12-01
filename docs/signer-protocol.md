@@ -17,7 +17,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 A signer is a USB CDC-ACM serial device. The app opens a serial port when either of these holds:
 
-- its USB vendor and product ids are Frostsnap's, `303a:1001` (decimal 12346 and 4097); or
+- its USB vendor and product ids are Frostsnap's, `303a:1001` (decimal 12346 and 4097), or
 - its USB product string is exactly `FROST Signer`
   (`frostsnap_comms::signer_protocol::SIGNER_USB_PRODUCT`).
 
@@ -79,7 +79,7 @@ device behind it ends only that link: it reports `DisconnectDownstream` and carr
 
 The last magic byte carries a version signal, added to the constant's last byte: 0 from the app,
 2 from the signer (`0x06 + 2 = 0x08`). The app turns on conch flow control only when the signal is
-1. A signer MUST send the bytes above exactly, as Frostsnap firmware does, which leaves the conch
+1. A signer MUST send the bytes above exactly, like Frostsnap firmware. That leaves the conch
 off.
 
 The app writes its magic bytes every 100 ms (`MAGIC_BYTES_PERIOD`) until it reads the signer's.
@@ -98,20 +98,20 @@ several devices can share one port. Messages say which
 device they are from and which devices they are for (section 2).
 
 A v1 third-party signer has no downstream port and need not forward anything. A USB signer can't
-sit behind a Frostsnap device unless it also speaks that UART link. If one does, the Frostsnap
+sit behind a Frostsnap device unless it also speaks that UART link. If one speaks it, the Frostsnap
 device forwards its messages as it would any other device's. But the app won't upgrade Frostsnap
 firmware until it is unplugged, because the image would be forwarded to it, and Frostsnap
 firmware waits for every device behind it to take each chunk. That holds for any signer that has
 announced behind a Frostsnap device, including one the app refused. The app keeps a record of the
 signers each port has carried, at most 16 per port. An announcement on another port never
 changes it, and a full record still counts. The record is cleared when the port goes, or when a
-Frostsnap device on it reports its downstream gone, which is what unplugging the signer from it
-does. That clears the whole record for the port: v1 third-party signers have no downstream port,
+Frostsnap device on it reports its downstream gone, which happens when the signer is
+unplugged from it. That clears the whole record for the port: v1 third-party signers have no downstream port,
 so every signer on it was behind the device that reported. The app checks the record when the
 upgrade starts, while the user confirms, and again just before it sends the image, and says:
 "Unplug {name} before upgrading: it is chained behind a Frostsnap device."
 
-**Known limitation:** a signer chained on in the last moments before the image is sent may not
+**Known limitation.** A signer chained on in the last moments before the image is sent may not
 have been read yet, and so isn't seen. The worst case is that the Frostsnap device in front of it
 stalls its upgrade until it is replugged, as it can already with any downstream device that
 misbehaves. v1 third-party signers attach directly by USB, so they don't sit in a chain.
@@ -233,11 +233,11 @@ given a name, the app ignores `NeedName` from it until the next connection.
 
 While the user names a signer, the app sends `Naming(NameCommand::Preview(name))` for it to show.
 A signer MUST keep the latest preview as its pending name, and drop it on `Cancel` and whenever
-the handshake starts over. When one of these finishes with a name pending, the signer saves the
-name and sends `SetName`, as Frostsnap firmware does:
+the handshake starts over. Like Frostsnap firmware, the signer saves the name and
+sends `SetName` when one of these finishes with a name pending:
 
-- `KeyGen(Finalize)`, which Frostsnap firmware refuses to finish without a pending name;
-- `Restoration(SavePhysicalBackup2)` or `Restoration(SavePhysicalBackup)`, likewise;
+- `KeyGen(Finalize)`, which Frostsnap firmware refuses to finish without a pending name.
+- `Restoration(SavePhysicalBackup2)` or `Restoration(SavePhysicalBackup)`, which it refuses the same way.
 - `Restoration(Consolidate)`, if a name is pending.
 
 ### Starting over
@@ -277,16 +277,16 @@ and the catalog in section 5. Its features (`SignerProtocolVersion::features`) a
 
 The app treats a signer that announces a supported version like this:
 
-- it is up to date (`FirmwareUpgradeEligibility::NotApplicable`), so it can join wallets and sign
-  once named;
-- it is never offered firmware and never blocks another device's upgrade, except when chained
-  behind a Frostsnap device (section 1);
-- it is never sent a genuine-check challenge and is never shown as genuine. Its badge reads
-  "Unverified";
-- its maker and model are shown with its name.
+- It is up to date (`FirmwareUpgradeEligibility::NotApplicable`), so it can join wallets and sign
+  once named.
+- It is never offered firmware and never blocks another device's upgrade, except when chained
+  behind a Frostsnap device (section 1).
+- It is never sent a genuine-check challenge and is never shown as genuine. Its badge reads
+  "Unverified".
+- Its maker and model are shown with its name.
 
 An app never acks a signer that announces a version it doesn't support. It logs the announcement
-and leaves the signer out, as an older app does, so the signer never becomes ready and is never
+and leaves the signer out, like an older app, so the signer never becomes ready and is never
 sent a request it might misread. The signer's 5-second rule (section 3) tells its user to update
 the app.
 
@@ -295,10 +295,10 @@ the app.
 A change is breaking if a signer and an app that both claim the same version could misread each
 other. These need a new version number:
 
-- changing, removing or reordering a variant or field of any type in section 5, or of the frame
-  and message types in sections 1 and 2;
-- changing the framing, the magic bytes, `BINCODE_CONFIG` or the handshake;
-- changing what a message asks of a signer, or requiring a reply that was optional.
+- Changing, removing or reordering a variant or field of any type in section 5, or of the frame
+  and message types in sections 1 and 2.
+- Changing the framing, the magic bytes, `BINCODE_CONFIG` or the handshake.
+- Changing what a message asks of a signer, or requiring a reply that was optional.
 
 Appending an enum variant is not breaking if the app never sends it to a signer that announced an
 older version, or if such a signer can safely ignore it.
@@ -314,7 +314,7 @@ A third-party signer MUST NOT send `Announce`. The app ignores `Announce` on a p
 only for its product string, so such a port can't be taken for Frostsnap hardware. If the id
 was registered on that same port, the registration ends, as for a refused announcement.
 
-**Known limitation:** announcements aren't authenticated. A signer using Frostsnap's own USB ids
+**Known limitation.** Announcements aren't authenticated. A signer using Frostsnap's own USB ids
 could send `Announce` with a Frostsnap digest and be taken for Frostsnap firmware. The genuine
 check is what tells real Frostsnap hardware apart: such a signer would fail it and stay
 "Unverified".
@@ -328,9 +328,9 @@ with, less its own id, so a message for every device, or for devices further dow
 reaches the signer as it was. A signer MUST ignore any of these it receives, even one for every
 device. They are:
 
-- **Firmware upgrade:** `CoordinatorSendBody::Upgrade` (`PrepareUpgrade`, `PrepareUpgrade2`,
-  `EnterUpgradeMode`) and the firmware image that follows;
-- **The genuine check, including factory attestation:** `CoordinatorSendBody::GenuineCheck`
+- **Firmware upgrade.** `CoordinatorSendBody::Upgrade` (`PrepareUpgrade`, `PrepareUpgrade2`,
+  `EnterUpgradeMode`) and the firmware image that follows.
+- **The genuine check, including factory attestation.** `CoordinatorSendBody::GenuineCheck`
   (`RequestFactoryAttestation`, `RequestIdentityAttestation`) and `_LegacyChallenge`.
 
 A v1 signer MUST NOT send their replies: `GenuineCheck`, `Misc(AckUpgradeMode)`,
@@ -446,7 +446,7 @@ finishes.
 | `DataErase`           | app → signer | Erase everything, once the user confirms on the signer.                     | `comms::CoordinatorSendBody::DataErase` |
 | `Misc(EraseConfirmed)`| signer → app | The user confirmed, and erasing has started. The signer then sends `Reset`. | `comms::CommsMisc::EraseConfirmed`      |
 
-After an erase a signer MUST start over with a new device id, as Frostsnap firmware does: erasing
+After an erase a signer MUST start over with a new device id, like Frostsnap firmware. Erasing
 wipes the seed its keypair comes from, and it makes a new one when it restarts. Nothing about the
 erased signer, its name included, carries over to the new id.
 
@@ -462,13 +462,13 @@ The app can't see a signer's screen, so it can't check what the signer shows. A 
 its user what it is about to do, and MUST act only after the user confirms on the signer itself.
 In particular:
 
-- **Keygen:** it shows the keygen check, and sends `Ack` only after the user confirms it matches
-  the app;
-- **Signing:** it shows what it is signing, and sends its signature shares only after the user
-  confirms;
-- **Backup:** it shows its backup only after the user confirms on the signer, and reports it
-  recorded or checked only after the user says so on the signer;
-- **Erase:** it erases only after the user confirms on the signer.
+- **Keygen.** It shows the keygen check, and sends `Ack` only after the user confirms it matches
+  the app.
+- **Signing.** It shows what it is signing, and sends its signature shares only after the user
+  confirms.
+- **Backup.** It shows its backup only after the user confirms on the signer, and reports it
+  recorded or checked only after the user says so on the signer.
+- **Erase.** It erases only after the user confirms on the signer.
 
 A signer with no way to show its user these things can't meet this protocol.
 
@@ -512,7 +512,7 @@ bad, but how many run one maker's firmware.
   signers from two makers can't be faked by one maker's firmware working with the app.
 - **A bad signer** can leak only its own share. Section 7 keeps that share off the blockchain. An
   app working with the bad signer gets that one share anyway, which is still fewer than *t*.
-- **A signer must stay safe whatever the app does.** It never uses a nonce twice: it saves its nonce
+- **A signer must stay safe even with a bad app.** It never uses a nonce twice. It saves its nonce
   state before any signature share leaves, and never goes back to an earlier nonce (#694).
 - **Shared code.** Signers built on the same libraries share their bugs. This protocol doesn't
   require any one implementation, and closer alignment with BIP 445 (section 9) would let signers
@@ -522,18 +522,18 @@ bad, but how many run one maker's firmware.
 
 What Frostsnap uses, from `schnorr_fun` 0.13:
 
-- **Keygen:** `schnorr_fun::frost::chilldkg::certpedpop`, certified with VRF proofs
+- **Keygen.** `schnorr_fun::frost::chilldkg::certpedpop`, certified with VRF proofs
   (`certpedpop::vrf_cert::VrfCertScheme<Sha256>`, scheme id `cert-vrf-v0`,
-  `frostsnap_core::message::keygen::VRF_CERT_SCHEME_ID`);
-- **Signing:** FROST from `schnorr_fun::frost`, producing BIP 340 signatures;
-- **Nonces:** made ahead of time in nonce streams (`frostsnap_core/src/nonce_stream.rs`,
+  `frostsnap_core::message::keygen::VRF_CERT_SCHEME_ID`).
+- **Signing.** FROST from `schnorr_fun::frost`, producing BIP 340 signatures.
+- **Nonces.** Made ahead of time in nonce streams (`frostsnap_core/src/nonce_stream.rs`,
   `frostsnap_core/src/device_nonces.rs`).
 
 This document makes no claim of compatibility with BIP 445 (FROST signing) or the ChillDKG draft.
 To be checked:
 
 - [ ] Does `schnorr_fun`'s FROST signing compute nonce commitments, binding factors, the challenge
-      and signature shares as BIP 445 does, with the same tagged hashes, encodings and even-y
+      and signature shares like BIP 445, with the same tagged hashes, encodings and even-y
       handling?
 - [ ] Do Frostsnap's nonce streams, made ahead of signing and replenished with each signature,
       meet BIP 445's requirements for nonce generation?
