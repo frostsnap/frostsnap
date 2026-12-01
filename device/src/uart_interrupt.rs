@@ -190,6 +190,21 @@ impl UartHandle {
     }
 }
 
+/// Stops taking in received bytes on every UART, for good: no more interrupts, and nothing more is
+/// queued. For a device that won't read its queues again before it resets, since a full queue
+/// panics.
+pub fn stop_receiving() {
+    critical_section::with(|cs| {
+        for (uart, producer) in UARTS.iter().zip(&UART_PRODUCERS) {
+            if let Some(uart) = uart.borrow_ref_mut(cs).as_mut() {
+                uart.unlisten(UartInterrupt::RxFifoFull);
+                uart.clear_interrupts(UartInterrupt::RxFifoFull.into());
+            }
+            producer.borrow_ref_mut(cs).take();
+        }
+    });
+}
+
 /// UARTs whose RX FIFO has overflowed since boot, losing up to a FIFO's worth of received bytes.
 /// Only the panic screen reads this: lost bytes surface as some later failure, and the screen
 /// should say they were the cause.

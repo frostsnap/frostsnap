@@ -1,4 +1,5 @@
 use alloc::format;
+use alloc::vec::Vec;
 use bincode::de::read::Reader;
 use bincode::enc::write::Writer;
 use bincode::error::DecodeError;
@@ -94,6 +95,47 @@ where
         Ok(())
     }
 
+    /// The bytes [`send`](Self::send) writes for `message`, for a caller that writes them itself.
+    pub fn message_frame(message: <D::Opposite as Direction>::RecvType) -> Vec<u8> {
+        bincode::encode_to_vec(
+            ReceiveSerial::<D::Opposite>::Message(message),
+            BINCODE_CONFIG,
+        )
+        .expect("a message always encodes")
+    }
+
+    /// Writes as much of `bytes` as the peer takes before `deadline`, and returns how many that
+    /// was. On USB it never waits past the deadline on a host that has stopped reading. On UART
+    /// each byte waits for a FIFO slot, which the line frees at the baud rate whether or not
+    /// anyone listens, so there the baud rate bounds it instead.
+    pub fn write_before(&mut self, bytes: &[u8], deadline: Instant) -> usize {
+        let mut written = 0;
+        for &byte in bytes {
+            while self.io.write_byte_nb(byte).is_err() {
+                if Instant::now() >= deadline {
+                    self.io.nb_flush();
+                    return written;
+                }
+            }
+            written += 1;
+        }
+        self.io.nb_flush();
+        written
+    }
+
+    /// Writes `bytes` and waits for them to leave, however long the peer takes, calling `waiting`
+    /// each time it has to wait.
+    pub fn write_all_waiting(&mut self, bytes: &[u8], mut waiting: impl FnMut()) {
+        for &byte in bytes {
+            while self.io.write_byte_nb(byte).is_err() {
+                waiting();
+            }
+        }
+        while !self.io.poll_flush() {
+            waiting();
+        }
+    }
+
     pub fn receive(&mut self) -> Option<Result<ReceiveSerial<D>, bincode::error::DecodeError>>
     where
         ReceiveSerial<D>: bincode::Decode<()>,
@@ -135,6 +177,20 @@ where
         self.flush();
 
         Ok(())
+    }
+
+    /// Like [`Self::send_reset_signal`], but calls `waiting` each time it has to wait on the peer,
+    /// for a caller with something to do meanwhile.
+    pub fn send_reset_signal_waiting(&mut self, waiting: impl FnMut()) {
+        self.write_all_waiting(&[RESET_SIGNAL_BYTE], waiting);
+    }
+
+    /// Like [`Self::send_reset_signal_nb`], for right before a hardware reset. On UART it also waits
+    /// for the byte to leave the line, so the reset can't cut it off. That takes no reader, only the
+    /// baud rate. On USB it still never waits.
+    pub fn send_reset_signal_before_reset(&mut self) {
+        let _ = self.io.write_byte_nb(RESET_SIGNAL_BYTE);
+        self.io.poll_flush();
     }
 
     /// Best effort, unlike [`Self::send_reset_signal`]: one byte that never waits for the other side
@@ -305,6 +361,18 @@ impl SerialIo<'_> {
                 // though so ignore return value.
                 let _ = jtag.flush_tx_nb();
             }
+        }
+    }
+
+    /// One step of [`flush`](Self::flush): whether everything written has left. On UART that
+    /// takes no peer, only the baud rate, so it finishes here.
+    pub fn poll_flush(&mut self) -> bool {
+        match self {
+            SerialIo::Uart { handle, .. } => {
+                handle.flush_tx();
+                true
+            }
+            SerialIo::Jtag { jtag, .. } => jtag.flush_tx_nb().is_ok(),
         }
     }
 

@@ -85,16 +85,10 @@ impl<'a, S: NorFlash> FlashHeader<'a, S> {
 }
 
 impl<'a, S: MultiwriteNorFlash> FlashHeader<'a, S> {
-    /// Makes the header unreadable without erasing it, see [`AbSlot::invalidate`], which needs the
-    /// header's leading magic bytes. Boot treats a missing header over non-empty NVS as an erase
-    /// cut short and finishes it, so from the first flash write on the device can't come back with
-    /// its old identity and shares.
-    pub fn invalidate(&self) {
-        self.ab.invalidate()
-    }
-
     /// Erases `nvs`, the rest of NVS behind the header, and then the header, in the order
-    /// [`frostsnap_embedded::wipe`] explains.
+    /// [`frostsnap_embedded::wipe`] explains. The header is unreadable from the first write on, see
+    /// [`AbSlot::invalidate`], which needs the header's leading magic bytes. Boot treats a missing
+    /// header over non-empty NVS as an erase cut short and finishes it.
     pub fn wipe(
         &self,
         nvs: &FlashPartition<'a, S>,
