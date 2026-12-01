@@ -89,7 +89,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     addrController = AddressInputController(state);
     addrController.controller.addListener(_onRecipientTextChanged);
-    amountController = AmountInputController(state: state);
+    amountController = AmountInputController(
+      onAmountChanged: (sats) => sats == null
+          ? state.clearAmount(recipient: 0)
+          : state.setAmount(recipient: 0, amount: sats),
+    );
   }
 
   // The page doesn't otherwise rebuild while typing — the TextField repaints

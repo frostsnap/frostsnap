@@ -133,17 +133,18 @@ enum AmountUnit {
 }
 
 class AmountInputController with ChangeNotifier {
-  final BuildTxState state;
+  /// Told the amount in satoshis after every edit, or `null` when there is
+  /// none, so the owner (a send form, a receive request) keeps its own copy.
+  final void Function(int? sats) onAmountChanged;
 
   AmountInputController({
-    required BuildTxState state,
+    required this.onAmountChanged,
     AmountUnit unit = AmountUnit.satoshi,
     int? amount,
     String? error,
   }) : _unit = unit,
        _amount = amount,
-       _textError = error,
-       this.state = state {
+       _textError = error {
     _textEditingController = TextEditingController();
     _textEditingController.addListener(
       () => amountText = _textEditingController.text,
@@ -229,7 +230,7 @@ class AmountInputController with ChangeNotifier {
       _amount = null;
       _textError = null;
       _customError = null;
-      state.clearAmount(recipient: 0);
+      onAmountChanged(null);
       notifyListeners();
       return;
     }
@@ -253,11 +254,7 @@ class AmountInputController with ChangeNotifier {
     }
 
     _amount = newAmount;
-    if (newAmount != null) {
-      state.setAmount(recipient: 0, amount: newAmount);
-    } else {
-      state.clearAmount(recipient: 0);
-    }
+    onAmountChanged(newAmount);
 
     var isChanged = newError != _textError;
     _textError = newError;
