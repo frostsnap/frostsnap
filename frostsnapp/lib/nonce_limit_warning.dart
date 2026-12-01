@@ -75,29 +75,27 @@ class _NonceLimitExplanation extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final (title, verbing, verbed, nowLabel, totalLabel) = switch (action) {
+    final (title, verbed, nowLabel, totalLabel) = switch (action) {
       NonceLimitedAction.send => (
         'Send amount limited',
-        'spending',
         'spent',
         'Spendable now',
         'Owned',
       ),
       NonceLimitedAction.consolidate => (
         'Consolidation limited',
-        'merging',
         'merged',
         'Merging now',
         'Selected',
       ),
     };
-    final inputs = maxInputs == 1 ? '1 input' : '$maxInputs inputs';
+    final coins = maxInputs == 1 ? '1 coin' : '$maxInputs coins';
     // At zero no threshold of distinct shares has nonces, which is not a rule about input counts;
     // devices sharing a share don't count twice, so "too few devices" can be false.
     final reason = maxInputs == 0
         ? 'Your devices can\'t reach the signing threshold with the nonces '
               'they have left, so nothing can be $verbed right now.'
-        : 'Frostsnap only allows $verbing $inputs at a time.';
+        : 'Your chosen devices only allow signing $coins at a time right now.';
     // Consolidating can only raise the cap's reach when a round merges two or more coins; at a
     // cap of 1 it would spend one coin back to the wallet for a fee.
     final suggestConsolidating =
