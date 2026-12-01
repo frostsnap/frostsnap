@@ -625,7 +625,9 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
                 secondChild: buildSignAndBroadcastCard(context),
                 crossFadeState:
                     (signingDone &&
-                        (broadcastDone ?? txDetails.tx.timestamp() != null))
+                        (txDetails.isConfirmed ||
+                            (broadcastDone ??
+                                txDetails.tx.timestamp() != null)))
                     ? CrossFadeState.showFirst
                     : CrossFadeState.showSecond,
                 duration: Durations.medium3,
