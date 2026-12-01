@@ -139,6 +139,8 @@ class HostPortHandler {
   Future<void> retryPermission() async {
     for (final device in _unapprovedDevices.values.toList()) {
       _setPermissionStatus(UsbPermissionStatus.asking);
+      // Let the user read the hint before Android's dialog covers it
+      await Future.delayed(const Duration(milliseconds: 1500));
       try {
         final granted = await _mainChannel.invokeMethod<bool>(
           'requestPermission',
