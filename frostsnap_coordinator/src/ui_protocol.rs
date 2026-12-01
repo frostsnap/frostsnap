@@ -67,6 +67,11 @@ impl UiStack {
         None
     }
 
+    /// Whether no protocol is running, so nothing the user is doing involves the devices.
+    pub fn is_empty(&self) -> bool {
+        self.protocols.is_empty()
+    }
+
     pub fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) {
         let mut found = false;
         for protocol in self.protocols.iter_mut().rev() {

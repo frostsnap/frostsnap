@@ -8,7 +8,6 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/keygen.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
-import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/restoration/wallet_recovery_page.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/backup_run.dart';
@@ -18,7 +17,6 @@ import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
-import 'package:frostsnap/stream_ext.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet_add.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
@@ -147,34 +145,8 @@ class WalletHome extends StatelessWidget {
               WalletItemRestoration item => WalletRecoveryPage(
                 key: Key(item.restorationState.restorationId.toHex()),
                 restorationState: item.restorationState,
-                onWalletRecovered: (accessStructureRef) async {
-                  walletListController.selectWallet(accessStructureRef.keyId);
-
-                  final accessStructure = coord.getAccessStructure(
-                    asRef: accessStructureRef,
-                  )!; // we just made this access structure
-                  final devices = accessStructure.devices();
-                  final nonceRequest = await coord.createNonceRequest(
-                    devices: devices,
-                  );
-                  if (nonceRequest.someNoncesRequested()) {
-                    await MaybeFullscreenDialog.show<bool>(
-                      context: context,
-                      child: NonceReplenishDialog(
-                        stream: coord
-                            .replenishNonces(
-                              nonceRequest: nonceRequest,
-                              devices: devices,
-                            )
-                            .toBehaviorSubject(),
-                        onCancel: () {
-                          coord.cancelProtocol();
-                          Navigator.pop(context, false);
-                        },
-                      ),
-                    );
-                  }
-                },
+                onWalletRecovered: (accessStructureRef) =>
+                    walletListController.selectWallet(accessStructureRef.keyId),
               ),
             };
           }

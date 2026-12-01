@@ -3,8 +3,69 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:frostsnap/device_action.dart';
+import 'package:frostsnap/global.dart';
+import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
 import 'package:rxdart/rxdart.dart';
+
+/// Makes sure each of [devices] can sign something that takes [nonces]. Devices that have to top
+/// up first do so behind "Preparing signature…". Returns whether the devices are ready. Callers
+/// run it through `SigningStart`, which then checks that their page hasn't changed meanwhile.
+Future<bool> prepareSignature(
+  BuildContext context, {
+  required List<DeviceId> devices,
+  required int nonces,
+}) async {
+  final preparing = await coord.prepareDevices(
+    devices: devices,
+    nonces: nonces,
+  );
+  if (preparing == null) return true;
+  final states = BehaviorSubject<NonceReplenishState>();
+  StreamSubscription<NonceReplenishState>? watching;
+  try {
+    watching = preparing.subState().watch().listen(
+      states.add,
+      onError: states.addError,
+    );
+    // Back can close the page while preparing starts, and it stays mounted while it animates out.
+    if (!context.mounted || !(ModalRoute.of(context)?.isCurrent ?? false)) {
+      return false;
+    }
+    final ready = await MaybeFullscreenDialog.show<bool>(
+      context: context,
+      child: NonceReplenishDialog(stream: states, inputs: nonces),
+    );
+    return ready == true;
+  } finally {
+    // Rust keeps sending to a watch until it's cancelled.
+    unawaited(watching?.cancel());
+    unawaited(states.close());
+    // Stops this preparation, and only it, unless it has already ended. However this ends, even
+    // by a throw, nothing is left waiting on devices and holding back top-ups.
+    preparing.dispose();
+  }
+}
+
+String _names(List<DeviceId> devices) => devices
+    .map((id) => coord.getDeviceName(id: id) ?? 'your device')
+    .join(', ');
+
+/// Asks the user to plug [devices] back in, because they haven't answered a nonce top-up.
+String notRespondingMessage(List<DeviceId> devices) => devices.length == 1
+    ? "${_names(devices)} isn't responding. Unplug it and plug it back in."
+    : "${_names(devices)} aren't responding. Unplug them and plug them back in.";
+
+extension NonceReplenishStateStopped on NonceReplenishState {
+  /// Whether a device can't be made ready, which ends preparing.
+  bool get stopped =>
+      short.isNotEmpty ||
+      held.isNotEmpty ||
+      notResponding.isNotEmpty ||
+      unnamed.isNotEmpty;
+}
 
 sealed class NonceReplenishTerminal {
   const NonceReplenishTerminal();
@@ -16,6 +77,11 @@ final class NonceReplenishCompleted extends NonceReplenishTerminal {
 
 final class NonceReplenishAborted extends NonceReplenishTerminal {
   const NonceReplenishAborted();
+}
+
+/// A device can't be made ready to sign it.
+final class NonceReplenishStopped extends NonceReplenishTerminal {
+  const NonceReplenishStopped();
 }
 
 final class NonceReplenishFailed extends NonceReplenishTerminal {
@@ -394,11 +460,15 @@ class _GlowingProgressPainter extends CustomPainter {
 
 class NonceReplenishIndicator extends StatefulWidget {
   final ValueStream<NonceReplenishState> stream;
+
+  /// How many inputs the signature is for
+  final int inputs;
   final ValueChanged<NonceReplenishTerminal>? onTerminal;
 
   const NonceReplenishIndicator({
     super.key,
     required this.stream,
+    required this.inputs,
     this.onTerminal,
   });
 
@@ -442,6 +512,7 @@ class _NonceReplenishIndicatorState extends State<NonceReplenishIndicator> {
         if (!mounted) return;
         setState(() => _state = state);
         if (state.abort) _emitTerminal(const NonceReplenishAborted());
+        if (state.stopped) _emitTerminal(const NonceReplenishStopped());
       },
       onError: (Object e) {
         if (!mounted) return;
@@ -458,8 +529,52 @@ class _NonceReplenishIndicatorState extends State<NonceReplenishIndicator> {
 
   double get _progress {
     final s = _state;
-    if (s == null || s.totalStreams == 0) return 0;
-    return (s.completedStreams / s.totalStreams).clamp(0.0, 1.0);
+    if (s == null || s.devices.isEmpty) return 0;
+    return (s.ready.length / s.devices.length).clamp(0.0, 1.0);
+  }
+
+  /// What to tell the user, and whether it's a problem.
+  (String, bool) _message() {
+    final state = _state;
+    if (_terminal is NonceReplenishFailed) return ('Failed', true);
+    if (state == null) return ('Connecting...', false);
+    final inputs = widget.inputs;
+    if (state.notResponding case final devices when devices.isNotEmpty) {
+      return (notRespondingMessage(devices), true);
+    }
+    if (state.unnamed case final devices when devices.isNotEmpty) {
+      return devices.length == 1
+          ? (
+              "${_names(devices)} has no name on the device, so it can't sign.",
+              true,
+            )
+          : (
+              "${_names(devices)} have no names on the devices, so they can't sign.",
+              true,
+            );
+    }
+    if (state.held case final devices when devices.isNotEmpty) {
+      final whose = devices.length == 1 ? 'its' : 'their';
+      return (
+        "${_names(devices)} can't sign until $whose unfinished signing ends",
+        true,
+      );
+    }
+    if (state.short case final devices when devices.isNotEmpty) {
+      return inputs > 1
+          ? ("${_names(devices)} can't sign $inputs inputs at once", true)
+          : ("${_names(devices)} can't sign this", true);
+    }
+    if (state.abort) return ('Cancelled', true);
+    if (state.isFinished()) return ('Ready', false);
+    // On a phone with one cable, unplugging a device that's still working holds things up.
+    if (state.working.isNotEmpty) {
+      return ('Keep ${_names(state.working)} plugged in…', false);
+    }
+    if (state.unplugged.isNotEmpty) {
+      return ('Plug in ${_names(state.unplugged)}', false);
+    }
+    return ('Please wait...', false);
   }
 
   bool get _isComplete => _state?.isFinished() ?? false;
@@ -468,18 +583,12 @@ class _NonceReplenishIndicatorState extends State<NonceReplenishIndicator> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final complete = _isComplete;
-    final terminal = _terminal;
-
-    final (String subtitle, Color subtitleColor) = switch (terminal) {
-      NonceReplenishCompleted() => ('Ready', theme.colorScheme.primary),
-      NonceReplenishAborted() => ('Disconnected', theme.colorScheme.error),
-      NonceReplenishFailed() => ('Failed', theme.colorScheme.error),
-      null when _state == null => (
-        'Connecting...',
-        theme.colorScheme.onSurfaceVariant,
-      ),
-      _ => ('Please wait...', theme.colorScheme.onSurfaceVariant),
-    };
+    final (subtitle, problem) = _message();
+    final subtitleColor = problem
+        ? theme.colorScheme.error
+        : complete
+        ? theme.colorScheme.primary
+        : theme.colorScheme.onSurfaceVariant;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -497,6 +606,7 @@ class _NonceReplenishIndicatorState extends State<NonceReplenishIndicator> {
           child: Text(
             subtitle,
             key: ValueKey(subtitle),
+            textAlign: TextAlign.center,
             style: theme.textTheme.bodyMedium?.copyWith(color: subtitleColor),
           ),
         ),
@@ -505,11 +615,19 @@ class _NonceReplenishIndicatorState extends State<NonceReplenishIndicator> {
   }
 }
 
+/// "Preparing signature…": closes with `true` once every device is ready, or `false` if the
+/// user cancels or a device can't be made ready.
 class NonceReplenishDialog extends StatefulWidget {
   final ValueStream<NonceReplenishState> stream;
-  final VoidCallback? onCancel;
 
-  const NonceReplenishDialog({super.key, required this.stream, this.onCancel});
+  /// How many inputs the signature is for
+  final int inputs;
+
+  const NonceReplenishDialog({
+    super.key,
+    required this.stream,
+    required this.inputs,
+  });
 
   @override
   State<NonceReplenishDialog> createState() => _NonceReplenishDialogState();
@@ -517,6 +635,31 @@ class NonceReplenishDialog extends StatefulWidget {
 
 class _NonceReplenishDialogState extends State<NonceReplenishDialog> {
   NonceReplenishTerminal? _terminal;
+  StreamSubscription<NonceReplenishState>? _sub;
+  bool _closing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Signing starts as soon as the devices are ready, with no extra tap.
+    _sub = widget.stream.listen((state) {
+      if (state.isFinished()) _close(true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  void _close(bool ready) {
+    if (_closing) return;
+    _closing = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) closeOwnRoute(context, ready);
+    });
+  }
 
   void _handleTerminal(NonceReplenishTerminal terminal) {
     if (!mounted || _terminal != null) return;
@@ -527,14 +670,12 @@ class _NonceReplenishDialogState extends State<NonceReplenishDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final mediaQuery = MediaQuery.of(context);
-    final terminal = _terminal;
-    final canClose = terminal != null;
-    final closeLabel = switch (terminal) {
-      NonceReplenishCompleted() => 'Done',
-      NonceReplenishAborted() || NonceReplenishFailed() => 'Close',
-      null => 'Please wait...',
+    final ended = switch (_terminal) {
+      NonceReplenishAborted() ||
+      NonceReplenishStopped() ||
+      NonceReplenishFailed() => true,
+      NonceReplenishCompleted() || null => false,
     };
-    final closeValue = terminal is NonceReplenishCompleted;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -547,7 +688,7 @@ class _NonceReplenishDialogState extends State<NonceReplenishDialog> {
             slivers: [
               SliverAppBar(
                 title: Text(
-                  'Preparing devices',
+                  'Preparing signature…',
                   style: theme.textTheme.titleMedium,
                 ),
                 automaticallyImplyLeading: false,
@@ -560,6 +701,7 @@ class _NonceReplenishDialogState extends State<NonceReplenishDialog> {
                     alignment: Alignment.topCenter,
                     child: NonceReplenishIndicator(
                       stream: widget.stream,
+                      inputs: widget.inputs,
                       onTerminal: _handleTerminal,
                     ),
                   ),
@@ -569,61 +711,26 @@ class _NonceReplenishDialogState extends State<NonceReplenishDialog> {
             ],
           ),
         ),
-        Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Divider(height: 0),
-            Padding(
-              padding: const EdgeInsets.all(
-                20,
-              ).add(EdgeInsets.only(bottom: mediaQuery.viewInsets.bottom)),
-              child: SafeArea(
-                top: false,
-                child: StreamBuilder<NonceReplenishState>(
-                  stream: widget.stream,
-                  initialData: widget.stream.valueOrNull,
-                  builder: (context, snapshot) {
-                    final state = snapshot.data;
-                    final canCancel =
-                        terminal == null && !(state?.abort ?? false);
-
-                    return Row(
-                      mainAxisSize: MainAxisSize.max,
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Flexible(
-                          child: TextButton(
-                            onPressed: canCancel ? widget.onCancel : null,
-                            child: const Text(
-                              'Cancel',
-                              softWrap: false,
-                              overflow: TextOverflow.fade,
-                            ),
-                          ),
-                        ),
-                        Expanded(
-                          flex: 2,
-                          child: Align(
-                            alignment: AlignmentDirectional.centerEnd,
-                            child: FilledButton(
-                              onPressed: canClose
-                                  ? () => Navigator.pop(context, closeValue)
-                                  : null,
-                              child: Text(
-                                closeLabel,
-                                softWrap: false,
-                                overflow: TextOverflow.fade,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-              ),
+        const Divider(height: 0),
+        Padding(
+          padding: const EdgeInsets.all(
+            20,
+          ).add(EdgeInsets.only(bottom: mediaQuery.viewInsets.bottom)),
+          child: SafeArea(
+            top: false,
+            child: Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: ended
+                  ? FilledButton(
+                      onPressed: () => _close(false),
+                      child: const Text('Close'),
+                    )
+                  : TextButton(
+                      onPressed: () => _close(false),
+                      child: const Text('Cancel'),
+                    ),
             ),
-          ],
+          ),
         ),
       ],
     );

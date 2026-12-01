@@ -10,7 +10,9 @@ import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/signing_start.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/qr.dart';
@@ -31,7 +33,8 @@ class LoadPsbtPage extends StatefulWidget {
   LoadPsbtPageState createState() => LoadPsbtPageState();
 }
 
-class LoadPsbtPageState extends State<LoadPsbtPage> {
+class LoadPsbtPageState extends State<LoadPsbtPage>
+    with SigningStart<LoadPsbtPage> {
   String? fileContents;
   late final accessStructure = widget.wallet.frostKey()!.accessStructures()[0];
   late final selection = coord.signerSelection(
@@ -126,6 +129,38 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     Psbt psbt,
     UnsignedTx unsignedTx,
   ) async {
+    // A tap earlier in the same batch of pointer events can have changed the signers already.
+    if (selection.remaining() > 0) return;
+    final devices = selection.selected();
+    await startSigning(
+      context,
+      shows: () => [selection.selected().toSet()],
+      start: (unchanged) =>
+          _sign(context, psbt, unsignedTx, devices, unchanged),
+    );
+  }
+
+  Future<void> _sign(
+    BuildContext context,
+    Psbt psbt,
+    UnsignedTx unsignedTx,
+    List<DeviceId> devices,
+    bool Function() unchanged,
+  ) async {
+    final ready = await prepareSignature(
+      context,
+      devices: devices,
+      nonces: unsignedTx.ownedInputCount(),
+    );
+    // A stopped start keeps the PSBT, so the user can choose other devices, or come back to the
+    // page, and continue. One that goes on has this page on top, so popUntil below closes it and
+    // what is beneath it, never a route above.
+    if (!ready || !unchanged()) {
+      if (mounted) {
+        setState(() => awaitingSigners = (psbt: psbt, unsignedTx: unsignedTx));
+      }
+      return;
+    }
     final fsCtx = FrostsnapContext.of(context)!;
     final psbtMan = fsCtx.psbtManager;
     final walletCtx = WalletContext.of(context)!;
@@ -148,7 +183,7 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
           signingParams: StartSigning(
             accessStructureRef: accessStructure.accessStructureRef(),
             unsignedTx: unsignedTx,
-            devices: selection.selected(),
+            devices: devices,
           ),
         ),
       ),
@@ -222,47 +257,50 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
       ],
     );
 
-    return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          WindowSizeContext.of(context) == WindowSizeClass.compact
-              ? Expanded(child: scrollView)
-              : scrollView,
-          Divider(height: 1),
-          Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: SignerSelectionBuilder(
-              selection: selection,
-              builder: (context) {
-                final enoughSelected = !_loading && selection.remaining() == 0;
-                return Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  spacing: 8,
-                  children: awaitingSigners == null
-                      ? [
-                          scanPsbtButton(enoughSelected),
-                          loadPsbtFileButton(enoughSelected),
-                        ]
-                      : [
-                          FilledButton(
-                            onPressed: !enoughSelected
-                                ? null
-                                : () => _whileLoading(
-                                    () => showDetails(
-                                      context,
-                                      awaitingSigners.psbt,
-                                      awaitingSigners.unsignedTx,
+    return holdStill(
+      SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            WindowSizeContext.of(context) == WindowSizeClass.compact
+                ? Expanded(child: scrollView)
+                : scrollView,
+            Divider(height: 1),
+            Padding(
+              padding: const EdgeInsets.all(16.0),
+              child: SignerSelectionBuilder(
+                selection: selection,
+                builder: (context) {
+                  final enoughSelected =
+                      !_loading && selection.remaining() == 0;
+                  return Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    spacing: 8,
+                    children: awaitingSigners == null
+                        ? [
+                            scanPsbtButton(enoughSelected),
+                            loadPsbtFileButton(enoughSelected),
+                          ]
+                        : [
+                            FilledButton(
+                              onPressed: !enoughSelected
+                                  ? null
+                                  : () => _whileLoading(
+                                      () => showDetails(
+                                        context,
+                                        awaitingSigners.psbt,
+                                        awaitingSigners.unsignedTx,
+                                      ),
                                     ),
-                                  ),
-                            child: Text('Continue'),
-                          ),
-                        ],
-                );
-              },
+                              child: Text('Continue'),
+                            ),
+                          ],
+                  );
+                },
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
