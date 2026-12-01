@@ -2,8 +2,9 @@
 //! through its public API.
 
 use frostsnap_coordinator::frostsnap_comms::{
-    CoordinatorSendBody, CoordinatorSendMessage, Destination, DeviceSendBody, DeviceSendMessage,
-    Downstream, MagicBytes, ReceiveSerial, Upstream, WireCoordinatorSendBody, BINCODE_CONFIG,
+    CoordinatorSendBody, CoordinatorSendMessage, CoordinatorUpgradeMessage, Destination,
+    DeviceSendBody, DeviceSendMessage, Downstream, MagicBytes, ReceiveSerial, Upstream,
+    WireCoordinatorSendBody, BINCODE_CONFIG, FIRMWARE_NEXT_CHUNK_READY_SIGNAL,
 };
 use frostsnap_coordinator::frostsnap_core::DeviceId;
 use frostsnap_coordinator::serialport::{
@@ -28,6 +29,8 @@ struct PortState {
     unparsed: Vec<u8>,
     received: Vec<CoordinatorSendMessage<WireCoordinatorSendBody>>,
     after_ack: HashMap<DeviceId, Vec<DeviceSendBody>>,
+    /// After `EnterUpgradeMode` every write is a firmware chunk.
+    firmware_bytes: Option<usize>,
 }
 
 impl PortState {
@@ -43,6 +46,11 @@ impl PortState {
     }
 
     fn write(&mut self, bytes: &[u8]) {
+        if let Some(firmware_bytes) = &mut self.firmware_bytes {
+            *firmware_bytes += bytes.len();
+            self.to_read.push_back(FIRMWARE_NEXT_CHUNK_READY_SIGNAL);
+            return;
+        }
         self.unparsed.extend_from_slice(bytes);
         loop {
             let decoded = bincode::decode_from_slice::<ReceiveSerial<Upstream>, _>(
@@ -63,14 +71,18 @@ impl PortState {
     }
 
     fn receive(&mut self, message: CoordinatorSendMessage<WireCoordinatorSendBody>) {
-        if let (WireCoordinatorSendBody::AnnounceAck, Destination::Particular(acked)) =
-            (&message.message_body, &message.target_destinations)
-        {
-            for id in acked {
-                for body in self.after_ack.remove(id).unwrap_or_default() {
-                    self.push_message(*id, body);
+        match (&message.message_body, &message.target_destinations) {
+            (WireCoordinatorSendBody::AnnounceAck, Destination::Particular(acked)) => {
+                for id in acked {
+                    for body in self.after_ack.remove(id).unwrap_or_default() {
+                        self.push_message(*id, body);
+                    }
                 }
             }
+            (WireCoordinatorSendBody::Upgrade(CoordinatorUpgradeMessage::EnterUpgradeMode), _) => {
+                self.firmware_bytes = Some(0)
+            }
+            _ => {}
         }
         self.received.push(message);
     }
@@ -103,6 +115,14 @@ impl FakePorts {
     /// Takes `port` out of the list, as unplugging it would.
     pub fn unplug(&self, port: &str) {
         self.ports.lock().unwrap().remove(port);
+    }
+
+    /// Has the device on `port` send the reset signal next.
+    pub fn reset(&self, port: &str) {
+        self.state(port)
+            .lock()
+            .unwrap()
+            .push_frame(ReceiveSerial::Reset);
     }
 
     /// Has `from` on `port` send `body` next.
@@ -138,6 +158,11 @@ impl FakePorts {
             })
             .map(|message| message.message_body.clone().decode())
             .collect()
+    }
+
+    /// Firmware bytes written down `port` after `EnterUpgradeMode`, or `None` if it never came.
+    pub fn firmware_bytes(&self, port: &str) -> Option<usize> {
+        self.state(port).lock().unwrap().firmware_bytes
     }
 }
 

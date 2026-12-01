@@ -3,6 +3,7 @@ const USB_VID: u16 = 12346;
 const USB_PID: u16 = 4097;
 
 use crate::firmware::{FirmwareVersion, ValidatedFirmwareBin};
+use crate::firmware_upgrade::chained_signer_reason;
 use crate::signer_identity::SignerIdentity;
 use crate::PortOpenError;
 use crate::{FramedSerialPort, PortDesc, Serial};
@@ -20,6 +21,7 @@ use frostsnap_comms::{
 use frostsnap_comms::{CoordinatorSendMessage, MAGIC_BYTES_PERIOD};
 use frostsnap_core::message::DeviceToCoordinatorMessage;
 use frostsnap_core::{DeviceId, Gist};
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -59,6 +61,13 @@ pub struct UsbSerialManager {
     /// The firmware binary provided to devices who are doing an upgrade
     firmware_bin: Option<ValidatedFirmwareBin>,
     usb_enabled: Arc<AtomicBool>,
+    /// What [`Self::chained_signers`] said at the end of the last poll, for [`UsbSender`].
+    chained_signers: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Every `AnnounceSigner` each port has carried, refused or not, by id. A refused signer is
+    /// still on the wire, so a firmware upgrade has to know about it. A port's record is kept
+    /// until the port goes, or a Frostsnap device on it reports its downstream gone: nothing
+    /// said on another port shows what is behind this one.
+    ports_with_signers: HashMap<String, BTreeMap<DeviceId, SignerAnnouncement>>,
     /// Connected ports with Frostsnap's USB ids. Only these can carry Frostsnap firmware; the
     /// others were opened for their product string.
     frostsnap_id_ports: HashSet<String>,
@@ -96,6 +105,10 @@ fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
     std::time::Duration::from_millis(MAGIC_BYTES_PERIOD);
 
+/// The most signers one port's record keeps. A device announcing under many ids can't grow it
+/// further, and a port with any recorded signer blocks firmware upgrades anyway.
+const PORT_SIGNER_RECORD_LIMIT: usize = 16;
+
 /// How often a port held by another process is retried. Every poll would mean a failed open per
 /// poll for as long as the other process holds it.
 pub const BUSY_PORT_RETRY_PERIOD: std::time::Duration = std::time::Duration::from_secs(2);
@@ -125,6 +138,8 @@ impl UsbSerialManager {
             outbox_sender: sender,
             firmware_bin: None,
             usb_enabled: Arc::new(AtomicBool::new(true)),
+            chained_signers: Default::default(),
+            ports_with_signers: Default::default(),
             frostsnap_id_ports: Default::default(),
         }
     }
@@ -138,6 +153,7 @@ impl UsbSerialManager {
         UsbSender {
             sender: self.outbox_sender.clone(),
             usb_enabled: self.usb_enabled.clone(),
+            chained_signers: self.chained_signers.clone(),
         }
     }
 
@@ -149,6 +165,7 @@ impl UsbSerialManager {
         self.ready.remove(port);
         self.ignored.remove(port);
         self.busy_retry_at.remove(port);
+        self.ports_with_signers.remove(port);
         if let Some(device_ids) = self.reverse_device_ports.remove(port) {
             for device_id in device_ids {
                 if self.device_ports.remove(&device_id).is_some() {
@@ -379,11 +396,22 @@ impl UsbSerialManager {
 
         while let Ok(mut send) = self.port_outbox.try_recv() {
             let mut ports_to_send_on = HashSet::new();
+            // Upgrades and the genuine check are for Frostsnap firmware only.
+            let frostsnap_only = matches!(
+                send.message_body,
+                CoordinatorSendBody::Upgrade(_)
+                    | CoordinatorSendBody::GenuineCheck(_)
+                    | CoordinatorSendBody::_LegacyChallenge(_)
+            );
+            let reachable = |device_port: &DevicePort| {
+                !frostsnap_only || !device_port.identity.is_third_party()
+            };
             let wire_destinations = match &mut send.target_destinations {
                 Destination::All => {
                     ports_to_send_on.extend(
                         self.device_ports
                             .values()
+                            .filter(|device_port| reachable(device_port))
                             .map(|device_port| &device_port.port)
                             .cloned(),
                     );
@@ -397,12 +425,12 @@ impl UsbSerialManager {
                     // messages for sanity.
                     let mut destinations_available_now = BTreeSet::default();
                     devices.retain(|destination| match self.device_ports.get(destination) {
-                        Some(device_port) => {
+                        Some(device_port) if reachable(device_port) => {
                             ports_to_send_on.insert(device_port.port.clone());
                             destinations_available_now.insert(*destination);
                             false
                         }
-                        None => true,
+                        _ => true,
                     });
 
                     if !devices.is_empty() {
@@ -465,6 +493,7 @@ impl UsbSerialManager {
             }
         }
 
+        *self.chained_signers.lock().unwrap() = self.chained_signers();
         device_changes
     }
 
@@ -573,6 +602,19 @@ impl UsbSerialManager {
                                 }
                             }
                             DeviceSendBody::DisconnectDownstream => {
+                                // This relies on v1: a third-party signer has no downstream
+                                // port, so every signer on this port was behind the Frostsnap
+                                // device that reports its downstream gone, and the whole record
+                                // goes. A version that gives signers a downstream port must
+                                // revisit this. It is how unplugging a chained signer, as a
+                                // refused upgrade asks, shows up.
+                                let from_frostsnap =
+                                    self.device_ports.get(&message.from).is_some_and(
+                                        |device_port| !device_port.identity.is_third_party(),
+                                    );
+                                if from_frostsnap {
+                                    self.ports_with_signers.remove(port_name);
+                                }
                                 if let Some(device_list) =
                                     self.reverse_device_ports.get_mut(port_name)
                                 {
@@ -681,6 +723,17 @@ impl UsbSerialManager {
                                 })
                             }
                             DeviceSendBody::AnnounceSigner(announcement) => {
+                                let record = self
+                                    .ports_with_signers
+                                    .entry(port_name.to_string())
+                                    .or_default();
+                                // Full already means the port is blocked, so nothing is lost by
+                                // not growing it further.
+                                if record.len() < PORT_SIGNER_RECORD_LIMIT
+                                    || record.contains_key(&message.from)
+                                {
+                                    record.insert(message.from, announcement.clone());
+                                }
                                 match announcement_rejection(&announcement) {
                                     None => self.handle_announce(
                                         port_name,
@@ -821,6 +874,46 @@ impl UsbSerialManager {
             .map(|device_port| device_port.identity.clone())
     }
 
+    /// Ports with a Frostsnap device on them. Only these take part in firmware upgrades.
+    fn frostsnap_ports(&self) -> HashSet<String> {
+        self.device_ports
+            .values()
+            .filter(|device_port| !device_port.identity.is_third_party())
+            .map(|device_port| device_port.port.clone())
+            .collect()
+    }
+
+    /// Names of the signers, registered or refused, that share a port with a Frostsnap device. An
+    /// upgrade would stream firmware through the chain to them, so it can't go ahead while they
+    /// are there.
+    pub fn chained_signers(&self) -> Vec<String> {
+        let frostsnap_ports = self.frostsnap_ports();
+        let mut chained: Vec<String> = self
+            .ports_with_signers
+            .iter()
+            .filter(|(port, _)| frostsnap_ports.contains(*port))
+            .flat_map(|(_, signers)| signers)
+            .map(|(id, announcement)| self.signer_label(*id, announcement))
+            .collect();
+        chained.sort();
+        chained
+    }
+
+    /// What to call a signer to the user: its name once registered, else what it announced if
+    /// that can be shown.
+    fn signer_label(&self, id: DeviceId, announcement: &SignerAnnouncement) -> String {
+        let name = self
+            .registered_devices
+            .contains(&id)
+            .then(|| self.device_names.get(&id))
+            .flatten();
+        match (name, announcement.validate()) {
+            (Some(name), _) => name.clone(),
+            (None, Ok(())) => format!("{} {}", announcement.maker, announcement.model),
+            (None, Err(_)) => "an unsupported signer".to_string(),
+        }
+    }
+
     pub fn upgrade_bin(&self) -> Option<ValidatedFirmwareBin> {
         self.firmware_bin
     }
@@ -831,12 +924,22 @@ impl UsbSerialManager {
         let firmware_bin = self.firmware_bin.ok_or(anyhow!(
             "App wasn't compiled with BUNDLE_FIRMWARE=1 so it can't do firmware upgrades"
         ))?;
+        // Checked again here: a signer could have been chained on since the upgrade was confirmed.
+        if let Some(name) = self.chained_signers().first() {
+            return Err(anyhow!(chained_signer_reason(name)));
+        }
+        let frostsnap_ports = self.frostsnap_ports();
+        let ports = self
+            .ready
+            .iter_mut()
+            .filter(|(port, _)| frostsnap_ports.contains(*port))
+            .collect::<Vec<_>>();
         let n_chunks = firmware_bin.size().div_ceil(FIRMWARE_UPGRADE_CHUNK_LEN);
-        let total_chunks = n_chunks * self.ready.len() as u32;
+        let total_chunks = n_chunks * ports.len() as u32;
 
         let mut iters = vec![];
 
-        for (port_index, (port, io)) in self.ready.iter_mut().enumerate() {
+        for (port_index, (port, io)) in ports.into_iter().enumerate() {
             let res = io.raw_send(ReceiveSerial::Message(CoordinatorSendMessage {
                 target_destinations: Destination::All,
                 message_body: CoordinatorSendBody::Upgrade(
@@ -914,9 +1017,15 @@ impl UsbSerialManager {
 pub struct UsbSender {
     sender: std::sync::mpsc::Sender<CoordinatorSendMessage>,
     usb_enabled: Arc<AtomicBool>,
+    chained_signers: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl UsbSender {
+    /// [`UsbSerialManager::chained_signers`] as of the manager's last poll.
+    pub fn chained_signers(&self) -> Vec<String> {
+        self.chained_signers.lock().unwrap().clone()
+    }
+
     pub fn set_usb_enabled(&self, enabled: bool) {
         self.usb_enabled.store(enabled, Ordering::Relaxed);
     }

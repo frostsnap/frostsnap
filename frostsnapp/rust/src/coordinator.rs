@@ -611,11 +611,10 @@ impl FfiCoordinator {
         let ui_protocol = {
             let device_list = self.device_list.lock().unwrap();
 
-            // Only Frostsnap devices have firmware to upgrade.
-            let devices: HashMap<DeviceId, FirmwareVersion> = device_list
+            let devices: HashMap<DeviceId, SignerIdentity> = device_list
                 .devices()
                 .into_iter()
-                .filter_map(|device| Some((device.id, device.firmware?)))
+                .filter_map(|device| Some((device.id, device.identity()?)))
                 .collect();
 
             let need_upgrade = device_list
@@ -625,8 +624,14 @@ impl FfiCoordinator {
                 .map(|device| device.id)
                 .collect();
 
-            let ui_protocol =
-                FirmwareUpgradeProtocol::new(devices, need_upgrade, firmware_bin, sink);
+            let usb_sender = self.usb_sender.clone();
+            let ui_protocol = FirmwareUpgradeProtocol::new(
+                devices,
+                need_upgrade,
+                move || usb_sender.chained_signers(),
+                firmware_bin,
+                sink,
+            );
             ui_protocol.emit_state();
             ui_protocol
         };
