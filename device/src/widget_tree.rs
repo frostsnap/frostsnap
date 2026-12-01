@@ -13,8 +13,8 @@ use frostsnap_widgets::{
     keygen_check::KeygenCheck,
     layout::*,
     sign_prompt::SignTxPrompt,
-    AddressWithIndex, DeviceNameScreen, EraseDevice, EraseProgress, FirmwareUpgradeConfirm,
-    FirmwareUpgradeProgress, SignMessageConfirm, Standby,
+    AddressWithIndex, DeviceNameScreen, EraseComplete, EraseDevice, EraseProgress,
+    FirmwareUpgradeConfirm, FirmwareUpgradeProgress, SignMessageConfirm, Standby,
 };
 
 use crate::ui::FirmwareUpgradeStatus;
@@ -84,6 +84,9 @@ pub enum WidgetTree {
 
     /// Erase progress screen
     EraseProgress { widget: Box<EraseProgress> },
+
+    /// Erase finished, device can be unplugged
+    EraseComplete(Box<EraseComplete>),
 
     /// Check backup quiz screen
     CheckBackup {

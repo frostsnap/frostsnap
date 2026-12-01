@@ -45,6 +45,13 @@ type EspSigner<'a> = FrostSigner<NonceAbSlot<'a, esp_storage::FlashStorage<'stat
 /// At the 100 ms coord cadence this is ~1 s before we give up and re-handshake.
 const MAGIC_BYTES_RESET_THRESHOLD: u32 = 9;
 
+/// How long a confirmed erase lets a USB host take its confirmation before it wipes the rest
+/// regardless, so a host that has stopped reading can't hold the shares in flash. On UART,
+/// upstream to another device, the baud rate bounds that write instead. After the wipe the device
+/// waits on the host as long as it takes, and once it has waited this long it shows that it can be
+/// unplugged.
+const ERASE_UPSTREAM_TIMEOUT: Duration = Duration::from_millis(1_000);
+
 struct DeviceLoop<'a> {
     // Borrowed from Resources
     rng: &'a mut ChaCha20Rng,
@@ -74,7 +81,6 @@ struct DeviceLoop<'a> {
     next_write_magic_bytes_downstream: Instant,
     magic_bytes_timeout_counter: u32,
     upgrade: Option<ota::FirmwareUpgradeMode<'a>>,
-    erase_state: Option<erase::Erase>,
     pending_device_name: Option<DeviceName>,
 }
 
@@ -103,8 +109,13 @@ impl<'a> DeviceLoop<'a> {
             Some(h) => h,
             None => {
                 if !nvs.is_empty().expect("checking NVS is empty") {
-                    let mut erase_op = erase::Erase::new(&full_nvs);
-                    while !matches!(erase_op.poll(&full_nvs, ui), erase::ErasePoll::Reset) {}
+                    erase::erase_nvs(&full_nvs, ui, || {});
+                    // A coordinator may still hold the port open from before a reboot that kept
+                    // USB up, and a parent device may still think the link is up, either waiting
+                    // on a device that comes back silent. Tell them without waiting on a reader:
+                    // nothing may be reading, as on a charger. One scanning for magic bytes skips
+                    // the byte.
+                    upstream_serial.send_reset_signal_before_reset();
                     esp_hal::system::software_reset();
                 }
                 header_flash.init(rng)
@@ -191,7 +202,6 @@ impl<'a> DeviceLoop<'a> {
             next_write_magic_bytes_downstream: Instant::EPOCH,
             magic_bytes_timeout_counter: 0,
             upgrade: None,
-            erase_state: None,
             pending_device_name: None,
         })
     }
@@ -238,11 +248,8 @@ impl<'a> DeviceLoop<'a> {
             self.upstream_connection
                 .set_state(UpstreamConnectionState::PowerOn, self.ui);
             self.next_write_magic_bytes_downstream = Instant::EPOCH;
-            // A reset doesn't hide a confirmed erase's progress screen.
-            if self.erase_state.is_none() {
-                Self::update_default_workflow(&self.name, &self.signer, self.ui);
-                self.ui.go_to_default();
-            }
+            Self::update_default_workflow(&self.name, &self.signer, self.ui);
+            self.ui.go_to_default();
             self.upgrade = None;
             self.pending_device_name = None;
             self.outbox.clear();
@@ -250,25 +257,6 @@ impl<'a> DeviceLoop<'a> {
             self.crypto.force_normal_mode();
             self.inbox.clear();
             self.ui_events.clear();
-        }
-
-        // A reset neither pauses a confirmed erase nor hides its screen, and the erase is polled
-        // before any upstream write in this poll, which can block on a port nobody reads.
-        if let Some(erase_) = &mut self.erase_state {
-            match erase_.poll(&self.full_nvs, self.ui) {
-                erase::ErasePoll::SendConfirmation(msg) => {
-                    self.upstream_connection.send_to_coordinator([*msg]);
-                }
-                // Without a session there is no one to tell, and the blocking reset signal could
-                // wait forever on a port nobody reads.
-                erase::ErasePoll::Reset => {
-                    if self.upstream_session_live() {
-                        reset(self.upstream_serial)
-                    } else {
-                        esp_hal::system::software_reset()
-                    }
-                }
-            }
         }
 
         let is_usb_connected_downstream = !self.downstream_detect.is_high();
@@ -524,11 +512,9 @@ impl<'a> DeviceLoop<'a> {
         }
 
         match self.ui.poll() {
-            // Latch a confirmed erase the moment the UI reports it. The rest of this iteration can
+            // Act on a confirmed erase the moment the UI reports it. The rest of this iteration can
             // run a `Cancel`, which clears `ui_events`, and the user's confirmation must outlive it.
-            Some(UiEvent::EraseDataConfirm) => {
-                self.erase_state = Some(erase::Erase::new(&self.full_nvs));
-            }
+            Some(UiEvent::EraseDataConfirm) => self.erase(),
             ui_event => self.ui_events.extend(ui_event),
         }
 
@@ -836,7 +822,7 @@ impl<'a> DeviceLoop<'a> {
                     );
                     self.ui.go_to_default();
                 }
-                // Latched where the UI is polled, so it never reaches this queue.
+                // Acted on where the UI is polled, so it never reaches this queue.
                 UiEvent::EraseDataConfirm => {}
             }
         }
@@ -850,6 +836,77 @@ impl<'a> DeviceLoop<'a> {
     /// before the next poll tears it down.
     fn upstream_session_live(&self) -> bool {
         !self.soft_reset && self.upstream_connection.get_state() != UpstreamConnectionState::PowerOn
+    }
+
+    /// Runs a confirmed erase to the end, then resets. It never goes back to the loop, where a
+    /// `Cancel`, an upgrade, a host message that panics or a blocked upstream write could stop it
+    /// with the shares still in flash.
+    fn erase(&mut self) -> ! {
+        // Only a session the coordinator has acknowledged takes the confirmation: until then
+        // `dequeue_message` holds everything but the announcement.
+        let acked = !self.soft_reset
+            && self.upstream_connection.get_state()
+                == UpstreamConnectionState::EstablishedAndCoordAck;
+        let mut unsent = Vec::new();
+        erase::erase_nvs(&self.full_nvs, self.ui, || {
+            if acked {
+                unsent = Self::send_erase_confirmation(
+                    &mut self.upstream_connection,
+                    self.upstream_serial,
+                );
+            }
+        });
+        self.finish_upstream(acked, &unsent);
+        esp_hal::system::software_reset()
+    }
+
+    /// Sends `EraseConfirmed` behind whatever is already queued, but only until
+    /// [`ERASE_UPSTREAM_TIMEOUT`], so the wipe never waits on the host. Returns what the deadline
+    /// left unwritten of the frame it cut, if any.
+    fn send_erase_confirmation(
+        upstream_connection: &mut UpstreamConnection,
+        upstream_serial: &mut EspSerial<'a, Upstream>,
+    ) -> Vec<u8> {
+        upstream_connection.send_to_coordinator([DeviceSendBody::Misc(CommsMisc::EraseConfirmed)]);
+        let deadline = Instant::now() + ERASE_UPSTREAM_TIMEOUT;
+        while let Some(message) = upstream_connection.dequeue_message() {
+            let frame = EspSerial::<Upstream>::message_frame(message);
+            let written = upstream_serial.write_before(&frame, deadline);
+            if written < frame.len() {
+                return frame[written..].to_vec();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Once the shares are gone, waiting on the upstream peer costs nothing but the reboot, so
+    /// everything here waits as long as it takes. It finishes a frame the confirmation's deadline
+    /// cut, sends what is still queued, the confirmation among it, and then the reset signal. USB
+    /// stays enumerated through a software reset and the device comes back silent until it hears
+    /// magic bytes, so without the signal the coordinator would wait on it forever. The signal goes
+    /// out without a session too: a coordinator scanning for magic bytes skips it, and one still
+    /// holding the port open from before reads it and reopens the port.
+    fn finish_upstream(&mut self, acked: bool, unsent: &[u8]) {
+        let started = Instant::now();
+        let ui = &mut *self.ui;
+        let mut showing_complete = false;
+        let mut waiting = || {
+            if !showing_complete && started.elapsed() >= ERASE_UPSTREAM_TIMEOUT {
+                ui.set_workflow(ui::Workflow::EraseComplete);
+                showing_complete = true;
+            }
+            if showing_complete {
+                ui.poll();
+            }
+        };
+        if acked {
+            self.upstream_serial.write_all_waiting(unsent, &mut waiting);
+            while let Some(message) = self.upstream_connection.dequeue_message() {
+                let frame = EspSerial::<Upstream>::message_frame(message);
+                self.upstream_serial.write_all_waiting(&frame, &mut waiting);
+            }
+        }
+        self.upstream_serial.send_reset_signal_waiting(&mut waiting);
     }
 
     fn genuine_check(&mut self, message: &genuine_check::CoordinatorMessage) {

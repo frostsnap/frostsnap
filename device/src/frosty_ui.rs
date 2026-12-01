@@ -253,6 +253,10 @@ impl<'a> UserInteraction for FrostyUi<'a> {
                 let widget = Box::new(frostsnap_widgets::EraseProgress::new(progress));
                 WidgetTree::EraseProgress { widget }
             }
+
+            Workflow::EraseComplete => {
+                WidgetTree::EraseComplete(Box::new(frostsnap_widgets::EraseComplete::new()))
+            }
         };
 
         // Switch to the new page with fade transition
