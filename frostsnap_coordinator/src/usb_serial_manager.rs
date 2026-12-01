@@ -48,10 +48,10 @@ pub struct UsbSerialManager {
     registered_devices: BTreeSet<DeviceId>,
     /// Device labels
     device_names: HashMap<DeviceId, String>,
-    /// Messages to devices waiting to be sent
-    port_outbox: std::sync::mpsc::Receiver<CoordinatorSendMessage>,
+    /// Messages to devices waiting to be sent, in the batches they were queued in
+    port_outbox: std::sync::mpsc::Receiver<Vec<CoordinatorSendMessage>>,
     /// sometimes we need to put things in the outbox internally
-    outbox_sender: std::sync::mpsc::Sender<CoordinatorSendMessage>,
+    outbox_sender: std::sync::mpsc::Sender<Vec<CoordinatorSendMessage>>,
     /// The firmware binary provided to devices who are doing an upgrade
     firmware_bin: Option<ValidatedFirmwareBin>,
     usb_enabled: Arc<AtomicBool>,
@@ -462,7 +462,9 @@ impl UsbSerialManager {
             }
         }
 
-        while let Ok(mut send) = self.port_outbox.try_recv() {
+        // Each batch goes onto the port queues whole, so nothing another sender queued lands
+        // between its messages.
+        for mut send in self.port_outbox.try_iter().flatten() {
             let mut ports_to_send_on = HashSet::new();
             let wire_destinations = match &mut send.target_destinations {
                 Destination::All => {
@@ -583,10 +585,10 @@ impl UsbSerialManager {
         });
 
         self.outbox_sender
-            .send(CoordinatorSendMessage::to(
+            .send(vec![CoordinatorSendMessage::to(
                 from,
                 CoordinatorSendBody::AnnounceAck,
-            ))
+            )])
             .unwrap();
 
         self.reverse_device_ports
@@ -720,7 +722,7 @@ impl UsbSerialManager {
 
 #[derive(Clone)]
 pub struct UsbSender {
-    sender: std::sync::mpsc::Sender<CoordinatorSendMessage>,
+    sender: std::sync::mpsc::Sender<Vec<CoordinatorSendMessage>>,
     usb_enabled: Arc<AtomicBool>,
 }
 
@@ -734,34 +736,37 @@ impl UsbSender {
     }
 
     pub fn send_cancel_all(&self) {
-        self.sender
-            .send(CoordinatorSendMessage {
-                target_destinations: frostsnap_comms::Destination::All,
-                message_body: frostsnap_comms::CoordinatorSendBody::Cancel,
-            })
-            .expect("receiver exists");
+        self.send(CoordinatorSendMessage {
+            target_destinations: frostsnap_comms::Destination::All,
+            message_body: frostsnap_comms::CoordinatorSendBody::Cancel,
+        });
     }
 
     pub fn send_cancel(&self, device_id: DeviceId) {
-        self.sender
-            .send(CoordinatorSendMessage::to(
-                device_id,
-                frostsnap_comms::CoordinatorSendBody::Cancel,
-            ))
-            .expect("receiver exists");
+        self.send(CoordinatorSendMessage::to(
+            device_id,
+            frostsnap_comms::CoordinatorSendBody::Cancel,
+        ));
     }
 
     pub fn update_name_preview(&self, device_id: DeviceId, name: DeviceName) {
-        self.sender
-            .send(CoordinatorSendMessage::to(
-                device_id,
-                CoordinatorSendBody::Naming(frostsnap_comms::NameCommand::Preview(name)),
-            ))
-            .expect("receiver exists");
+        self.send(CoordinatorSendMessage::to(
+            device_id,
+            CoordinatorSendBody::Naming(frostsnap_comms::NameCommand::Preview(name)),
+        ));
     }
 
     pub fn send(&self, message: CoordinatorSendMessage) {
-        self.sender.send(message).expect("receiver exists")
+        self.send_batch(vec![message]);
+    }
+
+    /// Queues `messages` as one batch. Whatever another thread queues lands before or after them,
+    /// never between. A device previewed its name right before a request needs both, or a Cancel
+    /// landing between them would leave it without the name.
+    pub fn send_batch(&self, messages: Vec<CoordinatorSendMessage>) {
+        if !messages.is_empty() {
+            self.sender.send(messages).expect("receiver exists");
+        }
     }
 
     pub fn erase_device_data(&self, device_id: DeviceId) {
@@ -770,32 +775,27 @@ impl UsbSender {
             device_id = device_id.to_string(),
             "Wiping device"
         );
-        self.sender
-            .send(CoordinatorSendMessage::to(
-                device_id,
-                CoordinatorSendBody::DataErase,
-            ))
-            .expect("receiver exists");
+        self.send(CoordinatorSendMessage::to(
+            device_id,
+            CoordinatorSendBody::DataErase,
+        ));
     }
 
     pub fn erase_all(&self) {
-        self.sender
-            .send(CoordinatorSendMessage {
-                target_destinations: Destination::All,
-                message_body: CoordinatorSendBody::DataErase,
-            })
-            .expect("receiver exists");
+        self.send(CoordinatorSendMessage {
+            target_destinations: Destination::All,
+            message_body: CoordinatorSendBody::DataErase,
+        });
     }
 
     pub fn send_from_core(
         &self,
         messages: impl IntoIterator<Item = frostsnap_core::coordinator::CoordinatorSend>,
     ) {
+        let mut batch = vec![];
         for message in messages {
             match CoordinatorSendMessage::try_from(message) {
-                Ok(m) => {
-                    self.sender.send(m).expect("receiver exists");
-                }
+                Ok(m) => batch.push(m),
                 Err(e) => {
                     event!(
                         Level::WARN,
@@ -805,6 +805,7 @@ impl UsbSender {
                 }
             }
         }
+        self.send_batch(batch);
     }
 }
 
@@ -895,6 +896,45 @@ mod test {
                 _ => {}
             }
         }
+    }
+
+    /// A batch goes into the outbox as one item, which `poll_ports` queues on the ports whole. A
+    /// sender on another thread can only land before or after it, never between its messages,
+    /// such as between a device's name preview and the request that needs the name.
+    #[test]
+    fn a_batch_is_one_outbox_item() {
+        let manager = UsbSerialManager::new(Box::new(NoPorts));
+        let sender = manager.usb_sender();
+        let device_id = TestDevice::new(1).id;
+        sender.send_batch(vec![
+            CoordinatorSendMessage::to(
+                device_id,
+                CoordinatorSendBody::Naming(frostsnap_comms::NameCommand::Preview(
+                    "Alpha".try_into().unwrap(),
+                )),
+            ),
+            CoordinatorSendMessage::to(device_id, CoordinatorSendBody::AnnounceAck),
+        ]);
+        sender.send_cancel(device_id);
+
+        let items: Vec<Vec<String>> = manager
+            .port_outbox
+            .try_iter()
+            .map(|batch| {
+                batch
+                    .into_iter()
+                    .map(|message| match message.message_body {
+                        CoordinatorSendBody::Naming(frostsnap_comms::NameCommand::Preview(
+                            name,
+                        )) => format!("preview {name}"),
+                        CoordinatorSendBody::AnnounceAck => "ack".into(),
+                        CoordinatorSendBody::Cancel => "cancel".into(),
+                        _ => panic!("unexpected message"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(items, [vec!["preview Alpha", "ack"], vec!["cancel"]]);
     }
 
     #[test]

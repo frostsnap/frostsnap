@@ -64,10 +64,8 @@ class DeviceNameFieldState extends State<DeviceNameField> {
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) {
-          await coord.sendCancel(id: widget.id);
-        }
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) coord.sendCancel(id: widget.id);
       },
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -85,10 +83,8 @@ class DeviceNameFieldState extends State<DeviceNameField> {
             inputFormatters: [nameInputFormatter],
             textCapitalization: TextCapitalization.sentences,
             onSubmitted: (_) => _handleSubmitted(context),
-            onChanged: (value) async => await coord.updateNamePreview(
-              id: widget.id,
-              name: value.trim(),
-            ),
+            onChanged: (value) =>
+                coord.updateNamePreview(id: widget.id, name: value.trim()),
           ),
         ],
       ),

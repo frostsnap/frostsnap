@@ -14,7 +14,7 @@ use frostsnap_coordinator::firmware_upgrade::{
     FirmwareUpgradeConfirmState, FirmwareUpgradeProtocol,
 };
 use frostsnap_coordinator::frostsnap_comms::{
-    CoordinatorSendBody, CoordinatorSendMessage, Destination, Sha256Digest,
+    CoordinatorSendBody, CoordinatorSendMessage, Destination, DeviceName, Sha256Digest,
 };
 use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
@@ -436,9 +436,9 @@ impl FfiCoordinator {
 
                 // poll the ui protocol first before locking anything else because of the potential
                 // for dead locks with callbacks activated on stream items trying to lock things.
-                for message in ui_stack.poll() {
-                    usb_sender.send(message);
-                }
+                // One batch, so a protocol's name preview and the request after it reach the
+                // device together, with nothing another thread sends in between.
+                usb_sender.send_batch(ui_stack.poll());
 
                 if ui_stack.clean_finished() {
                     // the UI stack ahs told us we need to cancel all since one of the protocols
@@ -482,16 +482,36 @@ impl FfiCoordinator {
 
     pub fn generate_new_key(
         &self,
-        devices: Vec<DeviceId>,
+        devices: Vec<crate::api::keygen::DeviceNameCommit>,
         threshold: u16,
         key_name: String,
         purpose: KeyPurpose,
         sink: impl Sink<frostsnap_coordinator::keygen::KeyGenState>,
     ) -> anyhow::Result<()> {
+        let mut device_names = BTreeMap::new();
+        for device in devices {
+            match DeviceName::try_from(device.name.as_str()) {
+                Ok(name) => {
+                    device_names.insert(device.id, name);
+                }
+                Err(e) => {
+                    // An error returned here never reaches the Dart stream, so report it as an
+                    // abort, which the page already handles.
+                    sink.send(frostsnap_coordinator::keygen::KeyGenState {
+                        threshold: threshold.into(),
+                        aborted: Some(format!("invalid device name: {e}")),
+                        ..Default::default()
+                    });
+                    return Ok(());
+                }
+            }
+        }
+
         let device_list = self.device_list.lock().unwrap();
-        let devices = devices.into_iter().collect();
         // sort them as connected so we get #1 assigned to the first one etc
-        let devices = device_list.sort_as_connected(devices).collect();
+        let devices = device_list
+            .sort_as_connected(device_names.keys().copied().collect())
+            .collect();
         let currently_connected = device_list.devices().into_iter().map(|device| device.id);
         drop(device_list);
 
@@ -508,11 +528,16 @@ impl FfiCoordinator {
             self.coordinator.lock().unwrap().MUTATE_NO_PERSIST(),
             currently_connected.into_iter().collect(),
             begin_keygen,
+            device_names,
             &mut rand::thread_rng(),
         );
 
-        ui_protocol.emit_state();
-        self.start_protocol(ui_protocol);
+        // Keygen that couldn't start has already said why, and has nothing on the devices for the
+        // stack to clean up.
+        if ui_protocol.is_complete().is_none() {
+            ui_protocol.emit_state();
+            self.start_protocol(ui_protocol);
+        }
 
         Ok(())
     }
@@ -1556,6 +1581,72 @@ mod test {
         let states = states.0.lock().unwrap();
         assert_eq!(states.len(), 2);
         assert_eq!(states[1].restoring.len(), 1);
+    }
+
+    /// A Rust error from a stream call never reaches the Dart stream, so a name the device can't
+    /// take comes back as an abort, and keygen doesn't start.
+    #[test]
+    fn generate_new_key_reports_an_invalid_name_as_an_abort() {
+        #[derive(Clone, Default)]
+        struct Collect(Arc<Mutex<Vec<frostsnap_coordinator::keygen::KeyGenState>>>);
+        impl Sink<frostsnap_coordinator::keygen::KeyGenState> for Collect {
+            fn send(&self, state: frostsnap_coordinator::keygen::KeyGenState) {
+                self.0.lock().unwrap().push(state);
+            }
+        }
+
+        let ffi = ffi_coordinator();
+        let states = Collect::default();
+        let too_long =
+            "x".repeat(frostsnap_coordinator::frostsnap_comms::DEVICE_NAME_MAX_LENGTH + 1);
+        let devices = vec![api::keygen::DeviceNameCommit {
+            id: DeviceId([1; 33]),
+            name: too_long,
+        }];
+        ffi.generate_new_key(devices, 1, "w".into(), KeyPurpose::Test, states.clone())
+            .unwrap();
+
+        let states = states.0.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(states[0].aborted.is_some());
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+            .is_none());
+    }
+
+    /// A keygen that can't start, here because no device is connected, reports why once and
+    /// leaves nothing on the stack, where cleaning it up later would cancel every device.
+    #[test]
+    fn generate_new_key_that_cannot_start_leaves_nothing_behind() {
+        #[derive(Clone, Default)]
+        struct Collect(Arc<Mutex<Vec<frostsnap_coordinator::keygen::KeyGenState>>>);
+        impl Sink<frostsnap_coordinator::keygen::KeyGenState> for Collect {
+            fn send(&self, state: frostsnap_coordinator::keygen::KeyGenState) {
+                self.0.lock().unwrap().push(state);
+            }
+        }
+
+        let ffi = ffi_coordinator();
+        let states = Collect::default();
+        let devices = vec![api::keygen::DeviceNameCommit {
+            id: DeviceId::new(Point::random(&mut rand::thread_rng())),
+            name: "Alpha".into(),
+        }];
+        ffi.generate_new_key(devices, 1, "w".into(), KeyPurpose::Test, states.clone())
+            .unwrap();
+
+        let states = states.0.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(states[0].aborted.is_some());
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+            .is_none());
     }
 
     #[test]
