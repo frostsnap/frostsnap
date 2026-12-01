@@ -355,6 +355,10 @@ class TopBarSliver extends StatelessWidget {
   final bool showClose;
   final bool automaticallyImplyLeadingOnCompact;
 
+  /// What the close button does. Without it the button pops the route, which
+  /// skips the route's [PopScope]s.
+  final VoidCallback? onClose;
+
   TopBarSliver({
     super.key,
     this.title,
@@ -362,6 +366,7 @@ class TopBarSliver extends StatelessWidget {
     this.showClose = true,
     this.showCloseOnCompact = true,
     this.automaticallyImplyLeadingOnCompact = false,
+    this.onClose,
   });
 
   @override
@@ -371,7 +376,7 @@ class TopBarSliver extends StatelessWidget {
     final isFullscreen = windowSize == WindowSizeClass.compact;
 
     final closeButton = IconButton(
-      onPressed: () => Navigator.pop(context, null),
+      onPressed: onClose ?? () => Navigator.pop(context, null),
       icon: Icon(Icons.close_rounded),
       tooltip: 'Close',
       style: IconButton.styleFrom(
@@ -393,6 +398,7 @@ class TopBarSliver extends StatelessWidget {
               title: title,
               leadingButton: leading,
               showClose: showClose,
+              onClose: onClose,
             ),
           );
   }
@@ -407,6 +413,10 @@ class TopBar extends StatefulWidget implements PreferredSizeWidget {
   final Widget? leadingButton;
   final bool showClose;
 
+  /// What the close button does. Without it the button pops the route, which
+  /// skips the route's [PopScope]s.
+  final VoidCallback? onClose;
+
   const TopBar({
     super.key,
     this.title,
@@ -414,6 +424,7 @@ class TopBar extends StatefulWidget implements PreferredSizeWidget {
     this.scrollController,
     this.leadingButton,
     this.showClose = true,
+    this.onClose,
   });
 
   @override
@@ -461,7 +472,7 @@ class _TopBarState extends State<TopBar> {
           ),
           if (isDialog && widget.showClose)
             IconButton(
-              onPressed: () => Navigator.pop(context),
+              onPressed: widget.onClose ?? () => Navigator.pop(context),
               icon: Icon(Icons.close),
               style: IconButton.styleFrom(
                 backgroundColor: theme.colorScheme.surfaceContainerHighest,

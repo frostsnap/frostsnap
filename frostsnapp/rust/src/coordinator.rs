@@ -30,7 +30,7 @@ use frostsnap_coordinator::{
     UsbSender, UsbSerialManager, ValidatedFirmwareBin, WaitForToUserMessage,
 };
 use frostsnap_core::coordinator::restoration::{
-    PhysicalBackupPhase, RecoverShare, RestorationState, ToUserRestoration,
+    PendingConsolidation, PhysicalBackupPhase, RecoverShare, RestorationState, ToUserRestoration,
 };
 use frostsnap_core::coordinator::{
     BeginKeygen, CoordAccessStructure, CoordFrostKey, CoordinatorSend, CoordinatorToUserMessage,
@@ -1192,13 +1192,15 @@ impl FfiCoordinator {
         Ok(())
     }
 
+    /// Returns whether the device confirmed the save. If it went first it may still have saved
+    /// the backup, but nothing says so.
     // XXX: Cannot be called during another UI protocol
     pub fn tell_device_to_save_physical_backup(
         &self,
         phase: PhysicalBackupPhase,
         restoration_id: RestorationId,
         device_name: String,
-    ) {
+    ) -> bool {
         let request: Vec<_> = self
             .coordinator
             .lock()
@@ -1207,6 +1209,10 @@ impl FfiCoordinator {
             .tell_device_to_save_physical_backup(phase, restoration_id)
             .into_iter()
             .collect();
+        if request.is_empty() {
+            // No such restoration, so there is nothing to ask the device.
+            return false;
+        }
 
         {
             let mut db = self.db.lock().unwrap();
@@ -1234,13 +1240,22 @@ impl FfiCoordinator {
                 phase.from,
                 api::device_list::RecoveryMode::On { pending: vec![] },
             );
-
-            self.emit_key_state();
+        } else {
+            self.coordinator
+                .lock()
+                .unwrap()
+                .MUTATE_NO_PERSIST()
+                .stop_waiting_for_save(phase.from, phase.backup.share_image);
         }
+        // Even unconfirmed: a confirmation taken before the waiting stopped still counted.
+        self.emit_key_state();
+        success
     }
 
     /// This is for telling a device that a physical backup it just entered is ready to be used
     /// right away. It never enters recovery mode.
+    ///
+    /// Returns whether the device confirmed it, as [`Self::tell_device_to_save_physical_backup`].
     // XXX: Cannot be called during another UI protocol
     pub fn tell_device_to_consolidate_physical_backup(
         &self,
@@ -1248,7 +1263,7 @@ impl FfiCoordinator {
         phase: PhysicalBackupPhase,
         encryption_key: SymmetricKey,
         device_name: String,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let request = {
             let mut coordinator = self.coordinator.lock().unwrap();
             coordinator
@@ -1282,11 +1297,21 @@ impl FfiCoordinator {
             false
         });
 
-        if success {
-            self.emit_key_state();
+        if !success {
+            self.coordinator
+                .lock()
+                .unwrap()
+                .MUTATE_NO_PERSIST()
+                .stop_waiting_for_consolidation(PendingConsolidation {
+                    device_id: phase.from,
+                    access_structure_ref,
+                    share_index: phase.backup.share_image.index,
+                });
         }
+        // Even unconfirmed: a confirmation taken before the waiting stopped still counted.
+        self.emit_key_state();
 
-        Ok(())
+        Ok(success)
     }
 
     /// Sends `request` to `device_id` and waits for the message to the user that `confirms`.
@@ -1503,6 +1528,9 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
 mod test {
     use super::*;
     use frostsnap_coordinator::DesktopSerial;
+    use frostsnap_core::coordinator::KeyLocationState;
+    use frostsnap_core::message::{DeviceRestoration, DeviceToCoordinatorMessage, HeldShare2};
+    use frostsnap_core::schnorr_fun::frost::{ShareImage, SharedKey};
     use std::time::Instant;
 
     fn ffi_coordinator() -> Arc<FfiCoordinator> {
@@ -1759,5 +1787,503 @@ mod test {
         }));
 
         assert!(!confirmed);
+    }
+
+    const WALLET_KEY: SymmetricKey = SymmetricKey([3; 32]);
+
+    /// As the worker handles a message from a device: the core coordinator takes it, then the UI
+    /// protocols get what it has for the user.
+    fn device_says(ffi: &FfiCoordinator, from: DeviceId, message: DeviceToCoordinatorMessage) {
+        let sends = {
+            let mut coordinator = ffi.coordinator.lock().unwrap();
+            let mut db = ffi.db.lock().unwrap();
+            coordinator
+                .staged_mutate(&mut *db, |coordinator| {
+                    Ok(coordinator.recv_device_message(from, message).unwrap())
+                })
+                .unwrap()
+        };
+        for send in sends {
+            if let CoordinatorSend::ToUser(message) = send {
+                tell_user(ffi, message);
+            }
+        }
+    }
+
+    fn waiting_for_a_device(ffi: &FfiCoordinator) -> bool {
+        format!("{:?}", *ffi.ui_stack.lock().unwrap()).contains("WaitForToUserMessage")
+    }
+
+    /// Waits until `call` is listening for its device, so the one event the test sends reaches it.
+    fn spawn_waiting_call<T: Send + 'static>(
+        ffi: &Arc<FfiCoordinator>,
+        call: impl FnOnce(&FfiCoordinator) -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        let call = spawn_call(ffi, call);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !waiting_for_a_device(ffi) {
+            assert!(
+                !call.is_finished(),
+                "returned without waiting for the device"
+            );
+            assert!(Instant::now() < deadline, "never started waiting");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        call
+    }
+
+    #[derive(Clone, Default)]
+    struct KeyStates(Arc<Mutex<Vec<api::coordinator::KeyState>>>);
+
+    impl Sink<api::coordinator::KeyState> for KeyStates {
+        fn send(&self, state: api::coordinator::KeyState) {
+            self.0.lock().unwrap().push(state);
+        }
+    }
+
+    impl KeyStates {
+        fn latest_restoration(&self, restoration_id: RestorationId) -> RestorationState {
+            let states = self.0.lock().unwrap();
+            let latest = states.last().expect("no key state was sent");
+            latest
+                .restoring
+                .iter()
+                .find(|restoring| restoring.restoration_id == restoration_id)
+                .cloned()
+                .expect("restoration missing from the key state")
+        }
+    }
+
+    fn physical_backup(from: DeviceId, share_image: ShareImage) -> PhysicalBackupPhase {
+        PhysicalBackupPhase {
+            backup: message::EnteredPhysicalBackup {
+                enter_physical_id: frostsnap_core::EnterPhysicalId::new(&mut rand::thread_rng()),
+                share_image,
+            },
+            from,
+        }
+    }
+
+    /// A 2-of-n key with the fingerprint restorations look for, so its backups restore it.
+    fn backed_up_key(ffi: &FfiCoordinator) -> SharedKey {
+        let mut rng = rand::thread_rng();
+        let mut key =
+            SharedKey::from_non_zero_poly(Point::random(&mut rng), [Point::random(&mut rng)]);
+        let fingerprint = ffi.inner().keygen_fingerprint;
+        key.grind_fingerprint::<frostsnap_core::sha2::Sha256>(fingerprint);
+        key
+    }
+
+    fn share_image(key: &SharedKey, index: u32) -> ShareImage {
+        key.share_image(ShareIndex::try_from(index).unwrap())
+    }
+
+    fn start_restoring(ffi: &FfiCoordinator) -> RestorationId {
+        ffi.start_restoring_wallet("w".into(), Some(2), KeyPurpose::Test)
+            .unwrap()
+    }
+
+    fn save_physical_backup(
+        ffi: &Arc<FfiCoordinator>,
+        phase: PhysicalBackupPhase,
+        restoration_id: RestorationId,
+    ) -> std::thread::JoinHandle<bool> {
+        spawn_waiting_call(ffi, move |ffi| {
+            ffi.tell_device_to_save_physical_backup(phase, restoration_id, "d".into())
+        })
+    }
+
+    fn saved_message(phase: PhysicalBackupPhase) -> DeviceToCoordinatorMessage {
+        DeviceToCoordinatorMessage::Restoration(DeviceRestoration::PhysicalSaved(
+            phase.backup.share_image,
+        ))
+    }
+
+    /// A save `device` reported unconfirmed: it went before confirming.
+    fn unconfirmed_save(
+        ffi: &Arc<FfiCoordinator>,
+        phase: PhysicalBackupPhase,
+        restoration_id: RestorationId,
+    ) {
+        plug_in(ffi, phase.from);
+        let saving = save_physical_backup(ffi, phase, restoration_id);
+        unplug(ffi, phase.from);
+        assert!(
+            !join_in_time(saving),
+            "reported a save the device never confirmed"
+        );
+    }
+
+    #[test]
+    fn save_physical_backup_is_confirmed_by_the_device() {
+        let ffi = ffi_coordinator();
+        let key_states = KeyStates::default();
+        ffi.sub_key_events(key_states.clone());
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        plug_in(&ffi, DEVICE);
+
+        let saving = save_physical_backup(&ffi, phase, restoration_id);
+        device_says(&ffi, DEVICE, saved_message(phase));
+
+        assert!(join_in_time(saving));
+        assert!(key_states
+            .latest_restoration(restoration_id)
+            .access_structure
+            .has_got_share(DEVICE, phase.backup.share_image));
+    }
+
+    /// The device may have saved the backup before it went, but nothing confirmed it, so the
+    /// app must not say it was saved (#661).
+    #[test]
+    fn save_physical_backup_fails_if_device_disconnects_before_confirming() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+
+        unconfirmed_save(&ffi, phase, restoration_id);
+
+        let restoration = ffi.get_restoration_state(restoration_id).unwrap();
+        assert!(!restoration
+            .access_structure
+            .has_got_share(DEVICE, phase.backup.share_image));
+    }
+
+    /// A device the save never reached is still blank, so the backup is entered on it again.
+    #[test]
+    fn after_an_unconfirmed_save_the_backup_can_be_entered_on_that_device_again() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        unconfirmed_save(&ffi, phase, restoration_id);
+
+        let again = physical_backup(DEVICE, phase.backup.share_image);
+        let check = ffi
+            .inner()
+            .check_physical_backup_compatible_with_restoration(restoration_id, again, WALLET_KEY);
+        assert!(check.is_ok(), "{check:?}");
+        plug_in(&ffi, DEVICE);
+        let saving = save_physical_backup(&ffi, again, restoration_id);
+        device_says(&ffi, DEVICE, saved_message(again));
+        assert!(join_in_time(saving));
+    }
+
+    /// A device that saved the backup before it went comes back holding the share, and joins the
+    /// restoration with it, updating the key state like a confirmed save would.
+    #[test]
+    fn after_an_unconfirmed_save_a_device_that_did_save_joins_the_restoration() {
+        let ffi = ffi_coordinator();
+        let key_states = KeyStates::default();
+        ffi.sub_key_events(key_states.clone());
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        unconfirmed_save(&ffi, phase, restoration_id);
+
+        let held = held_after_save(phase);
+        let check = ffi.inner().check_recover_share_compatible_with_restoration(
+            restoration_id,
+            &held,
+            WALLET_KEY,
+        );
+        assert!(check.is_ok(), "{check:?}");
+        ffi.continue_restoring_wallet_from_device_share(restoration_id, &held, WALLET_KEY)
+            .unwrap();
+
+        assert!(key_states
+            .latest_restoration(restoration_id)
+            .access_structure
+            .has_got_share(DEVICE, phase.backup.share_image));
+    }
+
+    fn held_after_save(phase: PhysicalBackupPhase) -> RecoverShare {
+        RecoverShare {
+            held_by: phase.from,
+            held_share: HeldShare2 {
+                access_structure_ref: None,
+                share_image: phase.backup.share_image,
+                threshold: Some(2),
+                key_name: Some("w".into()),
+                purpose: Some(KeyPurpose::Test),
+                needs_consolidation: true,
+            },
+        }
+    }
+
+    fn kept_for(ffi: &FfiCoordinator, share_image: ShareImage) -> Option<KeyLocationState> {
+        ffi.inner()
+            .find_share(share_image, None, WALLET_KEY)
+            .map(|location| location.key_state)
+    }
+
+    /// Closing the warning instead of trying again leaves the share's device unexplained. A new
+    /// restoration mustn't take the share, or the wallet's backups end up split between two
+    /// restorations (#661 review).
+    #[test]
+    fn after_an_unconfirmed_save_no_other_restoration_can_take_the_share() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let first = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        unconfirmed_save(&ffi, phase, first);
+        let second = start_restoring(&ffi);
+
+        // What starting a restoration from the device's share is refused on.
+        assert_eq!(
+            kept_for(&ffi, phase.backup.share_image),
+            Some(KeyLocationState::Restoring {
+                restoration_id: first
+            })
+        );
+        let elsewhere = physical_backup(DeviceId([5; 33]), phase.backup.share_image);
+        let check = ffi
+            .inner()
+            .check_physical_backup_compatible_with_restoration(second, elsewhere, WALLET_KEY);
+        assert!(check.is_err(), "{check:?}");
+        ffi.continue_restoring_wallet_from_device_share(first, &held_after_save(phase), WALLET_KEY)
+            .unwrap();
+    }
+
+    /// The call stops waiting only once it runs again after the device went, so a confirmation
+    /// the worker takes in between still puts the share in the restoration, though the app has
+    /// said it wasn't confirmed. The key state shows it, trying again finds the share already
+    /// there, and nowhere else can take it.
+    #[test]
+    fn a_confirmation_taken_before_the_call_stops_waiting_still_counts() {
+        let ffi = ffi_coordinator();
+        let key_states = KeyStates::default();
+        ffi.sub_key_events(key_states.clone());
+        let key = backed_up_key(&ffi);
+        let first = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        plug_in(&ffi, DEVICE);
+        let saving = save_physical_backup(&ffi, phase, first);
+        {
+            let mut coordinator = ffi.coordinator.lock().unwrap();
+            unplug(&ffi, DEVICE);
+            // The call is now waiting for `coordinator` to stop waiting for the save.
+            coordinator
+                .MUTATE_NO_PERSIST()
+                .recv_device_message(DEVICE, saved_message(phase))
+                .unwrap();
+        }
+        assert!(!join_in_time(saving));
+
+        assert!(key_states
+            .latest_restoration(first)
+            .access_structure
+            .has_got_share(DEVICE, phase.backup.share_image));
+        let second = start_restoring(&ffi);
+        let elsewhere = physical_backup(DeviceId([5; 33]), phase.backup.share_image);
+        let check = ffi
+            .inner()
+            .check_physical_backup_compatible_with_restoration(second, elsewhere, WALLET_KEY);
+        assert!(check.is_err(), "{check:?}");
+    }
+
+    /// As for a save: a consolidation the worker takes before the call stops waiting still adds
+    /// the share to the wallet, and the key state shows it.
+    #[test]
+    fn a_consolidation_taken_before_the_call_stops_waiting_still_counts() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let access_structure_ref = restore_from_physical_backups(&ffi, &key);
+        let key_states = KeyStates::default();
+        ffi.sub_key_events(key_states.clone());
+        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        plug_in(&ffi, DEVICE);
+        let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
+        {
+            let mut coordinator = ffi.coordinator.lock().unwrap();
+            unplug(&ffi, DEVICE);
+            coordinator
+                .MUTATE_NO_PERSIST()
+                .recv_device_message(DEVICE, consolidated_message(access_structure_ref, phase))
+                .unwrap();
+        }
+        assert!(!join_in_time(consolidating).unwrap());
+
+        let states = key_states.0.lock().unwrap();
+        let latest = states.last().unwrap();
+        assert!(latest.keys.iter().any(|key| key
+            .0
+            .access_structures()
+            .any(|access_structure| access_structure.contains_device(DEVICE))));
+    }
+
+    #[test]
+    fn cancelling_the_restoration_frees_a_share_it_kept() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let first = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        unconfirmed_save(&ffi, phase, first);
+
+        ffi.cancel_restoration(first).unwrap();
+
+        assert_eq!(kept_for(&ffi, phase.backup.share_image), None);
+    }
+
+    /// Nothing is sent for a restoration the coordinator doesn't have, so nothing will confirm it.
+    #[test]
+    fn save_to_a_missing_restoration_is_not_confirmed() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        plug_in(&ffi, DEVICE);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+
+        let saving = spawn_call(&ffi, move |ffi| {
+            ffi.tell_device_to_save_physical_backup(phase, RestorationId([9; 16]), "d".into())
+        });
+
+        assert!(!join_in_time(saving));
+    }
+
+    #[test]
+    fn after_an_unconfirmed_save_another_device_can_take_the_backup() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        let phase = physical_backup(DEVICE, share_image(&key, 1));
+        unconfirmed_save(&ffi, phase, restoration_id);
+
+        let replacement = physical_backup(DeviceId([5; 33]), phase.backup.share_image);
+        let check = ffi
+            .inner()
+            .check_physical_backup_compatible_with_restoration(
+                restoration_id,
+                replacement,
+                WALLET_KEY,
+            );
+        assert!(check.is_ok(), "{check:?}");
+        plug_in(&ffi, replacement.from);
+        let saving = save_physical_backup(&ffi, replacement, restoration_id);
+        device_says(&ffi, replacement.from, saved_message(replacement));
+        assert!(join_in_time(saving));
+    }
+
+    /// Restores `key` from two physical backups, so a third can be consolidated into it.
+    fn restore_from_physical_backups(
+        ffi: &Arc<FfiCoordinator>,
+        key: &SharedKey,
+    ) -> AccessStructureRef {
+        let restoration_id = start_restoring(ffi);
+        for index in [1, 2] {
+            let phase = physical_backup(DeviceId([10 + index as u8; 33]), share_image(key, index));
+            plug_in(ffi, phase.from);
+            let saving = save_physical_backup(ffi, phase, restoration_id);
+            device_says(ffi, phase.from, saved_message(phase));
+            assert!(join_in_time(saving));
+            unplug(ffi, phase.from);
+        }
+        ffi.finish_restoring(restoration_id, WALLET_KEY).unwrap()
+    }
+
+    fn consolidate_physical_backup(
+        ffi: &Arc<FfiCoordinator>,
+        access_structure_ref: AccessStructureRef,
+        phase: PhysicalBackupPhase,
+    ) -> std::thread::JoinHandle<Result<bool>> {
+        spawn_waiting_call(ffi, move |ffi| {
+            ffi.tell_device_to_consolidate_physical_backup(
+                access_structure_ref,
+                phase,
+                WALLET_KEY,
+                "d".into(),
+            )
+        })
+    }
+
+    fn consolidated_message(
+        access_structure_ref: AccessStructureRef,
+        phase: PhysicalBackupPhase,
+    ) -> DeviceToCoordinatorMessage {
+        DeviceToCoordinatorMessage::Restoration(DeviceRestoration::FinishedConsolidation {
+            access_structure_ref,
+            share_index: phase.backup.share_image.index,
+        })
+    }
+
+    #[test]
+    fn consolidate_physical_backup_is_confirmed_by_the_device() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let access_structure_ref = restore_from_physical_backups(&ffi, &key);
+        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        plug_in(&ffi, DEVICE);
+
+        let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
+        device_says(
+            &ffi,
+            DEVICE,
+            consolidated_message(access_structure_ref, phase),
+        );
+
+        assert!(join_in_time(consolidating).unwrap());
+        assert!(ffi.inner().knows_about_share(
+            DEVICE,
+            access_structure_ref,
+            phase.backup.share_image.index
+        ));
+    }
+
+    #[test]
+    fn consolidate_physical_backup_fails_if_device_disconnects_before_confirming() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let access_structure_ref = restore_from_physical_backups(&ffi, &key);
+        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        plug_in(&ffi, DEVICE);
+
+        let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
+        unplug(&ffi, DEVICE);
+
+        assert!(
+            !join_in_time(consolidating).unwrap(),
+            "reported a consolidation the device never confirmed"
+        );
+        let late = consolidated_message(access_structure_ref, phase);
+        assert!(ffi
+            .inner()
+            .MUTATE_NO_PERSIST()
+            .recv_device_message(DEVICE, late)
+            .is_err());
+    }
+
+    /// A device that consolidated the backup before it went comes back holding the share, and
+    /// can be added to the wallet with it.
+    #[test]
+    fn after_an_unconfirmed_consolidation_a_device_that_did_it_can_be_added() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let access_structure_ref = restore_from_physical_backups(&ffi, &key);
+        let phase = physical_backup(DEVICE, share_image(&key, 3));
+        plug_in(&ffi, DEVICE);
+        let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
+        unplug(&ffi, DEVICE);
+        assert!(!join_in_time(consolidating).unwrap());
+
+        let held = RecoverShare {
+            held_by: DEVICE,
+            held_share: HeldShare2 {
+                access_structure_ref: Some(access_structure_ref),
+                share_image: phase.backup.share_image,
+                threshold: Some(2),
+                key_name: Some("w".into()),
+                purpose: Some(KeyPurpose::Test),
+                needs_consolidation: false,
+            },
+        };
+        ffi.recover_share(access_structure_ref, &held, WALLET_KEY)
+            .unwrap();
+
+        assert!(ffi.inner().knows_about_share(
+            DEVICE,
+            access_structure_ref,
+            phase.backup.share_image.index
+        ));
     }
 }

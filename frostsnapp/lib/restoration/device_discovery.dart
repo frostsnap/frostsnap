@@ -7,6 +7,7 @@ import 'package:frostsnap/restoration/recovery_flow.dart';
 import 'package:frostsnap/restoration/state.dart';
 import 'package:frostsnap/restoration/target_device.dart';
 import 'package:frostsnap/secure_key_provider.dart';
+import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/recovery.dart';
 import 'package:frostsnap/wallet_key_mismatch.dart';
 
@@ -21,23 +22,65 @@ class RecoveryFlowWithDiscovery extends StatefulWidget {
 }
 
 class _RecoveryFlowWithDiscoveryState extends State<RecoveryFlowWithDiscovery> {
+  /// Outlives each flow: once a save may have reached a device, the flow
+  /// restarts in a context that continues where the save went.
+  late RecoveryContext _recoveryContext = widget.recoveryContext;
   TargetDevice? _targetDevice;
   RecoverShare? _recoverShare;
 
+  /// The device whose save the last flow couldn't confirm.
+  DeviceId? _unconfirmedSaveOn;
+
+  /// Counts restarts. After one, discovery can pick a device that is still
+  /// plugged in while the previous flow is animating out. A new flow under
+  /// that flow's key would take over its state, so each attempt keys its
+  /// children apart.
+  int _attempt = 0;
+
+  void _restart(RecoveryContext recoveryContext) {
+    setState(() {
+      _recoveryContext = recoveryContext;
+      // A flow restarts only from its unconfirmed save's warning, and its
+      // device is the one the save went to.
+      _unconfirmedSaveOn = _targetDevice?.id;
+      _targetDevice = null;
+      _recoverShare = null;
+      _attempt++;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final targetDevice = _targetDevice;
+    // Back is handled once, by whichever child is current. Once a device is
+    // picked, the flow's controller alone decides what Back does, so this
+    // stays out of it, even while discovery is still animating out. Leaving
+    // discovery hands back the restoration, so the wallet list can show it.
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop || _targetDevice != null) return;
+        Navigator.of(context).pop(_recoveryContext.currentRestorationId);
+      },
+      child: _buildChild(targetDevice),
+    );
+  }
+
+  Widget _buildChild(TargetDevice? targetDevice) {
     return AnimatedSwitcher(
       duration: Durations.medium4,
-      child: _targetDevice != null
+      child: targetDevice != null
           ? WalletRecoveryFlow(
-              key: const ValueKey('recovery_flow'),
-              recoveryContext: widget.recoveryContext,
-              targetDevice: _targetDevice!,
+              key: ValueKey(('recovery_flow', _attempt)),
+              recoveryContext: _recoveryContext,
+              targetDevice: targetDevice,
               recoverShare: _recoverShare,
+              onRestart: _restart,
             )
           : DeviceDiscoveryWidget(
-              key: const ValueKey('device_discovery'),
-              recoveryContext: widget.recoveryContext,
+              key: ValueKey(('device_discovery', _attempt)),
+              recoveryContext: _recoveryContext,
+              unconfirmedSaveOn: _unconfirmedSaveOn,
               onDeviceReady: (targetDevice, recoverShare) {
                 setState(() {
                   _targetDevice = targetDevice;
@@ -54,10 +97,16 @@ class DeviceDiscoveryWidget extends StatefulWidget {
   final Function(TargetDevice targetDevice, RecoverShare? recoverShare)
   onDeviceReady;
 
+  /// The device whose save the app couldn't confirm, when Try Again brought
+  /// the user here. Only its share can have reached where it was going
+  /// unseen.
+  final DeviceId? unconfirmedSaveOn;
+
   const DeviceDiscoveryWidget({
     super.key,
     required this.recoveryContext,
     required this.onDeviceReady,
+    this.unconfirmedSaveOn,
   });
 
   @override
@@ -108,12 +157,19 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
     super.dispose();
   }
 
+  void _leave() => Navigator.of(context).maybePop();
+
   void _handleBlankDevice(deviceId) {
     final targetDevice = TargetDevice(deviceId);
     widget.onDeviceReady(targetDevice, null);
   }
 
   Future<void> _handleDeviceWithShare(deviceId, RecoverShare share) async {
+    // Any other device's share is checked as usual, even one already added.
+    if (share.heldBy == widget.unconfirmedSaveOn && _alreadyAdded(share)) {
+      _leave();
+      return;
+    }
     final error = await _validateShare(share);
 
     if (error != null) {
@@ -126,6 +182,26 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
     final targetDevice = TargetDevice(deviceId);
     widget.onDeviceReady(targetDevice, share);
   }
+
+  /// A save the app reported unconfirmed may still have been confirmed just
+  /// after, so the share can already be where it was going: nothing is left
+  /// to do with it.
+  bool _alreadyAdded(RecoverShare share) => switch (widget.recoveryContext) {
+    ContinuingRestorationContext(:final restorationId) =>
+      coord
+              .getRestorationState(restorationId: restorationId)
+              ?.accessStructure
+              .hasGotShare(
+                deviceId: share.heldBy,
+                shareImage: share.heldShare.shareImage,
+              ) ??
+          false,
+    AddingToWalletContext(:final accessStructureRef) => coord.walletHasShare(
+      accessStructureRef: accessStructureRef,
+      recoverShare: share,
+    ),
+    NewRestorationContext() => false,
+  };
 
   Future<String?> _validateShare(RecoverShare share) async {
     switch (widget.recoveryContext) {
@@ -196,9 +272,12 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
       ),
       leading: IconButton(
         icon: Icon(Icons.arrow_back_rounded),
-        onPressed: () => Navigator.of(context).pop(),
+        onPressed: _leave,
         tooltip: 'Cancel',
       ),
+      // Closing leaves as Cancel does, through the PopScope that hands back
+      // the restoration.
+      onClose: _leave,
       body: SliverToBoxAdapter(child: Center(child: _buildContent(theme))),
     );
   }
@@ -241,12 +320,7 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
                 },
                 child: const Text('Try Another Device'),
               ),
-              FilledButton(
-                onPressed: () {
-                  Navigator.of(context).pop();
-                },
-                child: const Text('Cancel'),
-              ),
+              FilledButton(onPressed: _leave, child: const Text('Cancel')),
             ],
           ),
         ],
@@ -308,12 +382,7 @@ class _DeviceDiscoveryWidgetState extends State<DeviceDiscoveryWidget> {
           },
         ),
         const SizedBox(height: 24),
-        TextButton(
-          onPressed: () {
-            Navigator.of(context).pop();
-          },
-          child: const Text('Cancel'),
-        ),
+        TextButton(onPressed: _leave, child: const Text('Cancel')),
       ],
     );
   }

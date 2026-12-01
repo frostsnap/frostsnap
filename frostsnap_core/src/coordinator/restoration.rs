@@ -205,6 +205,10 @@ pub struct State {
     tmp_waiting_consolidate: BTreeSet<PendingConsolidation>,
 
     pub(super) tmp_waiting_save: BTreeMap<(DeviceId, ShareImage), (RestorationId, HeldShare2)>,
+    /// Shares whose save to a restoration the device never confirmed. The device may hold them
+    /// there, so they are kept for that restoration, though not counted as on any device, until
+    /// it is deleted or one of them is confirmed in it.
+    pub(super) tmp_unconfirmed_saves: BTreeMap<ShareImage, RestorationId>,
 }
 
 impl State {
@@ -310,11 +314,18 @@ impl State {
                         held_share: held_share.clone(),
                     };
                     state.access_structure.add_share(recover_share, fingerprint);
+                    if self.tmp_unconfirmed_saves.get(&held_share.share_image)
+                        == Some(&restoration_id)
+                    {
+                        self.tmp_unconfirmed_saves.remove(&held_share.share_image);
+                    }
                 } else {
                     fail!("restoration id didn't exist")
                 }
             }
             DeleteRestoration { restoration_id } => {
+                self.tmp_unconfirmed_saves
+                    .retain(|_, kept_for| *kept_for != restoration_id);
                 let existed = self.restorations.remove(&restoration_id).is_some();
                 if !existed {
                     return None;
@@ -364,6 +375,7 @@ impl State {
     pub fn clear_tmp_data(&mut self) {
         self.tmp_waiting_consolidate.clear();
         self.tmp_waiting_save.clear();
+        self.tmp_unconfirmed_saves.clear();
     }
 }
 
@@ -469,6 +481,22 @@ impl FrostCoordinator {
         }]
     }
 
+    /// For when the device went before confirming the save. It may or may not have saved the
+    /// backup, so the share stops counting as on it, and a confirmation that still turns up is
+    /// refused: what the device holds shows when it is next asked. Until then the share is kept
+    /// for the restoration, so no other can take it.
+    pub fn stop_waiting_for_save(&mut self, device_id: DeviceId, share_image: ShareImage) {
+        if let Some((restoration_id, _)) = self
+            .restoration
+            .tmp_waiting_save
+            .remove(&(device_id, share_image))
+        {
+            self.restoration
+                .tmp_unconfirmed_saves
+                .insert(share_image, restoration_id);
+        }
+    }
+
     /// This is for telling the device to consolidate a backup when we have recovered the key already.
     /// If the key is recovering you have to consolidate it after recovery has finished.
     pub fn tell_device_to_consolidate_physical_backup(
@@ -513,6 +541,13 @@ impl FrostCoordinator {
             key_name,
             purpose,
         })
+    }
+
+    /// As [`Self::stop_waiting_for_save`], for a consolidation.
+    pub fn stop_waiting_for_consolidation(&mut self, consolidation: PendingConsolidation) {
+        self.restoration
+            .tmp_waiting_consolidate
+            .remove(&consolidation);
     }
 
     pub fn add_recovery_share_to_restoration(

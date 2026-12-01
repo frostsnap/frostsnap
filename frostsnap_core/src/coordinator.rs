@@ -573,9 +573,11 @@ impl FrostCoordinator {
                     })
                     .map(|((device_id, _), _)| *device_id),
             );
+            let kept = self.restoration.tmp_unconfirmed_saves.get(&share_image)
+                == Some(&restoration.restoration_id);
 
             // Check physical shares
-            if !device_ids.is_empty() {
+            if !device_ids.is_empty() || kept {
                 return Some(ShareLocation {
                     device_ids,
                     share_index: share_image.index,

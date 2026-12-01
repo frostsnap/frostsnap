@@ -4,6 +4,8 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/nonce_replenish.dart';
+import 'package:frostsnap/restoration/error_view.dart';
+import 'package:frostsnap/restoration/physical_backup_success_view.dart';
 import 'package:frostsnap/restoration/recovery_flow.dart';
 import 'package:frostsnap/restoration/recovery_flow_controller.dart';
 import 'package:frostsnap/restoration/state.dart';
@@ -33,6 +35,14 @@ final accessStructureRef = AccessStructureRef(
   keyId: KeyId(field0: U8Array32(Uint8List(32))),
   accessStructureId: AccessStructureId(field0: U8Array32(Uint8List(32))),
 );
+
+final walletKey = SymmetricKey(field0: U8Array32(Uint8List(32)));
+
+RestorationId restorationId(int seed) {
+  final bytes = Uint8List(16);
+  bytes[0] = seed;
+  return RestorationId(field0: U8Array16(bytes));
+}
 
 class _Stub {
   @override
@@ -66,7 +76,7 @@ class StubRestorePhysicalBackupError extends _Stub
     implements RestorePhysicalBackupError {}
 
 class FakeTargetDevice extends TargetDevice {
-  FakeTargetDevice() : super(deviceId(1));
+  FakeTargetDevice([int seed = 1]) : super(deviceId(seed));
 
   final _watchers = <StreamController<bool>>[];
 
@@ -105,9 +115,13 @@ class FakeProtocol extends RecoveryProtocol {
   StreamController<EnterPhysicalBackupState>? backupEvents;
   final created = <RestorationId>[];
   final cancelled = <RestorationId>[];
+  final checks = <RestorationId>[];
   final saves = <RestorationId>[];
   Completer<RestorePhysicalBackupError?>? check;
-  Completer<void>? save;
+  Completer<bool>? save;
+  int consolidateCalls = 0;
+  Completer<bool>? consolidate;
+  final enrolled = <(RestorationId, RecoverShare)>[];
 
   @override
   bool noncesNeeded(DeviceId device) => needNonces;
@@ -147,12 +161,13 @@ class FakeProtocol extends RecoveryProtocol {
     required RestorationId restorationId,
     required PhysicalBackupPhase phase,
   }) {
+    checks.add(restorationId);
     check = Completer();
     return check!.future;
   }
 
   @override
-  Future<void> tellDeviceToSavePhysicalBackup({
+  Future<bool> tellDeviceToSavePhysicalBackup({
     required PhysicalBackupPhase phase,
     required RestorationId restorationId,
     required String deviceName,
@@ -165,6 +180,31 @@ class FakeProtocol extends RecoveryProtocol {
   @override
   Future<void> cancelRestoration(RestorationId restorationId) async =>
       cancelled.add(restorationId);
+
+  @override
+  Future<bool> checkPhysicalBackup({
+    required AccessStructureRef accessStructureRef,
+    required PhysicalBackupPhase phase,
+    required SymmetricKey encryptionKey,
+  }) async => true;
+
+  @override
+  Future<bool> tellDeviceToConsolidatePhysicalBackup({
+    required AccessStructureRef accessStructureRef,
+    required PhysicalBackupPhase phase,
+    required SymmetricKey encryptionKey,
+    required String deviceName,
+  }) {
+    consolidateCalls++;
+    consolidate = Completer();
+    return consolidate!.future;
+  }
+
+  @override
+  Future<void> continueRestoringWalletFromDeviceShare({
+    required RestorationId restorationId,
+    required RecoverShare recoverShare,
+  }) async => enrolled.add((restorationId, recoverShare));
 }
 
 class Harness {
@@ -172,10 +212,11 @@ class Harness {
     required RecoveryContext context,
     required RecoveryFlowStage initialStage,
     SymmetricKey? walletKey,
-  }) {
+    FakeTargetDevice? device,
+  }) : device = device ?? FakeTargetDevice() {
     controller = RecoveryFlowController(
       recoveryContext: context,
-      targetDevice: device,
+      targetDevice: this.device,
       initialStage: initialStage,
       protocol: protocol,
       existingWalletKey: (ref, action) async {
@@ -185,7 +226,7 @@ class Harness {
     );
   }
 
-  final device = FakeTargetDevice();
+  final FakeTargetDevice device;
   final protocol = FakeProtocol();
   final keyRequests = <String>[];
   late final RecoveryFlowController controller;
@@ -199,6 +240,38 @@ const namedNewRestoration = RecoveryContext.newRestoration(
 final addingToWallet = RecoveryContext.addingToWallet(
   accessStructureRef: accessStructureRef,
 );
+
+/// Names the target device and has it report the backup entered, so the next
+/// [RecoveryFlowController.completeBackupEntry] saves it.
+void enterBackup(Harness h) {
+  h.controller.submitDeviceName('frosty');
+  h.protocol.backupEvents!.add(
+    EnterPhysicalBackupState(
+      deviceId: h.device.id,
+      entered: StubPhysicalBackupPhase(),
+      saved: false,
+    ),
+  );
+}
+
+/// Enters a backup, passes its check against the restoration, and has the
+/// device confirm the save or not.
+Future<void> saveInto(Harness h, {required bool confirmed}) async {
+  enterBackup(h);
+  await pumpEventQueue();
+  final saving = h.controller.completeBackupEntry();
+  await pumpEventQueue();
+  h.protocol.check!.complete(null);
+  await pumpEventQueue();
+  h.protocol.save!.complete(confirmed);
+  await saving;
+}
+
+RecoveryContext restartedIn(RecoveryFlowController ctrl) {
+  final outcome = ctrl.outcome;
+  expect(outcome, isA<RecoveryFlowRestart>());
+  return (outcome as RecoveryFlowRestart).recoveryContext;
+}
 
 void main() {
   setUpAll(() => RustLib.initMock(api: FakeRustApi()));
@@ -339,7 +412,10 @@ void main() {
             child: StatefulBuilder(
               builder: (context, setState) {
                 rebuild = setState;
-                return RecoveryFlowSteps(controller: h.controller);
+                return RecoveryFlowSteps(
+                  controller: h.controller,
+                  onRestart: (_) {},
+                );
               },
             ),
           ),
@@ -370,7 +446,12 @@ void main() {
         SettingsContext(
           settings: FakeSettings(),
           child: MaterialApp(
-            home: Material(child: RecoveryFlowSteps(controller: h.controller)),
+            home: Material(
+              child: RecoveryFlowSteps(
+                controller: h.controller,
+                onRestart: (_) {},
+              ),
+            ),
           ),
         ),
       );
@@ -538,14 +619,7 @@ void main() {
         context: namedNewRestoration,
         initialStage: const RecoveryFlowStage.enterDeviceName(),
       );
-      h.controller.submitDeviceName('frosty');
-      h.protocol.backupEvents!.add(
-        EnterPhysicalBackupState(
-          deviceId: deviceId(1),
-          entered: StubPhysicalBackupPhase(),
-          saved: false,
-        ),
-      );
+      enterBackup(h);
       await pumpEventQueue();
       final saving = h.controller.completeBackupEntry();
       await pumpEventQueue();
@@ -594,7 +668,7 @@ void main() {
       final (h, saving) = await startSave();
       h.protocol.check!.complete(null);
       await pumpEventQueue();
-      h.protocol.save!.complete();
+      h.protocol.save!.complete(true);
       await saving;
 
       expect(h.protocol.saves, h.protocol.created);
@@ -615,6 +689,230 @@ void main() {
 
       expect(h.protocol.cancelled, isEmpty);
       expect(h.controller.outcome, isA<RecoveryFlowDismissed>());
+      h.controller.dispose();
+    });
+
+    test('a save the device never confirmed warns instead of reporting '
+        'success', () async {
+      final (h, saving) = await startSave();
+      h.protocol.check!.complete(null);
+      await pumpEventQueue();
+      h.protocol.save!.complete(false);
+      await saving;
+
+      expect(h.controller.stage, isA<SaveUnconfirmedStage>());
+      expect(h.controller.outcome, isNull);
+      expect(h.protocol.cancelled, isEmpty);
+      h.controller.dispose();
+    });
+
+    test('a save that fails once sent is treated as unconfirmed', () async {
+      final (h, saving) = await startSave();
+      h.protocol.check!.complete(null);
+      await pumpEventQueue();
+      h.protocol.save!.completeError(StateError('device went away'));
+      await saving;
+
+      expect(h.controller.stage, isA<SaveUnconfirmedStage>());
+      expect(h.protocol.cancelled, isEmpty);
+      h.controller.dispose();
+    });
+
+    test('trying again after an unconfirmed save restarts discovery, '
+        'continuing the restoration', () async {
+      final (h, saving) = await startSave();
+      h.protocol.check!.complete(null);
+      await pumpEventQueue();
+      h.protocol.save!.complete(false);
+      await saving;
+
+      h.controller.restart();
+
+      expect(
+        restartedIn(h.controller),
+        RecoveryContext.continuingRestoration(
+          restorationId: h.protocol.created.single,
+        ),
+      );
+      h.controller.dispose();
+    });
+
+    test(
+      'back from an unconfirmed save never reaches the wallet details',
+      () async {
+        final h = Harness(
+          context: newRestoration,
+          initialStage:
+              const RecoveryFlowStage.startRestorationWithPhysicalBackup(),
+        );
+        final ctrl = h.controller;
+        ctrl.confirmStartRestoration();
+        ctrl.submitWalletName('Savings', BitcoinNetwork.bitcoin);
+        ctrl.submitThreshold(2);
+        await saveInto(h, confirmed: false);
+        expect(ctrl.stage, isA<SaveUnconfirmedStage>());
+
+        ctrl.retryFromError();
+        expect(ctrl.stage, isA<SaveUnconfirmedStage>());
+        ctrl.back();
+
+        expect(ctrl.stage, isA<SaveUnconfirmedStage>());
+        final outcome = ctrl.outcome;
+        expect(outcome, isA<RecoveryFlowFinished>());
+        expect(
+          (outcome as RecoveryFlowFinished).restorationId,
+          h.protocol.created.single,
+        );
+        ctrl.dispose();
+      },
+    );
+
+    testWidgets('an unconfirmed save shows a warning, and Try Again '
+        'restarts discovery', (tester) async {
+      late Harness h;
+      await tester.runAsync(() async {
+        final (harness, saving) = await startSave();
+        h = harness;
+        h.protocol.check!.complete(null);
+        await pumpEventQueue();
+        h.protocol.save!.complete(false);
+        await saving;
+      });
+      final restarts = <RecoveryContext>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Material(
+            child: RecoveryFlowSteps(
+              controller: h.controller,
+              onRestart: restarts.add,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(ErrorView), findsOneWidget);
+      expect(find.byType(PhysicalBackupSuccessView), findsNothing);
+      await tester.tap(find.text('Try Again'));
+      await tester.pumpAndSettle();
+
+      expect(restarts, [
+        RecoveryContext.continuingRestoration(
+          restorationId: h.protocol.created.single,
+        ),
+      ]);
+      expect(find.byType(RecoveryFlowSteps), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      h.controller.dispose();
+    });
+  });
+
+  group('continuing restoration save', () {
+    test('an unconfirmed save restarts discovery in the same '
+        'restoration', () async {
+      final restoration = RecoveryContext.continuingRestoration(
+        restorationId: restorationId(7),
+      );
+      final h = Harness(
+        context: restoration,
+        initialStage: const RecoveryFlowStage.enterDeviceName(),
+      );
+      await saveInto(h, confirmed: false);
+
+      expect(h.controller.stage, isA<SaveUnconfirmedStage>());
+      h.controller.restart();
+      expect(restartedIn(h.controller), restoration);
+      h.controller.dispose();
+    });
+  });
+
+  // After an unconfirmed save, discovery hands the flow whichever device is
+  // plugged in, in the restoration the save went to.
+  group('trying again from device discovery', () {
+    final restoration = RecoveryContext.continuingRestoration(
+      restorationId: restorationId(7),
+    );
+
+    test('a device that saved the backup is enrolled from its share, '
+        'without entering the backup again', () async {
+      final share = StubRecoverShare();
+      final h = Harness(
+        context: restoration,
+        initialStage: RecoveryFlowStage.candidateReady(candidate: share),
+      );
+      final ctrl = h.controller;
+      ctrl.confirmCandidate();
+      ctrl.onNonceTerminal(const NonceReplenishCompleted());
+      await pumpEventQueue();
+
+      expect(h.protocol.enterBackupCalls, 0);
+      expect(h.protocol.enrolled, [(restorationId(7), share)]);
+      final outcome = ctrl.outcome;
+      expect(outcome, isA<RecoveryFlowFinished>());
+      expect((outcome as RecoveryFlowFinished).restorationId, restorationId(7));
+      ctrl.dispose();
+    });
+
+    for (final (name, device) in [
+      ('a blank device', 1),
+      ('a replacement device', 2),
+    ]) {
+      test('$name has the backup entered into the same restoration, '
+          'without its details', () async {
+        final h = Harness(
+          context: restoration,
+          initialStage:
+              const RecoveryFlowStage.startRestorationWithPhysicalBackup(),
+          device: FakeTargetDevice(device),
+        );
+        final ctrl = h.controller;
+        ctrl.confirmStartRestoration();
+        expect(ctrl.stage, isA<EnterDeviceNameStage>());
+        await saveInto(h, confirmed: true);
+
+        expect(h.protocol.created, isEmpty);
+        expect(h.protocol.checks, [restorationId(7)]);
+        expect(h.protocol.saves, [restorationId(7)]);
+        expect(ctrl.stage, isA<PhysicalBackupSuccessStage>());
+        ctrl.dispose();
+      });
+    }
+  });
+
+  group('adding a physical backup to a wallet', () {
+    Future<(Harness, Future<void>)> startConsolidation() async {
+      final h = Harness(
+        context: addingToWallet,
+        initialStage: const RecoveryFlowStage.enterDeviceName(),
+        walletKey: walletKey,
+      );
+      enterBackup(h);
+      await pumpEventQueue();
+      final consolidating = h.controller.completeBackupEntry();
+      await pumpEventQueue();
+      expect(h.protocol.consolidateCalls, 1);
+      return (h, consolidating);
+    }
+
+    test('a confirmed consolidation finishes the flow', () async {
+      final (h, consolidating) = await startConsolidation();
+      h.protocol.consolidate!.complete(true);
+      await consolidating;
+
+      expect(h.controller.outcome, isA<RecoveryFlowFinished>());
+      h.controller.dispose();
+    });
+
+    test('an unconfirmed consolidation restarts discovery for the same '
+        'wallet', () async {
+      final (h, consolidating) = await startConsolidation();
+      h.protocol.consolidate!.complete(false);
+      await consolidating;
+
+      expect(h.controller.stage, isA<SaveUnconfirmedStage>());
+      expect(h.controller.outcome, isNull);
+      h.controller.restart();
+      expect(restartedIn(h.controller), addingToWallet);
       h.controller.dispose();
     });
   });
