@@ -6,8 +6,10 @@ use frostsnap_coordinator::Sink;
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::schnorr_fun::frost::{ShareImage, ShareIndex};
 use frostsnap_core::schnorr_fun::fun::{KeyPair, Scalar};
-use frostsnap_core::test::TEST_FINGERPRINT;
-use frostsnap_core::{DeviceId, KeygenId};
+use frostsnap_core::test::{
+    RunSingleCoordinator as Run, TestEnv, TEST_ENCRYPTION_KEY, TEST_FINGERPRINT,
+};
+use frostsnap_core::{AccessStructureRef, DeviceId, KeygenId};
 use frostsnap_nostr::channel::{
     parse_frostsnap_link, parse_keygen_link, parse_recovery_link, ChannelKeys, ChannelSecret,
     InviteLinkError, LobbyInvite, ParticipantShares, ParticipantSharesError, WalletInvite,
@@ -25,6 +27,8 @@ use nostr_sdk::prelude::{MemoryDatabase, MemoryDatabaseOptions};
 use nostr_sdk::{
     Alphabet, Client, Event, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag, TagKind,
 };
+use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -59,6 +63,47 @@ async fn connect_client(relay_url: &str) -> Client {
     client.add_relay(relay_url).await.unwrap();
     client.connect().await;
     client
+}
+
+fn build_recoverable_shares(
+    n_shares: usize,
+    threshold: u16,
+    seed: [u8; 32],
+) -> (AccessStructureRef, Vec<(DeviceId, ShareImage)>) {
+    let mut rng = ChaCha20Rng::from_seed(seed);
+    let mut env = TestEnv::default();
+    let mut run = Run::start_after_keygen_and_nonces(
+        n_shares,
+        threshold,
+        &mut env,
+        &mut rng,
+        2,
+        KeyPurpose::Test,
+    );
+    let asref = run
+        .coordinator
+        .iter_keys()
+        .next()
+        .unwrap()
+        .access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    for &device_id in &run.device_set() {
+        let msgs = run
+            .coordinator
+            .request_device_display_backup(device_id, asref, TEST_ENCRYPTION_KEY)
+            .unwrap();
+        run.extend(msgs);
+    }
+    run.run_until_finished(&mut env, &mut rng).unwrap();
+    let mut shares: Vec<_> = env
+        .backups
+        .iter()
+        .map(|(dev, (_name, backup))| (*dev, backup.share_image().non_zero().unwrap()))
+        .collect();
+    shares.sort_by_key(|(_, img)| img.index);
+    (asref, shares)
 }
 
 fn sample_share_post(index: u32, scalar_byte: u8, name: &str) -> SharePost {
@@ -120,9 +165,25 @@ where
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
             .expect("recovery event stream closed");
-        if let RecoveryLobbyEvent::StateChanged(snapshot) = event {
-            if idx < n {
-                latest[idx] = Some(snapshot.state);
+        match event {
+            RecoveryLobbyEvent::StateChanged(snapshot) => {
+                if idx < n {
+                    latest[idx] = Some(snapshot.state);
+                }
+            }
+            RecoveryLobbyEvent::RecoveryAvailable(..) => {}
+            RecoveryLobbyEvent::Finished(..) => {
+                panic!("unexpected RecoveryLobbyEvent::Finished on peer {idx} while waiting for {label}");
+            }
+            RecoveryLobbyEvent::FinishVerificationFailed => {
+                panic!(
+                    "unexpected RecoveryLobbyEvent::FinishVerificationFailed on peer {idx} while waiting for {label}"
+                );
+            }
+            RecoveryLobbyEvent::Cancelled { .. } => {
+                panic!(
+                    "unexpected RecoveryLobbyEvent::Cancelled on peer {idx} while waiting for {label}"
+                );
             }
         }
     }
@@ -131,6 +192,8 @@ where
 
 #[tokio::test]
 async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts_recovery() {
+    let (expected_asref, recoverable_shares) = build_recoverable_shares(2, 2, [42u8; 32]);
+
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let leader_keys = Keys::generate();
@@ -141,6 +204,8 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
     };
     let channel_keys = invite.channel_keys();
     let outsider_keys = Keys::generate();
+    let joiner_pk: PublicKey = joiner_keys.public_key().into();
+    let outsider_pk: PublicKey = outsider_keys.public_key().into();
     let leader_id = imported_identity(&leader_keys);
     let joiner_id = imported_identity(&joiner_keys);
 
@@ -198,8 +263,68 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
         );
     }
 
-    // Joiner attempts non-leader CancelLobby and Finish, and an outsider injects both as well.
+    // Both participants post real shares from a 2-of-2 keygen so Finish with these share_refs
+    // reconstructs the key if the leader authorization check is missing.
+    let share0_outcome = leader_handle
+        .post_share(SharePost {
+            device_id: recoverable_shares[0].0,
+            device_name: "leader-dev".into(),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: recoverable_shares[0].1,
+            needs_consolidation: true,
+            third_party: None,
+        })
+        .await
+        .unwrap();
+    let share1_outcome = joiner_handle
+        .post_share(SharePost {
+            device_id: recoverable_shares[1].0,
+            device_name: "joiner-dev".into(),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: recoverable_shares[1].1,
+            needs_consolidation: true,
+            third_party: None,
+        })
+        .await
+        .unwrap();
+    let expected_share_refs: BTreeSet<EventId> =
+        [share0_outcome.inner_event_id, share1_outcome.inner_event_id]
+            .into_iter()
+            .collect();
+
+    let mut available_peers = BTreeSet::new();
+    let mut winning_refs = None;
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    while available_peers.len() < 2 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for RecoveryAvailable on both peers")
+            .expect("recovery event stream closed");
+        match event {
+            RecoveryLobbyEvent::RecoveryAvailable(recovered) => {
+                assert_eq!(recovered.access_structure_ref, expected_asref);
+                let got_refs: BTreeSet<EventId> =
+                    recovered.winning_share_refs.iter().copied().collect();
+                assert_eq!(got_refs, expected_share_refs);
+                winning_refs = Some(recovered.winning_share_refs);
+                available_peers.insert(idx);
+            }
+            RecoveryLobbyEvent::StateChanged(..) => {}
+            other => {
+                panic!(
+                    "unexpected event on peer {idx} while waiting for RecoveryAvailable: {other:?}"
+                );
+            }
+        }
+    }
+    let winning_refs = winning_refs.expect("recoverable winning share references");
+
+    // Joiner and outsider each send CancelLobby, Finish with valid recoverable share references,
+    // and Finish with an unknown share reference. All six must be ignored without emitting
+    // Finished, FinishVerificationFailed, or Cancelled.
     joiner_handle.cancel_lobby().await.unwrap();
+    joiner_handle.finish(winning_refs.clone()).await.unwrap();
     joiner_handle
         .finish(vec![EventId([0x99; 32])])
         .await
@@ -209,8 +334,13 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
     for msg in [
         RecoveryLobbyMessage::CancelLobby,
         RecoveryLobbyMessage::Finish {
+            share_refs: winning_refs,
+        },
+        RecoveryLobbyMessage::Finish {
             share_refs: vec![EventId([0x88; 32])],
         },
+        // Outsider Presence travels over the same relay stream strictly after the unauthorized controls.
+        RecoveryLobbyMessage::Presence,
     ] {
         let inner = ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, &msg, vec![])
             .unwrap()
@@ -223,26 +353,19 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
             .unwrap();
     }
 
-    // Joiner posts a sentinel share so both peers emit a snapshot after all four unauthorized messages.
-    let share_outcome = joiner_handle
-        .post_share(sample_share_post(1, 3, "joiner-dev"))
-        .await
-        .unwrap();
-    let after_unauthorized = wait_for_recovery_states(
-        &mut rx,
-        2,
-        "sentinel share after unauthorized controls",
-        |ss| {
+    // Joiner Leave orders behind Joiner's unauthorized messages on Leader's subscription.
+    joiner_handle.leave().await.unwrap();
+
+    let after_unauthorized =
+        wait_for_recovery_states(&mut rx, 2, "barriers after unauthorized controls", |ss| {
             ss.iter().all(|s| {
                 s.as_ref().is_some_and(|st| {
-                    st.shares
-                        .iter()
-                        .any(|obs| obs.event_id == share_outcome.inner_event_id)
+                    st.participants.contains_key(&outsider_pk)
+                        && st.participants.get(&joiner_pk).is_some_and(|p| p.left)
                 })
             })
-        },
-    )
-    .await;
+        })
+        .await;
     for st in &after_unauthorized {
         let st = st.as_ref().unwrap();
         assert!(!st.cancelled, "non-leader CancelLobby must be ignored");
@@ -267,6 +390,9 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
             RecoveryLobbyEvent::Finished(..) => {
                 panic!("Finish referencing an unknown share must not verify");
             }
+            RecoveryLobbyEvent::Cancelled { .. } => {
+                panic!("Finish referencing an unknown share must not cancel the lobby");
+            }
             _ => {}
         }
     }
@@ -280,13 +406,16 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
             .await
             .expect("timed out waiting for RecoveryLobbyEvent::Cancelled")
             .expect("recovery event stream closed");
-        if matches!(
-            event,
+        match event {
             RecoveryLobbyEvent::Cancelled {
-                reason: frostsnap_nostr::recovery::RecoveryCancelReason::LeaderCancelled
+                reason: frostsnap_nostr::recovery::RecoveryCancelReason::LeaderCancelled,
+            } => cancelled_peers[idx] = true,
+            RecoveryLobbyEvent::Finished(..) | RecoveryLobbyEvent::FinishVerificationFailed => {
+                panic!(
+                    "unexpected finish outcome during leader CancelLobby on peer {idx}: {event:?}"
+                );
             }
-        ) {
-            cancelled_peers[idx] = true;
+            _ => {}
         }
     }
 }
@@ -308,7 +437,6 @@ async fn recovery_lobby_buffers_pre_creation_events_deduplicates_replays_and_tra
         host: other_leader_keys.public_key().into(),
     };
     let lobby_keys = lobby_invite.channel_keys();
-    let other_keys = other_invite.channel_keys();
     let joiner_pk: PublicKey = joiner_keys.public_key().into();
 
     let (event_tx, mut rx) = mpsc::unbounded_channel();
@@ -409,7 +537,7 @@ async fn recovery_lobby_buffers_pre_creation_events_deduplicates_replays_and_tra
             Some(init_event),
             IndexedRecoverySink {
                 index: 0,
-                tx: event_tx.clone(),
+                tx: event_tx,
             },
         )
         .await
@@ -465,6 +593,14 @@ async fn recovery_lobby_buffers_pre_creation_events_deduplicates_replays_and_tra
     for st in &rejoined {
         assert_eq!(st.as_ref().unwrap().shares.len(), 2);
     }
+}
+
+#[tokio::test]
+async fn malformed_recovery_creation_metadata_cancels_lobby() {
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let leader_keys = Keys::generate();
+    let (event_tx, mut rx) = mpsc::unbounded_channel();
 
     // A channel whose creation event carries malformed RecoveryChannelMetadata emits Cancelled immediately.
     let corrupt_invite = LobbyInvite {
@@ -481,35 +617,33 @@ async fn recovery_lobby_buffers_pre_creation_events_deduplicates_replays_and_tra
             imported_identity(&leader_keys),
             Some(bad_init),
             IndexedRecoverySink {
-                index: 3,
+                index: 0,
                 tx: event_tx,
             },
         )
         .await
         .unwrap();
+
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+        let (_idx, event) = tokio::time::timeout(remaining, rx.recv())
             .await
             .expect("timed out waiting for corrupt metadata Cancelled")
             .expect("recovery event stream closed");
-        if idx == 3
-            && matches!(
-                event,
-                RecoveryLobbyEvent::Cancelled {
-                    reason: frostsnap_nostr::recovery::RecoveryCancelReason::MalformedMetadata
-                }
-            )
-        {
+        if matches!(
+            event,
+            RecoveryLobbyEvent::Cancelled {
+                reason: frostsnap_nostr::recovery::RecoveryCancelReason::MalformedMetadata
+            }
+        ) {
             break;
         }
     }
-    let _ = other_keys;
 }
 
 #[test]
-fn frostsnap_links_participant_shares_and_identities_validate_inputs() {
+fn frostsnap_invite_links_round_trip_and_reject_malformed_inputs() {
     let secret = ChannelSecret([0x5C; 16]);
     let host = Keys::generate().public_key();
     let invite = LobbyInvite {
@@ -567,8 +701,10 @@ fn frostsnap_links_participant_shares_and_identities_validate_inputs() {
         Err(InviteLinkError::NotAPoint)
     );
     assert!(parse_keygen_link(&format!("{keygen_link}/x")).is_err());
+}
 
-    // ParticipantShares::from_device_lists maps 1-based positional indices and rejects unlisted devices.
+#[test]
+fn participant_shares_map_positional_indices_and_reject_unknown_devices() {
     let dev1 = DeviceId([0x01; 33]);
     let dev2 = DeviceId([0x02; 33]);
     let dev3 = DeviceId([0x03; 33]);
@@ -576,6 +712,7 @@ fn frostsnap_links_participant_shares_and_identities_validate_inputs() {
     let pk_a = PublicKey([0xAA; 32]);
     let pk_b = PublicKey([0xBB; 32]);
 
+    // ParticipantShares::from_device_lists maps 1-based positional indices and rejects unlisted devices.
     let shares = ParticipantShares::from_device_lists(
         &[(pk_a, vec![dev3, dev1]), (pk_b, vec![dev2])],
         &[dev1, dev2, dev3],
@@ -598,15 +735,20 @@ fn frostsnap_links_participant_shares_and_identities_validate_inputs() {
         err,
         ParticipantSharesError::UnknownDevice { device_id } if device_id == unknown_dev
     ));
+}
 
-    // KeygenId::from(EventId) takes the exact first 16 bytes of the StartKeygen EventId.
+#[test]
+fn keygen_id_uses_first_sixteen_bytes_of_event_id() {
     let mut raw_id = [0u8; 32];
     for (i, byte) in raw_id.iter_mut().enumerate() {
         *byte = i as u8;
     }
     let keygen_id = KeygenId::from(EventId(raw_id));
     assert_eq!(&keygen_id.0[..], &raw_id[..16]);
+}
 
+#[test]
+fn nostr_identities_and_nsecs_round_trip_and_reject_invalid_keys() {
     // Nsec and NostrIdentity reject invalid bech32 and npub strings while round-tripping valid identities.
     assert!(Nsec::parse("not-a-bech32-key".into()).is_err());
     let keys = Keys::generate();
