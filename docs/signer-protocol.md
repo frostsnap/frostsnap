@@ -506,7 +506,7 @@ bad, but how many run one maker's firmware.
 
 - **Theft** needs *t* bad signers. Users should keep any one maker's firmware on fewer than *t* of
   their signers.
-- **Lock-out** needs *n − t + 1* signers that refuse to sign.
+- **Lockout** needs *n − t + 1* signers that refuse to sign.
 - **A bad app** can't sign. It can show a false receive address, or ask the user to sign a payment
   they didn't mean. Section 6 is the defence: the user checks on the signer. An address checked on
   signers from two makers can't be faked by one maker's firmware working with the app.
