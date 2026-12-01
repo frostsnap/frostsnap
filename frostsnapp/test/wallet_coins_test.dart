@@ -2,62 +2,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/settings.dart';
-import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
-import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart' show SatoshiText;
 import 'package:frostsnap/wallet_coins.dart';
 import 'package:google_fonts/google_fonts.dart';
 
-/// Stands in for the bridge's opaque outpoint, which only Rust can make. The app keys coins by
-/// `toString`, so that is all a fake needs.
-class _FakeOutPoint implements OutPoint {
-  _FakeOutPoint(this.key);
-
-  final String key;
-
-  @override
-  String toString() => key;
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-class _FakeSettings implements Settings {
-  @override
-  Stream<DeveloperSettings> subDeveloperSettings() => const Stream.empty();
-
-  @override
-  Stream<ElectrumSettings> subElectrumSettings() => const Stream.empty();
-
-  @override
-  Stream<DisplaySettings> subDisplaySettings() => const Stream.empty();
-
-  @override
-  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
-
-Coin _coin(
-  String key, {
-  int value = 10000,
-  bool isChange = false,
-  int index = 0,
-  int? height,
-  bool frozen = false,
-}) => Coin(
-  outpoint: _FakeOutPoint(key),
-  value: value,
-  address: 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
-  isChange: isChange,
-  derivationIndex: index,
-  confirmationHeight: height,
-  confirmationTime: height == null ? null : 1700000000,
-  frozen: frozen,
-);
+import 'support/coin_fakes.dart';
 
 Widget _app(Widget child) => SettingsContext(
-  settings: _FakeSettings(),
+  settings: FakeSettings(),
   child: MaterialApp(home: Scaffold(body: child)),
 );
 
@@ -114,9 +68,12 @@ void main() {
         _app(
           Column(
             children: [
-              CoinTile(coin: _coin('a', index: 3, height: 100), tipHeight: 105),
               CoinTile(
-                coin: _coin('b', isChange: true, index: 4),
+                coin: fakeCoin('a', index: 3, height: 100),
+                tipHeight: 105,
+              ),
+              CoinTile(
+                coin: fakeCoin('b', isChange: true, index: 4),
                 tipHeight: 105,
               ),
             ],
@@ -135,7 +92,7 @@ void main() {
       tester,
     ) async {
       await tester.pumpWidget(
-        _app(CoinTile(coin: _coin('a', frozen: true), tipHeight: 105)),
+        _app(CoinTile(coin: fakeCoin('a', frozen: true), tipHeight: 105)),
       );
 
       expect(find.text('Frozen'), findsOneWidget);
@@ -154,7 +111,7 @@ void main() {
     testWidgets(
       'starts from the current choice and returns the checked coins',
       (tester) async {
-        final coins = [_coin('a'), _coin('b'), _coin('c')];
+        final coins = [fakeCoin('a'), fakeCoin('b'), fakeCoin('c')];
         final result = await _openPicker(
           tester,
           coins,
@@ -175,7 +132,7 @@ void main() {
     );
 
     testWidgets('a frozen coin is shown but cannot be chosen', (tester) async {
-      final coins = [_coin('a'), _coin('frozen', frozen: true)];
+      final coins = [fakeCoin('a'), fakeCoin('frozen', frozen: true)];
       final result = await _openPicker(
         tester,
         coins,
@@ -202,7 +159,7 @@ void main() {
     ) async {
       final result = await _openPicker(
         tester,
-        [_coin('a'), _coin('b')],
+        [fakeCoin('a'), fakeCoin('b')],
         initiallySelected: {'a'},
       );
 
@@ -227,13 +184,13 @@ void main() {
             ]),
           );
           final coins = [
-            for (var i = 0; i < 10; i++) _coin('c$i', value: 123456789),
+            for (var i = 0; i < 10; i++) fakeCoin('c$i', value: 123456789),
           ];
 
           // Opened the way the send flow opens it: a bottom sheet at this width.
           await tester.pumpWidget(
             SettingsContext(
-              settings: _FakeSettings(),
+              settings: FakeSettings(),
               child: MaterialApp(
                 theme: ThemeData(textTheme: GoogleFonts.notoSansTextTheme()),
                 home: Scaffold(
@@ -304,14 +261,14 @@ void main() {
           // Full width, as the Coins page lists coins, with the longest tag a row carries.
           await tester.pumpWidget(
             SettingsContext(
-              settings: _FakeSettings(),
+              settings: FakeSettings(),
               child: MaterialApp(
                 theme: ThemeData(textTheme: GoogleFonts.notoSansTextTheme()),
                 home: Scaffold(
                   body: ListView(
                     children: [
                       CoinTile(
-                        coin: _coin('a', value: 123456789, height: 100),
+                        coin: fakeCoin('a', value: 123456789, height: 100),
                         tipHeight: 105,
                         leading: Checkbox(value: true, onChanged: (_) {}),
                       ),
@@ -329,7 +286,7 @@ void main() {
     }
 
     testWidgets('with nothing checked there is nothing to use', (tester) async {
-      await _openPicker(tester, [_coin('a')]);
+      await _openPicker(tester, [fakeCoin('a')]);
 
       expect(find.text('None selected'), findsOneWidget);
       final use = tester.widget<FilledButton>(
