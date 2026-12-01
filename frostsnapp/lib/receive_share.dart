@@ -17,8 +17,9 @@ class ReceiveShareBody extends StatefulWidget {
   /// False for change addresses, which are never handed out with a request.
   final bool allowAmount;
 
-  /// Copies [text], the bare address or a BIP21 request.
-  final Future<void> Function(String text) onCopy;
+  /// Copies [text], the bare address or a BIP21 request, and completes with
+  /// whether the copy worked.
+  final Future<bool> Function(String text) onCopy;
 
   /// Shows [data] as a QR code, with the amount it requests.
   final void Function(String data, RequestedAmount? amount) onShowQr;
@@ -38,8 +39,11 @@ class ReceiveShareBody extends StatefulWidget {
 
 class _ReceiveShareBodyState extends State<ReceiveShareBody> {
   AmountRequest _request = const NoAmount();
-  bool _justCopied = false;
+
+  /// What the last copy that worked put on the clipboard, for a short while.
+  String? _copied;
   Timer? _copyRevertTimer;
+  int _copiesStarted = 0;
 
   @override
   void dispose() {
@@ -57,16 +61,32 @@ class _ReceiveShareBodyState extends State<ReceiveShareBody> {
   // request the user did not mean; they fix the amount or remove it.
   bool get _canShare => _request is! InvalidAmount;
 
+  /// What Copy copies now, or null while the card shares nothing.
+  String? get _copyText =>
+      _canShare ? receiveCopyText(widget.address, _sats) : null;
+
+  /// Copy says "Copied" only after a copy that worked, and only while the card
+  /// still shows what it copied. The user may pick another address, or change
+  /// the amount, while the copy runs or during the flash.
+  bool get _justCopied => _copied != null && _copied == _copyText;
+
   Future<void> _copy() async {
+    final text = _copyText;
+    if (text == null) return;
+    final copyNumber = ++_copiesStarted;
+    final copied = await widget.onCopy(text);
+    // Only the newest copy says how it went.
+    if (!mounted || copyNumber != _copiesStarted) return;
+    // A copy that failed clears the flash of an earlier one that worked.
+    setState(() => _copied = copied ? text : null);
+    if (!copied) return;
     // Outlasts the page's pause before Verify plus the cross-fade, so the
     // label does not flip mid-transition.
     const copyRevert = Duration(milliseconds: 800);
-    setState(() => _justCopied = true);
     _copyRevertTimer?.cancel();
     _copyRevertTimer = Timer(copyRevert, () {
-      if (mounted) setState(() => _justCopied = false);
+      if (mounted) setState(() => _copied = null);
     });
-    await widget.onCopy(receiveCopyText(widget.address, _sats));
   }
 
   void _showQr() {

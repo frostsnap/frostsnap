@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/receive_amount.dart';
@@ -20,6 +22,20 @@ Address _address(String text) =>
 class _Shared {
   final copied = <String>[];
   final shownQr = <(String, RequestedAmount?)>[];
+
+  /// Whether the page's copies work.
+  bool copyWorks = true;
+
+  /// When set, the next copy waits on this until the test completes it.
+  Completer<void>? holdNextCopy;
+
+  Future<bool> copy(String text) async {
+    final hold = holdNextCopy;
+    holdNextCopy = null;
+    await hold?.future;
+    if (copyWorks) copied.add(text);
+    return copyWorks;
+  }
 }
 
 Future<void> _pumpBody(
@@ -34,7 +50,7 @@ Future<void> _pumpBody(
         address: _address(address),
         minNonDust: 330,
         allowAmount: allowAmount,
-        onCopy: (text) async => shared.copied.add(text),
+        onCopy: shared.copy,
         onShowQr: (data, amount) => shared.shownQr.add((data, amount)),
       ),
     ),
@@ -220,5 +236,97 @@ void main() {
     expect(find.text('Copied'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
     expect(find.text('Copy'), findsOneWidget);
+  });
+
+  testWidgets('a copy that fails never says Copied', (tester) async {
+    shared.copyWorks = false;
+    await _pumpBody(tester, shared);
+
+    await tester.tap(_button('Copy'));
+    await tester.pump();
+
+    expect(find.text('Copied'), findsNothing);
+    expect(find.text('Copy'), findsOneWidget);
+  });
+
+  testWidgets('a copy that ends after a switch of address never says Copied', (
+    tester,
+  ) async {
+    final copy = shared.holdNextCopy = Completer<void>();
+    await _pumpBody(tester, shared);
+    await tester.tap(_button('Copy'));
+    await tester.pump();
+    expect(find.text('Copied'), findsNothing, reason: 'still copying');
+
+    await _pumpBody(tester, shared, address: _addressB);
+    copy.complete();
+    await tester.pump();
+
+    expect(find.text('Copied'), findsNothing);
+    expect(shared.copied, [_addressA]);
+  });
+
+  testWidgets('a copy that ends after the amount changed never says Copied', (
+    tester,
+  ) async {
+    final copy = shared.holdNextCopy = Completer<void>();
+    await _pumpBody(tester, shared);
+    await tester.tap(_button('Copy'));
+    await tester.pump();
+    expect(find.text('Copied'), findsNothing, reason: 'still copying');
+
+    await _addAmount(tester, '25000');
+    copy.complete();
+    await tester.pump();
+
+    expect(find.text('Copied'), findsNothing);
+    expect(shared.copied, [_addressA]);
+  });
+
+  testWidgets('a copy that fails right after one that worked stops saying '
+      'Copied', (tester) async {
+    await _pumpBody(tester, shared);
+    await tester.tap(_button('Copy'));
+    await tester.pump();
+    expect(find.text('Copied'), findsOneWidget);
+
+    shared.copyWorks = false;
+    await tester.tap(_button('Copied'));
+    await tester.pump();
+
+    expect(find.text('Copied'), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('another address never says Copied for the last one', (
+    tester,
+  ) async {
+    await _pumpBody(tester, shared);
+    await tester.tap(_button('Copy'));
+    await tester.pump();
+    expect(find.text('Copied'), findsOneWidget);
+
+    await _pumpBody(tester, shared, address: _addressB);
+
+    expect(find.text('Copied'), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('an older copy that fails after a newer one worked keeps '
+      'Copied', (tester) async {
+    final first = shared.holdNextCopy = Completer<void>();
+    await _pumpBody(tester, shared);
+    await tester.tap(_button('Copy'));
+    await tester.pump();
+    await tester.tap(_button('Copy'));
+    await tester.pump();
+    expect(find.text('Copied'), findsOneWidget);
+
+    shared.copyWorks = false;
+    first.complete();
+    await tester.pump();
+
+    expect(find.text('Copied'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
   });
 }
