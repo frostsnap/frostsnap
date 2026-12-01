@@ -4,7 +4,7 @@ const USB_PID: u16 = 4097;
 
 use crate::firmware::ValidatedFirmwareBin;
 use crate::PortOpenError;
-use crate::{FramedSerialPort, Serial};
+use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
 use frostsnap_comms::DeviceName;
@@ -28,7 +28,7 @@ use tracing::{event, span, Level};
 /// system API.
 pub struct UsbSerialManager {
     serial_impl: Box<dyn Serial>,
-    /// Matches VID and PID
+    /// Ports that pass [`is_signer_port`]
     connected: HashSet<String>,
     /// Initial state
     pending: HashSet<String>,
@@ -60,6 +60,13 @@ pub struct UsbSerialManager {
 pub struct DevicePort {
     port: String,
     firmware_digest: Sha256Digest,
+}
+
+/// Whether a port might carry a signer: Frostsnap's USB ids, or a product string that names the
+/// signer protocol exactly. Nothing else is ever opened.
+pub fn is_signer_port(desc: &PortDesc) -> bool {
+    (desc.vid, desc.pid) == (USB_VID, USB_PID)
+        || desc.product.as_deref() == Some(frostsnap_comms::signer_protocol::SIGNER_USB_PRODUCT)
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -156,7 +163,7 @@ impl UsbSerialManager {
             self.serial_impl
                 .available_ports()
                 .into_iter()
-                .filter(|desc| desc.vid == USB_VID && desc.pid == USB_PID)
+                .filter(is_signer_port)
                 .map(|desc| desc.id)
                 .collect()
         } else {
@@ -474,8 +481,13 @@ impl UsbSerialManager {
                         );
 
                         match decoded {
+                            // Only an announced device can be named: a name request from a device
+                            // that never announced would be for a device nobody registered.
                             DeviceSendBody::NeedName => {
-                                device_changes.push(DeviceChange::NeedsName { id: message.from })
+                                if self.device_ports.contains_key(&message.from) {
+                                    device_changes
+                                        .push(DeviceChange::NeedsName { id: message.from })
+                                }
                             }
                             DeviceSendBody::DisconnectDownstream => {
                                 if let Some(device_list) =
@@ -875,7 +887,6 @@ mod test {
     use crate::firmware::FirmwareVersion;
     use crate::genuine_check::test::{self as genuine_test, TestDevice, FACTORY};
     use crate::genuine_check::GenuineCheck;
-    use crate::PortDesc;
     use rand::{rngs::StdRng, SeedableRng};
     use std::collections::VecDeque;
 
@@ -889,6 +900,74 @@ mod test {
         fn open_device_port(&self, _: &str, _: u32) -> Result<crate::SerialPort, PortOpenError> {
             Err(PortOpenError::DeviceBusy)
         }
+    }
+
+    fn port(id: &str, vid: u16, pid: u16, product: Option<&str>) -> PortDesc {
+        PortDesc {
+            id: id.into(),
+            vid,
+            pid,
+            product: product.map(Into::into),
+        }
+    }
+
+    const OTHER_VID: u16 = 0x1209;
+    const OTHER_PID: u16 = 0x0001;
+
+    #[test]
+    fn is_signer_port_cases() {
+        let cases = [
+            (port("a", USB_VID, USB_PID, None), true),
+            (port("b", OTHER_VID, OTHER_PID, Some("FROST Signer")), true),
+            (port("c", OTHER_VID, OTHER_PID, Some("FROST signer")), false),
+            (
+                port("d", OTHER_VID, OTHER_PID, Some("FROST Signer ")),
+                false,
+            ),
+            (
+                port("e", OTHER_VID, OTHER_PID, Some("My FROST Signer")),
+                false,
+            ),
+            (port("f", OTHER_VID, OTHER_PID, None), false),
+        ];
+        for (desc, expected) in cases {
+            assert_eq!(is_signer_port(&desc), expected, "{desc:?}");
+        }
+    }
+
+    /// Lists `ports` and records which ones the manager tries to open.
+    struct ListedPorts {
+        ports: Vec<PortDesc>,
+        opened: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Serial for ListedPorts {
+        fn available_ports(&self) -> Vec<PortDesc> {
+            self.ports.clone()
+        }
+
+        fn open_device_port(&self, id: &str, _: u32) -> Result<crate::SerialPort, PortOpenError> {
+            self.opened.lock().unwrap().push(id.to_string());
+            Err(PortOpenError::DeviceBusy)
+        }
+    }
+
+    #[test]
+    fn discovery_opens_only_signer_ports() {
+        let opened = Arc::new(std::sync::Mutex::new(vec![]));
+        let mut manager = UsbSerialManager::new(Box::new(ListedPorts {
+            ports: vec![
+                port("frostsnap", USB_VID, USB_PID, None),
+                port("signer", OTHER_VID, OTHER_PID, Some("FROST Signer")),
+                port("keyboard", OTHER_VID, OTHER_PID, Some("Keyboard")),
+                port("nameless", OTHER_VID, OTHER_PID, None),
+            ],
+            opened: opened.clone(),
+        }));
+        manager.poll_ports();
+        let mut opened = opened.lock().unwrap().clone();
+        opened.sort();
+        assert_eq!(opened, ["frostsnap", "signer"]);
     }
 
     /// What the app's coordinator loop does with each change. `None` is a device that never answers.

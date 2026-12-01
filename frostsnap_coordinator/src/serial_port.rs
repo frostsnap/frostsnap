@@ -43,6 +43,8 @@ pub struct PortDesc {
     pub id: String,
     pub vid: u16,
     pub pid: u16,
+    /// The USB product string, where the platform reports it.
+    pub product: Option<String>,
 }
 
 pub struct FramedSerialPort<D: Direction = Downstream> {
@@ -218,6 +220,7 @@ impl Serial for DesktopSerial {
                     id: port.port_name,
                     vid: usb_port.vid,
                     pid: usb_port.pid,
+                    product: usb_port.product,
                 }),
                 _ => None,
             })
