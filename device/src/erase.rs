@@ -1,8 +1,9 @@
-use crate::flash::HEADER_SECTORS;
+use crate::flash::{FlashHeader, HEADER_SECTORS};
 use crate::ui::{self, UserInteraction};
 use alloc::boxed::Box;
+use embedded_storage::nor_flash::MultiwriteNorFlash;
 use frostsnap_comms::{CommsMisc, DeviceSendBody};
-use frostsnap_embedded::FlashPartition;
+use frostsnap_embedded::{FlashPartition, WipeStep};
 use frostsnap_widgets::Frac;
 
 const CHUNK_SIZE: u32 = 16; // 64KB chunks
@@ -13,20 +14,22 @@ pub struct Erase {
 }
 
 /// Erase state machine. We split the erase into two phases so we can send confirmation after the
-/// header is erased. This proves to the coordinator that data destruction has begun and it's
+/// header is invalidated. This proves to the coordinator that data destruction has begun and it's
 /// safe to remove the device from access structures, even if the device loses power before
 /// completing the full erase.
 ///
-/// The header is an A/B slot, so *both* of its sectors must go before confirming: with only one
-/// erased, the other still reads as a valid header and the device would boot with its old
-/// identity and shares intact instead of resuming the erase.
+/// The header is an A/B slot, so *both* of its copies must become unreadable before confirming,
+/// and stay that way until the rest of NVS is gone: a readable header over the old data means the
+/// device boots with its old identity and shares instead of resuming the erase. The header is
+/// invalidated first and erased last, see [`frostsnap_embedded::wipe`].
 ///
-/// The first step erases the header as soon as it starts, so after the device loop has handled the
-/// user's confirmation, no upstream write runs before both header sectors are erased.
+/// The first step invalidates the header as soon as it starts, so after the device loop has handled
+/// the user's confirmation, no upstream write runs before the header is unreadable.
 enum State {
-    /// Show progress bar, erase the header sectors, send confirmation, transition to ErasingRest
+    /// Show progress bar, invalidate the header, send confirmation, transition to ErasingRest
     ErasingFirst,
-    /// Erase remaining sectors in a blocking loop with progress updates, then reset
+    /// Erase the rest of NVS and then the header in a blocking loop with progress updates, then
+    /// reset
     ErasingRest,
     Done,
 }
@@ -53,18 +56,17 @@ impl Erase {
         ui: &mut impl UserInteraction,
     ) -> ErasePoll
     where
-        S: embedded_storage::nor_flash::NorFlash,
+        S: MultiwriteNorFlash,
     {
         match self.state {
             State::ErasingFirst => {
-                // Give the progress screen a poll before the header erase blocks.
+                // Give the progress screen a poll before the erase blocks.
                 ui.set_workflow(ui::Workflow::EraseProgress {
                     progress: Frac::ZERO,
                 });
                 ui.poll();
-                partition
-                    .erase_sectors(0, HEADER_SECTORS)
-                    .expect("failed to erase header sectors");
+                let mut nvs = *partition;
+                FlashHeader::new(nvs.split_off_front(HEADER_SECTORS)).invalidate();
                 ui.set_workflow(ui::Workflow::EraseProgress {
                     progress: Frac::from_ratio(HEADER_SECTORS, self.n_sectors),
                 });
@@ -74,19 +76,16 @@ impl Erase {
                 )))
             }
             State::ErasingRest => {
-                let mut sector = HEADER_SECTORS;
-                while sector < self.n_sectors {
-                    let count = CHUNK_SIZE.min(self.n_sectors - sector);
-                    partition
-                        .erase_sectors(sector, count)
-                        .expect("failed to erase sectors");
-                    sector += count;
-
-                    ui.set_workflow(ui::Workflow::EraseProgress {
-                        progress: Frac::from_ratio(sector, self.n_sectors),
-                    });
-                    ui.poll();
-                }
+                let mut nvs = *partition;
+                let header = FlashHeader::new(nvs.split_off_front(HEADER_SECTORS));
+                header.wipe(&nvs, CHUNK_SIZE, |step| {
+                    if let WipeStep::DataErased(erased) = step {
+                        ui.set_workflow(ui::Workflow::EraseProgress {
+                            progress: Frac::from_ratio(HEADER_SECTORS + erased, self.n_sectors),
+                        });
+                        ui.poll();
+                    }
+                });
                 self.state = State::Done;
                 ErasePoll::Reset
             }
