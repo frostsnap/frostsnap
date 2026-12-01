@@ -100,7 +100,11 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
 
   FullscreenActionDialogController<void>? _backupPrompt;
   DeviceActionUpgradeController? _firmwareUpgrader;
-  bool _completingBackupEntry = false;
+
+  /// The stage entry whose backup entry the view has taken up. Scoped to the
+  /// entry, so a retried entry isn't held up by an earlier one whose save is
+  /// still waiting.
+  int? _completingEntry;
   bool _popped = false;
 
   @override
@@ -123,8 +127,9 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
     setState(() {});
     _syncStageResources();
 
-    if (_ctrl.pendingBackupEntry != null && !_completingBackupEntry) {
-      _completingBackupEntry = true;
+    final entry = _ctrl.stageEntry;
+    if (_ctrl.pendingBackupEntry != null && _completingEntry != entry) {
+      _completingEntry = entry;
       unawaited(_completeBackupEntry());
     }
 
@@ -166,7 +171,6 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
     await _backupPrompt?.clearAllActionsNeeded();
     _disposeBackupPrompt();
     if (mounted) await _ctrl.completeBackupEntry();
-    _completingBackupEntry = false;
   }
 
   void _disposeBackupPrompt() {
@@ -468,6 +472,7 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
         onChanged: (canSubmit) =>
             setState(() => _canSubmitDeviceName = canSubmit),
         onSubmit: _ctrl.submitDeviceName,
+        onPreview: _ctrl.previewDeviceName,
       ),
       footer: _primaryButton(
         'Continue',

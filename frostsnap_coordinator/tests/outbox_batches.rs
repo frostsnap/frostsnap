@@ -1,16 +1,20 @@
 mod common;
 
 use common::FakeSerial;
+use frostsnap_coordinator::enter_physical_backup::EnterPhysicalBackup;
 use frostsnap_coordinator::frostsnap_comms::{
     CoordinatorSendBody, CoordinatorSendMessage, NameCommand, ReceiveSerial, Upstream,
     BINCODE_CONFIG,
 };
 use frostsnap_coordinator::frostsnap_core::coordinator::{BeginKeygen, FrostCoordinator};
 use frostsnap_coordinator::frostsnap_core::device::KeyPurpose;
+use frostsnap_coordinator::frostsnap_core::message::CoordinatorRestoration;
 use frostsnap_coordinator::frostsnap_core::message::CoordinatorToDeviceMessage;
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
 use frostsnap_coordinator::frostsnap_core::DeviceId;
-use frostsnap_coordinator::{keygen::KeyGen, DeviceChange, UiProtocol, UsbSerialManager};
+use frostsnap_coordinator::{
+    keygen::KeyGen, DeviceChange, DeviceMode, UiProtocol, UsbSerialManager,
+};
 use std::sync::Mutex;
 
 /// Keygen's batch reaches the device whole, in order, between what was sent before and after it.
@@ -35,6 +39,18 @@ fn keygen_reaches_the_device_right_after_its_name() {
     assert_eq!(
         sent_between_cancels(device_id, keygen.poll()),
         ["cancel", "preview Alpha", "start keygen", "cancel"]
+    );
+}
+
+/// The same for a backup entry, whose name goes right before the request to enter the backup.
+#[test]
+fn backup_entry_reaches_the_device_right_after_its_name() {
+    let device_id = DeviceId::new(Point::random(&mut rand::thread_rng()));
+    let mut entry = EnterPhysicalBackup::new((), device_id, "Alpha".try_into().unwrap());
+    entry.connected(device_id, DeviceMode::Blank);
+    assert_eq!(
+        sent_between_cancels(device_id, entry.poll()),
+        ["cancel", "preview Alpha", "enter backup", "cancel"]
     );
 }
 
@@ -77,6 +93,9 @@ fn received(writes: &Mutex<Vec<u8>>) -> Vec<String> {
                 CoordinatorSendBody::Core(CoordinatorToDeviceMessage::KeyGen(_)) => {
                     "start keygen".into()
                 }
+                CoordinatorSendBody::Core(CoordinatorToDeviceMessage::Restoration(
+                    CoordinatorRestoration::EnterPhysicalBackup { .. },
+                )) => "enter backup".into(),
                 CoordinatorSendBody::Cancel => "cancel".into(),
                 CoordinatorSendBody::AnnounceAck => continue,
                 _ => panic!("unexpected message"),

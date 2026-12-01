@@ -185,10 +185,11 @@ impl super::coordinator::Coordinator {
     pub fn tell_device_to_enter_physical_backup(
         &self,
         device_id: DeviceId,
+        device_name: String,
         sink: StreamSink<EnterPhysicalBackupState>,
     ) -> Result<()> {
         self.0
-            .tell_device_to_enter_physical_backup(device_id, SinkWrap(sink))?;
+            .tell_device_to_enter_physical_backup(device_id, &device_name, SinkWrap(sink))?;
 
         Ok(())
     }
@@ -227,13 +228,14 @@ impl super::coordinator::Coordinator {
     }
 
     /// Whether the device confirmed the save. If it disconnected first it may still have saved
-    /// the backup.
+    /// the backup. Fails, having sent nothing, if the device was unplugged or reconnected since it
+    /// entered the backup, or the restoration is gone.
     pub fn tell_device_to_save_physical_backup(
         &self,
         phase: &PhysicalBackupPhase,
         restoration_id: RestorationId,
         device_name: String,
-    ) -> bool {
+    ) -> Result<bool> {
         self.0
             .tell_device_to_save_physical_backup(*phase, restoration_id, device_name)
     }
