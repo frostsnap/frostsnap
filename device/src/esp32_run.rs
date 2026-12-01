@@ -13,8 +13,9 @@ use alloc::{boxed::Box, collections::VecDeque, string::ToString, vec::Vec};
 use frostsnap_comms::genuine_certificate::DsSignature;
 use frostsnap_comms::genuine_check::{self, AttestationSignature, AttestedDevice, DsSignedMessage};
 use frostsnap_comms::{
-    firmware_version::Environment, CommsMisc, CoordinatorSendBody, CoordinatorUpgradeMessage,
-    DeviceName, DeviceSendBody, ReceiveSerial, Sha256Digest, Upstream, MAGIC_BYTES_PERIOD,
+    announce, firmware_version::FirmwareVersion, CommsMisc, CoordinatorSendBody,
+    CoordinatorUpgradeMessage, DeviceName, DeviceSendBody, ReceiveSerial, Upstream,
+    MAGIC_BYTES_PERIOD,
 };
 use frostsnap_core::{
     device::{DeviceToUserMessage, FrostSigner},
@@ -60,8 +61,7 @@ struct DeviceLoop<'a> {
     signer: EspSigner<'a>,
     name: Option<DeviceName>,
     device_id: DeviceId,
-    active_firmware_digest: Sha256Digest,
-    environment: Environment,
+    firmware: FirmwareVersion,
     upstream_connection: UpstreamConnection,
 
     // Mutable loop state
@@ -88,8 +88,7 @@ impl<'a> DeviceLoop<'a> {
             ref mut crypto,
             ref mut nvs,
             ota: ref mut ota_partitions,
-            active_firmware_digest,
-            environment,
+            firmware,
             ref mut ui,
             ref mut upstream_serial,
             ref mut downstream_serial,
@@ -175,8 +174,7 @@ impl<'a> DeviceLoop<'a> {
             signer,
             name,
             device_id,
-            active_firmware_digest: *active_firmware_digest,
-            environment: *environment,
+            firmware: *firmware,
             upstream_connection,
             soft_reset: true,
             downstream_connection_state: DownstreamConnectionState::Disconnected,
@@ -339,11 +337,9 @@ impl<'a> DeviceLoop<'a> {
                     log_and_redraw!(self.ui, "upstream got magic bytes");
 
                     self.upstream_connection
-                        .send_announcement(DeviceSendBody::Announce2 {
-                            firmware_digest: self.active_firmware_digest,
-                            version: crate::firmware_version(),
-                            environment: self.environment,
-                        });
+                        .send_announcement(DeviceSendBody::Announce(announce::Announce(
+                            self.firmware,
+                        )));
                     self.upstream_connection
                         .send_to_coordinator([match &self.name {
                             Some(name) => DeviceSendBody::SetName { name: name.clone() },
@@ -557,7 +553,7 @@ impl<'a> DeviceLoop<'a> {
                             *size,
                             *firmware_digest,
                             None,
-                            self.active_firmware_digest,
+                            self.firmware.digest,
                         ));
                     }
                     CoordinatorUpgradeMessage::PrepareUpgrade3 {
@@ -569,7 +565,7 @@ impl<'a> DeviceLoop<'a> {
                             *size,
                             *firmware_digest,
                             Some(*version),
-                            self.active_firmware_digest,
+                            self.firmware.digest,
                         ));
                     }
                     CoordinatorUpgradeMessage::EnterUpgradeMode => {}

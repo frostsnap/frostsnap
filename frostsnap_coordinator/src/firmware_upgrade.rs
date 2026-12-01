@@ -1,5 +1,5 @@
 use crate::{
-    Completion, DeviceFirmware, FirmwareUpgradeEligibility, Sink, UiProtocol, ValidatedFirmwareBin,
+    Completion, FirmwareUpgradeEligibility, FirmwareVersion, Sink, UiProtocol, ValidatedFirmwareBin,
 };
 
 use frostsnap_comms::{
@@ -12,7 +12,7 @@ pub struct FirmwareUpgradeProtocol {
     state: FirmwareUpgradeConfirmState,
     sent_first_message: bool,
     firmware_bin: ValidatedFirmwareBin,
-    devices: HashMap<DeviceId, DeviceFirmware>,
+    devices: HashMap<DeviceId, FirmwareVersion>,
     /// Devices that are already on the target firmware auto-ack without a
     /// user prompt. We still need to wait for these acks before starting the
     /// flash (they signal the device is ready to forward bytes), but they
@@ -23,13 +23,13 @@ pub struct FirmwareUpgradeProtocol {
 
 impl FirmwareUpgradeProtocol {
     pub fn new(
-        devices: HashMap<DeviceId, DeviceFirmware>,
+        devices: HashMap<DeviceId, FirmwareVersion>,
         firmware_bin: ValidatedFirmwareBin,
         sink: impl Sink<FirmwareUpgradeConfirmState> + 'static,
     ) -> Self {
         // Check if any device has incompatible firmware
         let abort_reason = devices.values().find_map(|fw| {
-            match firmware_bin.firmware_version().check_upgrade_eligibility(fw) {
+            match firmware_bin.check_upgrade_eligibility(fw) {
                 FirmwareUpgradeEligibility::CannotUpgrade { reason } => {
                     Some(format!("One of the devices is incompatible with the upgrade. Unplug it to continue or try upgrading the app. Problem: {reason}"))
                 }
@@ -135,7 +135,7 @@ impl UiProtocol for FirmwareUpgradeProtocol {
             let mut digest_only = BTreeSet::new();
             let mut names_version = BTreeSet::new();
             for (id, firmware) in &self.devices {
-                let features = firmware.features();
+                let features = crate::firmware::features(firmware);
                 if !features.upgrade_digest_no_sig {
                     legacy.insert(*id);
                 } else if features.upgrade_names_version {
@@ -167,7 +167,7 @@ impl UiProtocol for FirmwareUpgradeProtocol {
                     CoordinatorUpgradeMessage::PrepareUpgrade3 {
                         size,
                         firmware_digest,
-                        version: self.firmware_bin.version(),
+                        version: self.firmware_bin.meta().version,
                     },
                 ),
             ];
@@ -213,7 +213,7 @@ pub struct FirmwareUpgradeConfirmState {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{DeviceVersion, FirmwareBin, VersionNumber};
+    use crate::{FirmwareBin, VersionNumber};
     use frostsnap_comms::firmware_reader::{APP_DESC_MAGIC, APP_DESC_OFFSET, ESP_MAGIC};
     use frostsnap_comms::Sha256Digest;
     use frostsnap_macros::hex;
@@ -229,7 +229,7 @@ mod test {
         image[APP_DESC_OFFSET + 16..APP_DESC_OFFSET + 21].copy_from_slice(b"0.5.0");
         let bin = FirmwareBin::new(Box::leak(image.into_boxed_slice()));
         let bin = bin.validate().unwrap();
-        assert_eq!(bin.version(), VersionNumber::new(0, 5, 0));
+        assert_eq!(bin.meta().version, VersionNumber::new(0, 5, 0));
         bin
     }
 
@@ -250,29 +250,23 @@ mod test {
         let devices = HashMap::from([
             (
                 same_image,
-                DeviceFirmware {
+                FirmwareVersion {
                     digest: bin.digest(),
-                    version: DeviceVersion::Reported {
-                        version: bin.version(),
-                        environment: bin.firmware_version().environment,
-                    },
+                    meta: Some(bin.meta()),
                 },
             ),
             (
                 same_release_other_build,
-                DeviceFirmware {
+                FirmwareVersion {
                     digest: Sha256Digest([2; 32]),
-                    version: DeviceVersion::Reported {
-                        version: bin.version(),
-                        environment: bin.firmware_version().environment,
-                    },
+                    meta: Some(bin.meta()),
                 },
             ),
             (
                 older,
-                DeviceFirmware {
+                FirmwareVersion {
                     digest: Sha256Digest([3; 32]),
-                    version: DeviceVersion::Unreported,
+                    meta: None,
                 },
             ),
         ]);
@@ -306,30 +300,27 @@ mod test {
         let devices = HashMap::from([
             (
                 v0_0_1,
-                DeviceFirmware {
+                FirmwareVersion {
                     digest: Sha256Digest(hex!(
                         "8f45ae6b72c241a20798acbd3c6d3e54071cae73e335df1785f2d485a915da4c"
                     )),
-                    version: DeviceVersion::Unreported,
+                    meta: None,
                 },
             ),
             (
                 v0_4_0,
-                DeviceFirmware {
+                FirmwareVersion {
                     digest: Sha256Digest(hex!(
                         "037c345c9db9866d30e219ae56de5efe3905a4050a82df362590d5017e709df0"
                     )),
-                    version: DeviceVersion::Unreported,
+                    meta: None,
                 },
             ),
             (
                 reporting,
-                DeviceFirmware {
+                FirmwareVersion {
                     digest: Sha256Digest([3; 32]),
-                    version: DeviceVersion::Reported {
-                        version: bin.version(),
-                        environment: bin.firmware_version().environment,
-                    },
+                    meta: Some(bin.meta()),
                 },
             ),
         ]);
@@ -365,7 +356,7 @@ mod test {
                 } => {
                     assert_eq!(recipients, BTreeSet::from([reporting]));
                     assert_eq!(firmware_digest, bin.digest());
-                    assert_eq!(version, bin.version());
+                    assert_eq!(version, bin.meta().version);
                 }
                 CoordinatorUpgradeMessage::EnterUpgradeMode => panic!("not yet"),
             }

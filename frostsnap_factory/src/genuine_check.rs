@@ -4,7 +4,7 @@ use frostsnap_comms::{
     Downstream, ReceiveSerial, Sha256Digest, MAGIC_BYTES_PERIOD,
 };
 use frostsnap_coordinator::genuine_check::{GenuineCheck, GenuineStatus};
-use frostsnap_coordinator::{DesktopSerial, DeviceFirmware, FramedSerialPort, Serial};
+use frostsnap_coordinator::{DesktopSerial, FirmwareVersion, FramedSerialPort, Serial};
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
 use frostsnap_core::DeviceId;
 use rand::RngCore;
@@ -81,7 +81,10 @@ pub fn poll_genuine_check(
             match port.try_read_message() {
                 Ok(Some(ReceiveSerial::Message(msg))) => {
                     let announced = msg.body.decode().ok();
-                    if let Some(firmware) = announced.as_ref().and_then(DeviceFirmware::announced) {
+                    if let Some(firmware) = announced
+                        .as_ref()
+                        .and_then(frostsnap_coordinator::firmware::announced)
+                    {
                         port.queue_send(
                             CoordinatorSendMessage::to(msg.from, CoordinatorSendBody::AnnounceAck)
                                 .into(),
@@ -212,12 +215,15 @@ fn wait_for_magic(
 
 fn wait_for_announce(
     port: &mut FramedSerialPort<Downstream>,
-) -> Result<(frostsnap_core::DeviceId, DeviceFirmware), Box<dyn std::error::Error>> {
+) -> Result<(frostsnap_core::DeviceId, FirmwareVersion), Box<dyn std::error::Error>> {
     loop {
         match port.try_read_message() {
             Ok(Some(ReceiveSerial::Message(msg))) => {
                 let announced = msg.body.decode().ok();
-                if let Some(firmware) = announced.as_ref().and_then(DeviceFirmware::announced) {
+                if let Some(firmware) = announced
+                    .as_ref()
+                    .and_then(frostsnap_coordinator::firmware::announced)
+                {
                     return Ok((msg.from, firmware));
                 }
             }
@@ -254,7 +260,7 @@ fn check_under_known_keys<'a>(
     port: &mut FramedSerialPort<Downstream>,
     known_keys: &[(&'a str, Point<EvenY>)],
     device_id: DeviceId,
-    firmware: DeviceFirmware,
+    firmware: FirmwareVersion,
     rng: &mut impl RngCore,
 ) -> Result<(&'a str, Box<CertificateBody>), Box<dyn std::error::Error>> {
     for &(env, key) in known_keys {

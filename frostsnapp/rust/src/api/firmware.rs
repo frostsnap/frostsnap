@@ -5,7 +5,7 @@ use flutter_rust_bridge::frb;
 pub use frostsnap_coordinator::firmware::*;
 pub use frostsnap_coordinator::firmware_upgrade::FirmwareUpgradeConfirmState;
 pub use frostsnap_coordinator::frostsnap_comms::Sha256Digest;
-pub use frostsnap_coordinator::{DeviceFirmware, DeviceVersion, Environment, VersionNumber};
+pub use frostsnap_coordinator::{Environment, FirmwareMeta, FirmwareVersion, VersionNumber};
 use frostsnap_core::DeviceId;
 
 impl Coordinator {
@@ -56,26 +56,16 @@ pub enum _Environment {
     Dev,
 }
 
-#[frb(mirror(FirmwareVersion))]
-pub struct _FirmwareVersion {
-    pub digest: Sha256Digest,
+#[frb(mirror(FirmwareMeta))]
+pub struct _FirmwareMeta {
     pub version: VersionNumber,
     pub environment: Environment,
 }
 
-#[frb(mirror(DeviceVersion))]
-pub enum _DeviceVersion {
-    Reported {
-        version: VersionNumber,
-        environment: Environment,
-    },
-    Unreported,
-}
-
-#[frb(mirror(DeviceFirmware))]
-pub struct _DeviceFirmware {
+#[frb(mirror(FirmwareVersion))]
+pub struct _FirmwareVersion {
     pub digest: Sha256Digest,
-    pub version: DeviceVersion,
+    pub meta: Option<FirmwareMeta>,
 }
 
 #[frb(mirror(FirmwareUpgradeEligibility))]
@@ -89,25 +79,6 @@ pub enum _FirmwareUpgradeEligibility {
 impl VersionNumber {
     #[frb(sync)]
     pub fn to_string(&self) -> String {}
-}
-
-#[frb(external)]
-impl FirmwareVersion {
-    #[frb(sync)]
-    pub fn version_name(&self) -> String {}
-
-    #[frb(sync)]
-    pub fn check_upgrade_eligibility(
-        &self,
-        _device: &DeviceFirmware,
-    ) -> FirmwareUpgradeEligibility {
-    }
-}
-
-#[frb(external)]
-impl DeviceFirmware {
-    #[frb(sync)]
-    pub fn version_name(&self) -> String {}
 }
 
 #[frb(mirror(Sha256Digest))]

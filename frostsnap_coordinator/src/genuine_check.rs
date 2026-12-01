@@ -31,7 +31,7 @@
 //!
 //! Cosmetic: nothing waits on it and a failed attestation is ignored.
 
-use crate::firmware::DeviceFirmware;
+use crate::firmware::FirmwareVersion;
 use crate::persist::{BincodeWrapper, Persist};
 use bdk_chain::rusqlite_impl;
 use frostsnap_comms::genuine_certificate::{CertificateBody, GenuineError};
@@ -106,10 +106,10 @@ impl GenuineCheck {
     pub fn connected(
         &mut self,
         id: DeviceId,
-        firmware: DeviceFirmware,
+        firmware: FirmwareVersion,
         rng: &mut impl RngCore,
     ) -> Option<genuine_check::CoordinatorMessage> {
-        let firmware_supports_check = firmware.features().genuine_check;
+        let firmware_supports_check = crate::firmware::features(&firmware).genuine_check;
         let request = firmware_supports_check.then(|| {
             let challenge = GenuineChallenge::random(rng);
             match self.attested_digest(id) {
@@ -457,13 +457,13 @@ pub(crate) mod test {
         RsaPrivateKey::new(&mut StdRng::seed_from_u64(3), DS_KEY_SIZE_BITS).unwrap()
     });
 
-    pub(crate) fn supported() -> DeviceFirmware {
-        DeviceFirmware {
+    pub(crate) fn supported() -> FirmwareVersion {
+        FirmwareVersion {
             digest: Sha256Digest([0xab; 32]),
-            version: crate::DeviceVersion::Reported {
+            meta: Some(crate::FirmwareMeta {
                 version: crate::VersionNumber::new(0, 5, 0),
                 environment: crate::Environment::Dev,
-            },
+            }),
         }
     }
 

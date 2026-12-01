@@ -2,12 +2,12 @@
 const USB_VID: u16 = 12346;
 const USB_PID: u16 = 4097;
 
-use crate::firmware::{DeviceFirmware, FirmwareVersion, ValidatedFirmwareBin};
+use crate::firmware::{FirmwareVersion, ValidatedFirmwareBin};
 use crate::PortOpenError;
 use crate::{FramedSerialPort, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
-use frostsnap_comms::DeviceName;
+use frostsnap_comms::{announce, DeviceName};
 use frostsnap_comms::{CommsMisc, ReceiveSerial};
 use frostsnap_comms::{
     CoordinatorSendBody, CoordinatorUpgradeMessage, Destination, DeviceSendBody, Sha256Digest,
@@ -384,10 +384,7 @@ impl UsbSerialManager {
                                         });
                                     }
                                 }
-                                announcement @ (DeviceSendBody::Announce { .. }
-                                | DeviceSendBody::Announce2 { .. }) => {
-                                    let firmware = DeviceFirmware::announced(&announcement)
-                                        .expect("matched an announcement");
+                                DeviceSendBody::Announce(announce::Announce(firmware)) => {
                                     self.handle_announce(
                                         &port_name,
                                         message.from,
@@ -560,7 +557,7 @@ impl UsbSerialManager {
         &mut self,
         port_name: &str,
         from: DeviceId,
-        firmware: DeviceFirmware,
+        firmware: FirmwareVersion,
         device_changes: &mut Vec<DeviceChange>,
     ) {
         // A device announces once per handshake, so this is a new connection even under a known
@@ -582,9 +579,7 @@ impl UsbSerialManager {
         device_changes.push(DeviceChange::Connected {
             id: from,
             firmware,
-            latest_firmware: self
-                .firmware_bin
-                .map(|firmware_bin| firmware_bin.firmware_version()),
+            latest_firmware: self.firmware_bin,
         });
 
         self.outbox_sender
@@ -817,8 +812,8 @@ impl UsbSender {
 pub enum DeviceChange {
     Connected {
         id: DeviceId,
-        firmware: DeviceFirmware,
-        latest_firmware: Option<FirmwareVersion>,
+        firmware: FirmwareVersion,
+        latest_firmware: Option<ValidatedFirmwareBin>,
     },
     NeedsName {
         id: DeviceId,

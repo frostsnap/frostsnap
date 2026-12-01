@@ -2,6 +2,7 @@
 //! downgrade floor devices enforce against them.
 
 use crate::Sha256Digest;
+use alloc::string::String;
 
 #[derive(
     bincode::Encode, bincode::Decode, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash,
@@ -66,26 +67,34 @@ pub enum Environment {
     Dev,
 }
 
-/// How a build is named to a person: in development its version is shared by many builds, so
-/// the name also carries the start of its firmware digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FirmwareLabel {
+/// What a running image reports about itself.
+#[derive(bincode::Encode, bincode::Decode, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareMeta {
     pub version: VersionNumber,
-    pub digest: Sha256Digest,
     pub environment: Environment,
 }
 
-impl core::fmt::Display for FirmwareLabel {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.version)?;
-        if self.environment == Environment::Dev {
-            write!(f, " dev ")?;
-            for byte in &self.digest.0[..4] {
-                write!(f, "{byte:02x}")?;
+impl FirmwareMeta {
+    /// How the build with `digest` is named to a person. In development a version is shared by
+    /// many builds, so the name also carries the start of the digest.
+    pub fn name(&self, digest: Sha256Digest) -> String {
+        match self.environment {
+            Environment::Production => format!("{}", self.version),
+            Environment::Dev => {
+                let [a, b, c, d, ..] = digest.0;
+                format!("{} dev {a:02x}{b:02x}{c:02x}{d:02x}", self.version)
             }
         }
-        Ok(())
     }
+}
+
+/// The firmware a device runs, by the digest of its image and, from 0.5.0 on, what the image
+/// says about itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirmwareVersion {
+    pub digest: Sha256Digest,
+    /// `None` from every firmware before 0.5.0. Says nothing authenticated about age.
+    pub meta: Option<FirmwareMeta>,
 }
 
 #[derive(bincode::Encode, bincode::Decode, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -133,6 +142,20 @@ pub fn upgrade_version_check(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn digest() -> Sha256Digest {
+        Sha256Digest(core::array::from_fn(|i| i as u8))
+    }
+
+    #[test]
+    fn a_dev_build_is_named_with_the_start_of_its_digest() {
+        let meta = |environment| FirmwareMeta {
+            version: VersionNumber::new(0, 5, 0),
+            environment,
+        };
+        assert_eq!(meta(Environment::Production).name(digest()), "0.5.0");
+        assert_eq!(meta(Environment::Dev).name(digest()), "0.5.0 dev 00010203");
+    }
 
     #[test]
     fn the_device_crate_version_parses() {

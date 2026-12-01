@@ -26,8 +26,8 @@ use frostsnap_coordinator::wait_for_single_device::{
     WaitForSingleDevice, WaitForSingleDeviceState,
 };
 use frostsnap_coordinator::{
-    AppMessageBody, DeviceChange, DeviceFirmware, DeviceMode, Sink, UiProtocol, UiStack, UsbSender,
-    UsbSerialManager, ValidatedFirmwareBin, WaitForToUserMessage,
+    AppMessageBody, DeviceChange, DeviceMode, FirmwareVersion, Sink, UiProtocol, UiStack,
+    UsbSender, UsbSerialManager, ValidatedFirmwareBin, WaitForToUserMessage,
 };
 use frostsnap_core::coordinator::restoration::{
     PhysicalBackupPhase, RecoverShare, RestorationState, ToUserRestoration,
@@ -641,7 +641,7 @@ impl FfiCoordinator {
         let ui_protocol = {
             let device_list = self.device_list.lock().unwrap();
 
-            let devices: HashMap<DeviceId, DeviceFirmware> = device_list
+            let devices: HashMap<DeviceId, FirmwareVersion> = device_list
                 .devices()
                 .into_iter()
                 .map(|device| (device.id, device.firmware))
@@ -662,7 +662,7 @@ impl FfiCoordinator {
 
     pub fn upgrade_firmware_version_name(&self) -> Option<String> {
         self.firmware_bin
-            .map(|firmware_bin| firmware_bin.firmware_version().version_name())
+            .map(|firmware_bin| firmware_bin.version_name())
     }
 
     pub(crate) fn start_protocol<P: UiProtocol + Send + 'static>(&self, mut protocol: P) {

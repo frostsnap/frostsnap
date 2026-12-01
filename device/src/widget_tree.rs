@@ -1,10 +1,7 @@
 use alloc::boxed::Box;
 use bitcoin::Address;
 use frost_backup::ShareBackup;
-use frostsnap_comms::{
-    firmware_version::{Environment, FirmwareLabel, VersionNumber},
-    Sha256Digest,
-};
+use frostsnap_comms::{firmware_version::VersionNumber, Sha256Digest};
 use frostsnap_core::{
     device::{restoration::EnterBackupPhase, KeyGenPhase3, SignPhase1},
     schnorr_fun::frost::ShareIndex,
@@ -117,11 +114,11 @@ impl WidgetTree {
         firmware_digest: Sha256Digest,
         version: Option<VersionNumber>,
         size: u32,
-        environment: Environment,
+        dev: bool,
     ) -> Self {
         let target = version.map(|version| UpgradeTarget {
             version: format!("v{version}"),
-            dev: environment == Environment::Dev,
+            dev,
         });
         let widget = Box::new(FirmwareUpgradeConfirm::new(firmware_digest.0, target));
         Self::FirmwareUpgradeConfirm {
@@ -144,7 +141,7 @@ impl WidgetTree {
     pub(crate) fn build_signing_prompt(
         phase: Box<SignPhase1>,
         rand_seed: u32,
-        firmware: FirmwareLabel,
+        firmware_name: &str,
     ) -> Self {
         let sign_task = phase.sign_task();
 
@@ -168,7 +165,7 @@ impl WidgetTree {
                 }
             }
             SignTask::Nostr { .. } => {
-                let mut standby = Standby::new(firmware);
+                let mut standby = Standby::new(firmware_name);
                 standby.set_welcome();
                 Self::Standby(Box::new(standby))
             }

@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::cell::RefCell;
 use esp_storage::FlashStorage;
 use frostsnap_comms::{
-    firmware_version::{Environment, FirmwareLabel},
+    firmware_version::{FirmwareMeta, FirmwareVersion},
     genuine_certificate, Downstream, Sha256Digest, Upstream,
 };
 use frostsnap_core::device::DevicePrf;
@@ -38,10 +38,7 @@ pub struct Resources<'a> {
     /// OTA partitions for firmware updates
     pub ota: OtaPartitions<'a>,
 
-    /// Body digest of the running firmware
-    pub active_firmware_digest: Sha256Digest,
-
-    pub environment: Environment,
+    pub firmware: FirmwareVersion,
 
     /// User interface. Boxed because it's ~2.3KB — by far the largest field —
     /// and keeping it inline makes `Box::new(Self { .. })` in the init fns
@@ -132,16 +129,14 @@ impl<'a> Resources<'a> {
         );
 
         let active_firmware_digest = Self::active_firmware_digest(&mut crypto, &partitions.ota);
-        let environment = genuine_certificate::device_environment(crypto.certificate().as_ref());
-        let ui = Box::new(FrostyUi::new(
-            display,
-            touch_receiver,
-            FirmwareLabel {
+        let firmware = FirmwareVersion {
+            digest: active_firmware_digest,
+            meta: Some(FirmwareMeta {
                 version: crate::firmware_version(),
-                digest: active_firmware_digest,
-                environment,
-            },
-        ));
+                environment: genuine_certificate::device_environment(crypto.certificate().as_ref()),
+            }),
+        };
+        let ui = Box::new(FrostyUi::new(display, touch_receiver, firmware));
 
         // Create serial interfaces
         let (upstream_serial, downstream_serial) =
@@ -152,8 +147,7 @@ impl<'a> Resources<'a> {
             crypto,
             nvs: partitions.nvs,
             ota: partitions.ota,
-            active_firmware_digest,
-            environment,
+            firmware,
             ui,
             upstream_serial,
             downstream_serial,
@@ -210,16 +204,14 @@ impl<'a> Resources<'a> {
         );
 
         let active_firmware_digest = Self::active_firmware_digest(&mut crypto, &partitions.ota);
-        let environment = genuine_certificate::device_environment(crypto.certificate().as_ref());
-        let ui = Box::new(FrostyUi::new(
-            display,
-            touch_receiver,
-            FirmwareLabel {
+        let firmware = FirmwareVersion {
+            digest: active_firmware_digest,
+            meta: Some(FirmwareMeta {
                 version: crate::firmware_version(),
-                digest: active_firmware_digest,
-                environment,
-            },
-        ));
+                environment: genuine_certificate::device_environment(crypto.certificate().as_ref()),
+            }),
+        };
+        let ui = Box::new(FrostyUi::new(display, touch_receiver, firmware));
 
         // Create serial interfaces
         let (upstream_serial, downstream_serial) =
@@ -230,8 +222,7 @@ impl<'a> Resources<'a> {
             crypto,
             nvs: partitions.nvs,
             ota: partitions.ota,
-            active_firmware_digest,
-            environment,
+            firmware,
             ui,
             upstream_serial,
             downstream_serial,

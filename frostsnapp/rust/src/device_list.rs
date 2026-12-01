@@ -99,7 +99,10 @@ impl DeviceList {
                     id,
                     api::ConnectedDevice {
                         genuine: api::GenuineStatus::Unverified {
-                            firmware_supports_check: firmware.features().genuine_check,
+                            firmware_supports_check: frostsnap_coordinator::firmware::features(
+                                &firmware,
+                            )
+                            .genuine_check,
                         },
                         firmware,
                         latest_firmware,
@@ -237,7 +240,7 @@ mod test {
         genuine_certificate::{CaseColor, CertificateBody, DsPublicKeyDer},
         Sha256Digest,
     };
-    use frostsnap_coordinator::{DeviceFirmware, DeviceVersion};
+    use frostsnap_coordinator::FirmwareVersion;
 
     const A: DeviceId = DeviceId([2; 33]);
 
@@ -256,9 +259,9 @@ mod test {
     fn connect(list: &mut DeviceList, name: &str) {
         list.consume_manager_event(DeviceChange::Connected {
             id: A,
-            firmware: DeviceFirmware {
+            firmware: FirmwareVersion {
                 digest: Sha256Digest([0xab; 32]),
-                version: DeviceVersion::Unreported,
+                meta: None,
             },
             latest_firmware: None,
         });
@@ -327,9 +330,9 @@ mod test {
         let mut list = DeviceList::default();
         list.consume_manager_event(DeviceChange::Connected {
             id: A,
-            firmware: DeviceFirmware {
+            firmware: FirmwareVersion {
                 digest: Sha256Digest([0xab; 32]),
-                version: DeviceVersion::Unreported,
+                meta: None,
             },
             latest_firmware: None,
         });

@@ -1,7 +1,10 @@
 use crate::DISPLAY_REFRESH_MS;
-use alloc::{boxed::Box, string::ToString};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+};
 use embedded_graphics::prelude::*;
-use frostsnap_comms::firmware_version::FirmwareLabel;
+use frostsnap_comms::firmware_version::{Environment, FirmwareVersion};
 use frostsnap_cst816s::interrupt::TouchReceiver;
 use frostsnap_widgets::palette::PALETTE;
 use frostsnap_widgets::{
@@ -44,7 +47,8 @@ pub struct FrostyUi<'a> {
     pub busy_task: Option<BusyTask>,
     pub current_widget_index: usize,
     default_workflow: Option<Workflow>,
-    firmware: FirmwareLabel,
+    firmware: FirmwareVersion,
+    firmware_name: String,
 }
 
 impl<'a> FrostyUi<'a> {
@@ -55,13 +59,19 @@ impl<'a> FrostyUi<'a> {
     pub fn new(
         display: DeviceDisplay<'a>,
         touch_receiver: TouchReceiver,
-        firmware: FirmwareLabel,
+        firmware: FirmwareVersion,
     ) -> Self {
         use embedded_graphics::geometry::Size;
         use frostsnap_widgets::debug::EnabledDebug;
 
-        let root_widget =
-            RootWidget::new(WidgetTree::Standby(Box::new(Standby::new(firmware))), 200);
+        let firmware_name = firmware
+            .meta
+            .map(|meta| meta.name(firmware.digest))
+            .unwrap_or_default();
+        let root_widget = RootWidget::new(
+            WidgetTree::Standby(Box::new(Standby::new(&firmware_name))),
+            200,
+        );
         let debug_config = EnabledDebug {
             logs: cfg!(feature = "debug_log"),
             memory: cfg!(feature = "debug_mem"),
@@ -82,6 +92,7 @@ impl<'a> FrostyUi<'a> {
             busy_task: Default::default(),
             default_workflow: None,
             firmware,
+            firmware_name,
         }
     }
 }
@@ -181,9 +192,9 @@ impl<'a> UserInteraction for FrostyUi<'a> {
 
         // Convert workflow to widget tree
         let new_page = match workflow {
-            Workflow::Startup => WidgetTree::Standby(Box::new(Standby::new(self.firmware))),
+            Workflow::Startup => WidgetTree::Standby(Box::new(Standby::new(&self.firmware_name))),
             Workflow::None => {
-                let mut standby = Standby::new(self.firmware);
+                let mut standby = Standby::new(&self.firmware_name);
                 standby.set_welcome();
                 WidgetTree::Standby(Box::new(standby))
             }
@@ -191,14 +202,14 @@ impl<'a> UserInteraction for FrostyUi<'a> {
                 device_name,
                 held_share,
             } => {
-                let mut standby = Standby::new(self.firmware);
+                let mut standby = Standby::new(&self.firmware_name);
                 standby.set_key(device_name.to_string(), held_share);
                 WidgetTree::Standby(Box::new(standby))
             }
             Workflow::UserPrompt(prompt) => match prompt {
                 Prompt::KeyGen { phase } => WidgetTree::build_keygen_check(phase),
                 Prompt::Signing { phase, rand_seed } => {
-                    WidgetTree::build_signing_prompt(phase, rand_seed, self.firmware)
+                    WidgetTree::build_signing_prompt(phase, rand_seed, &self.firmware_name)
                 }
                 Prompt::ConfirmFirmwareUpgrade {
                     firmware_digest,
@@ -208,7 +219,7 @@ impl<'a> UserInteraction for FrostyUi<'a> {
                     firmware_digest,
                     version,
                     size,
-                    self.firmware.environment,
+                    self.firmware.meta.map(|meta| meta.environment) == Some(Environment::Dev),
                 ),
                 Prompt::EraseDevice => WidgetTree::build_erase_device(),
             },

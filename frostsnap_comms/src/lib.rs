@@ -5,6 +5,7 @@ extern crate std;
 
 #[macro_use]
 extern crate alloc;
+pub mod announce;
 pub mod factory;
 pub mod firmware_reader;
 pub mod firmware_version;
@@ -470,9 +471,7 @@ pub enum DeviceSendBody {
     Debug {
         message: String,
     },
-    Announce {
-        firmware_digest: Sha256Digest,
-    },
+    Announce(announce::Announce),
     SetName {
         name: DeviceName,
     },
@@ -485,12 +484,6 @@ pub enum DeviceSendBody {
         certificate: Box<Certificate>,
     },
     GenuineCheck(genuine_check::DeviceMessage),
-    /// [`Self::Announce`] plus the version the running image embeds.
-    Announce2 {
-        firmware_digest: Sha256Digest,
-        version: firmware_version::VersionNumber,
-        environment: firmware_version::Environment,
-    },
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -567,7 +560,10 @@ impl WireDeviceSendBody {
             }
             WireDeviceSendBody::Debug { message } => DeviceSendBody::Debug { message },
             WireDeviceSendBody::Announce { firmware_digest } => {
-                DeviceSendBody::Announce { firmware_digest }
+                DeviceSendBody::Announce(announce::Announce(firmware_version::FirmwareVersion {
+                    digest: firmware_digest,
+                    meta: None,
+                }))
             }
             WireDeviceSendBody::SetName { name } => DeviceSendBody::SetName { name },
             WireDeviceSendBody::DisconnectDownstream => DeviceSendBody::DisconnectDownstream,

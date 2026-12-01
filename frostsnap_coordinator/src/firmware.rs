@@ -1,133 +1,66 @@
-use frostsnap_comms::{DeviceSendBody, Sha256Digest, FIRMWARE_UPGRADE_CHUNK_LEN};
+use frostsnap_comms::{announce, DeviceSendBody, Sha256Digest, FIRMWARE_UPGRADE_CHUNK_LEN};
 use frostsnap_macros::hex;
 
 pub use frostsnap_comms::firmware_version::{
-    Environment, FirmwareFeatures, FirmwareLabel, VersionNumber, EARLIEST_ACCEPTABLE,
+    Environment, FirmwareFeatures, FirmwareMeta, FirmwareVersion, VersionNumber,
+    EARLIEST_ACCEPTABLE,
 };
 
-/// A firmware image the coordinator holds, identified by the version embedded in it and, through
-/// its environment, by the key that signed it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FirmwareVersion {
-    pub digest: Sha256Digest,
-    pub version: VersionNumber,
-    pub environment: Environment,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceVersion {
-    /// Announced with `Announce2`.
-    Reported {
-        version: VersionNumber,
-        environment: Environment,
-    },
-    /// Announced with `Announce`, as every firmware before 0.5.0 does. Says
-    /// nothing authenticated about age.
-    Unreported,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceFirmware {
-    pub digest: Sha256Digest,
-    pub version: DeviceVersion,
-}
-
-impl FirmwareVersion {
-    pub fn version_name(&self) -> String {
-        let label = FirmwareLabel {
-            version: self.version,
-            digest: self.digest,
-            environment: self.environment,
-        };
-        format!("v{label}")
-    }
-
-    /// A device boots only images signed for its own environment, so the app doesn't offer it any
-    /// other. Dev builds share a version, so only production ones are ordered by it.
-    pub fn check_upgrade_eligibility(&self, device: &DeviceFirmware) -> FirmwareUpgradeEligibility {
-        use Environment::*;
-        use FirmwareUpgradeEligibility::*;
-
-        if device.digest == self.digest {
-            return UpToDate;
-        }
-
-        let DeviceVersion::Reported {
-            version: device_version,
-            environment: device_environment,
-        } = device.version
-        else {
-            return CanUpgrade;
-        };
-
-        match (self.environment, device_environment) {
-            (Production, Production) if self.version >= device_version => CanUpgrade,
-            (Production, Production) => CannotUpgrade {
-                reason: "Device firmware is newer than this app's. Upgrade the app.".to_string(),
-            },
-            (Dev, Dev) => CanUpgrade,
-            (Dev, Production) => CannotUpgrade {
-                reason: "This is a development app. It can't upgrade a production device."
-                    .to_string(),
-            },
-            (Production, Dev) => CannotUpgrade {
-                reason: "This is a development device. A release app can't upgrade it.".to_string(),
-            },
-        }
+/// The firmware a device announces, or `None` if `body` isn't an announcement.
+pub fn announced(body: &DeviceSendBody) -> Option<FirmwareVersion> {
+    match body {
+        DeviceSendBody::Announce(announce::Announce(firmware)) => Some(*firmware),
+        _ => None,
     }
 }
 
-impl DeviceFirmware {
-    /// The firmware a device announces, or `None` if `body` isn't an announcement.
-    pub fn announced(body: &DeviceSendBody) -> Option<Self> {
-        match *body {
-            DeviceSendBody::Announce { firmware_digest } => Some(Self {
-                digest: firmware_digest,
-                version: DeviceVersion::Unreported,
-            }),
-            DeviceSendBody::Announce2 {
-                firmware_digest,
-                version,
-                environment,
-            } => Some(Self {
-                digest: firmware_digest,
-                version: DeviceVersion::Reported {
-                    version,
-                    environment,
-                },
-            }),
-            _ => None,
-        }
+pub fn features(firmware: &FirmwareVersion) -> FirmwareFeatures {
+    match firmware.meta {
+        Some(meta) => meta.version.features(),
+        None => shipped_release(&firmware.digest)
+            .unwrap_or(LATEST_SHIPPED_RELEASE)
+            .features(),
+    }
+}
+
+pub fn version_name(firmware: &FirmwareVersion) -> String {
+    match (firmware.meta, shipped_release(&firmware.digest)) {
+        (Some(meta), _) => format!("v{}", meta.name(firmware.digest)),
+        (None, Some(release)) => format!("v{release}"),
+        (None, None) => "older than v0.5.0".to_string(),
+    }
+}
+
+/// A device boots only images signed for its own environment, so the app doesn't offer it any
+/// other. Dev builds share a version, so only production ones are ordered by it.
+fn upgrade_eligibility(
+    app_digest: Sha256Digest,
+    app: FirmwareMeta,
+    device: &FirmwareVersion,
+) -> FirmwareUpgradeEligibility {
+    use Environment::*;
+    use FirmwareUpgradeEligibility::*;
+
+    if device.digest == app_digest {
+        return UpToDate;
     }
 
-    pub fn features(&self) -> FirmwareFeatures {
-        match self.version {
-            DeviceVersion::Reported { version, .. } => version.features(),
-            DeviceVersion::Unreported => shipped_release(&self.digest)
-                .unwrap_or(LATEST_SHIPPED_RELEASE)
-                .features(),
-        }
-    }
+    let Some(device) = device.meta else {
+        return CanUpgrade;
+    };
 
-    pub fn version_name(&self) -> String {
-        match (self.version, shipped_release(&self.digest)) {
-            (
-                DeviceVersion::Reported {
-                    version,
-                    environment,
-                },
-                _,
-            ) => {
-                let label = FirmwareLabel {
-                    version,
-                    digest: self.digest,
-                    environment,
-                };
-                format!("v{label}")
-            }
-            (_, Some(release)) => format!("v{release}"),
-            (DeviceVersion::Unreported, None) => "older than v0.5.0".to_string(),
-        }
+    match (app.environment, device.environment) {
+        (Production, Production) if app.version >= device.version => CanUpgrade,
+        (Production, Production) => CannotUpgrade {
+            reason: "Device firmware is newer than this app's. Upgrade the app.".to_string(),
+        },
+        (Dev, Dev) => CanUpgrade,
+        (Dev, Production) => CannotUpgrade {
+            reason: "This is a development app. It can't upgrade a production device.".to_string(),
+        },
+        (Production, Dev) => CannotUpgrade {
+            reason: "This is a development device. A release app can't upgrade it.".to_string(),
+        },
     }
 }
 
@@ -299,7 +232,8 @@ impl std::error::Error for FirmwareValidationError {}
 pub struct ValidatedFirmwareBin {
     firmware: FirmwareBin,
     digest_with_signature: Sha256Digest,
-    firmware_version: FirmwareVersion,
+    digest: Sha256Digest,
+    meta: FirmwareMeta,
     firmware_size: u32,
     total_size: u32,
 }
@@ -341,27 +275,36 @@ impl ValidatedFirmwareBin {
             _ => Environment::Dev,
         };
 
-        let firmware_version = FirmwareVersion {
-            digest: firmware_only_digest,
-            version,
-            environment,
-        };
-
         Ok(Self {
             firmware,
             digest_with_signature,
-            firmware_version,
+            digest: firmware_only_digest,
+            meta: FirmwareMeta {
+                version,
+                environment,
+            },
             firmware_size,
             total_size,
         })
     }
 
-    pub fn firmware_version(&self) -> FirmwareVersion {
-        self.firmware_version
+    pub fn meta(&self) -> FirmwareMeta {
+        self.meta
     }
 
     pub fn digest(&self) -> Sha256Digest {
-        self.firmware_version.digest
+        self.digest
+    }
+
+    pub fn version_name(&self) -> String {
+        format!("v{}", self.meta.name(self.digest))
+    }
+
+    pub fn check_upgrade_eligibility(
+        &self,
+        device: &FirmwareVersion,
+    ) -> FirmwareUpgradeEligibility {
+        upgrade_eligibility(self.digest, self.meta, device)
     }
 
     pub fn digest_with_signature(&self) -> Sha256Digest {
@@ -391,10 +334,6 @@ impl ValidatedFirmwareBin {
     pub fn is_signed(&self) -> bool {
         self.firmware_size < self.total_size
     }
-
-    pub fn version(&self) -> VersionNumber {
-        self.firmware_version.version
-    }
 }
 
 #[cfg(test)]
@@ -403,29 +342,25 @@ mod test {
 
     const DEVICE_DIGEST: Sha256Digest = Sha256Digest([2; 32]);
 
-    fn unreported(digest: Sha256Digest) -> DeviceFirmware {
-        DeviceFirmware {
-            digest,
-            version: DeviceVersion::Unreported,
-        }
+    fn unreported(digest: Sha256Digest) -> FirmwareVersion {
+        FirmwareVersion { digest, meta: None }
     }
 
     #[test]
     fn a_production_device_newer_than_the_app_is_not_downgraded() {
-        let app = FirmwareVersion {
-            digest: Sha256Digest([1; 32]),
+        let app = FirmwareMeta {
             version: VersionNumber::new(0, 5, 0),
             environment: Environment::Production,
         };
-        let device = DeviceFirmware {
+        let device = FirmwareVersion {
             digest: DEVICE_DIGEST,
-            version: DeviceVersion::Reported {
+            meta: Some(FirmwareMeta {
                 version: VersionNumber::new(0, 6, 0),
                 environment: Environment::Production,
-            },
+            }),
         };
         assert!(matches!(
-            app.check_upgrade_eligibility(&device),
+            upgrade_eligibility(Sha256Digest([1; 32]), app, &device),
             FirmwareUpgradeEligibility::CannotUpgrade { .. }
         ));
     }
@@ -433,10 +368,10 @@ mod test {
     #[test]
     fn unknown_unreported_firmware_gets_the_latest_shipped_features() {
         let firmware = unreported(DEVICE_DIGEST);
-        assert_eq!(firmware.version_name(), "older than v0.5.0");
-        assert_eq!(firmware.features(), VersionNumber::new(0, 4, 0).features());
+        assert_eq!(version_name(&firmware), "older than v0.5.0");
+        assert_eq!(features(&firmware), VersionNumber::new(0, 4, 0).features());
         assert!(
-            !firmware.features().genuine_check && !firmware.features().upgrade_names_version,
+            !features(&firmware).genuine_check && !features(&firmware).upgrade_names_version,
             "a feature added after v0.4.0 stays off for a device that doesn't report"
         );
     }
