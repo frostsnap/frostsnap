@@ -245,6 +245,7 @@ async fn spawn_signing_peers(
         .unwrap();
     let mut warmup_seen = BTreeSet::new();
     let mut sender_ack = false;
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     while warmup_seen.len() < n || !sender_ack {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, event_rx.recv())
@@ -537,7 +538,7 @@ async fn settling_timer_emits_pending_below_threshold_then_confirms_at_threshold
 async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
     // Use a generous window and a second reference request so timer-reset ordering relies on
     // sequential processing barriers rather than tight wall-clock sleeps.
-    const SETTLING_WINDOW: Duration = Duration::from_secs(2);
+    const SETTLING_WINDOW: Duration = Duration::from_secs(5);
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let (mut run, key_context, init_data, access_structure_ref) =
@@ -689,7 +690,7 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
     // emit RoundPending for the reference request before emitting RoundConfirmed for the target request.
     let mut ref_pending_seen = BTreeSet::new();
     let mut confirmed_by_peer = BTreeMap::new();
-    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + SETTLING_WINDOW + EVENT_TIMEOUT;
     while ref_pending_seen.len() < 3 || confirmed_by_peer.len() < 3 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
@@ -752,7 +753,7 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
 
 #[tokio::test]
 async fn non_requester_cancel_is_rejected_and_requester_cancel_stops_the_round() {
-    const SETTLING_WINDOW: Duration = Duration::from_millis(1500);
+    const SETTLING_WINDOW: Duration = Duration::from_secs(5);
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let (mut run, key_context, init_data, access_structure_ref) =
@@ -898,7 +899,7 @@ async fn non_requester_cancel_is_rejected_and_requester_cancel_stops_the_round()
 
     let mut second_offer_seen = BTreeSet::new();
     let mut second_pending_seen = BTreeSet::new();
-    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + SETTLING_WINDOW + EVENT_TIMEOUT;
     while second_offer_seen.len() < 2 || second_pending_seen.len() < 2 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
@@ -1080,6 +1081,7 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
 
     let mut saw_b_request = false;
     let mut saw_a_barrier = false;
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     while !(saw_b_request && saw_a_barrier) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
@@ -1131,6 +1133,7 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
         )
         .await
         .unwrap();
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
@@ -1138,8 +1141,8 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
             .expect("timed out waiting for wrong-purpose rejection")
             .expect("channel event stream closed");
         if idx == 0 {
-            if let ChannelEvent::Signing { event, .. } = event {
-                match event {
+            match event {
+                ChannelEvent::Signing { event, .. } => match event {
                     SigningEvent::Rejected {
                         event_id, reason, ..
                     } => {
@@ -1150,7 +1153,13 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
                     other => {
                         panic!("wallet A received unexpected signing event before wrong-purpose rejection: {other:?}");
                     }
+                },
+                ChannelEvent::Error { reason, .. } => {
+                    panic!(
+                        "wallet A emitted unexpected error before wrong-purpose rejection: {reason}"
+                    );
                 }
+                _ => {}
             }
         }
     }
@@ -1213,6 +1222,7 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
     }
 
     let mut seen_errors = BTreeMap::new();
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     while seen_errors.len() < expected_error_ids.len() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
@@ -1277,6 +1287,7 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
 
     let mut saw_req = false;
     let mut saw_offer = false;
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     while !(saw_req && saw_offer) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
@@ -1284,8 +1295,8 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
             .expect("timed out waiting for valid Request and Offer")
             .expect("channel event stream closed");
         if idx == 0 {
-            if let ChannelEvent::Signing { event, .. } = event {
-                match event {
+            match event {
+                ChannelEvent::Signing { event, .. } => match event {
                     SigningEvent::Request { event_id, .. } if event_id == req_id => saw_req = true,
                     SigningEvent::Offer { event_id, .. } if event_id == offer_id => {
                         saw_offer = true;
@@ -1293,7 +1304,13 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
                     other => {
                         panic!("wallet A received unexpected signing event while waiting for Request and Offer: {other:?}");
                     }
+                },
+                ChannelEvent::Error { reason, .. } => {
+                    panic!(
+                        "wallet A emitted unexpected error while waiting for Request and Offer: {reason}"
+                    );
                 }
+                _ => {}
             }
         }
     }
@@ -1323,12 +1340,73 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
             .unwrap();
     }
 
+    // Send a wallet A chat barrier through raw_sender and wait for it before sending the colliding
+    // Offer so wallet A processes both queued replays instead of breaking early on a biased command.
+    let replay_barrier_inner = EventBuilder::new(Kind::ChannelMessage, "wallet-a-replay-barrier")
+        .build(keys_a1.public_key())
+        .sign_with_keys(&keys_a1)
+        .unwrap();
+    let replay_barrier_id = EventId::from(replay_barrier_inner.id);
+    raw_sender
+        .send_event(&wrap_inner_event(&channel_keys_a, &replay_barrier_inner))
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for wallet A replay barrier")
+            .expect("channel event stream closed");
+        if idx != 0 {
+            continue;
+        }
+        match event {
+            ChannelEvent::ChatMessage {
+                message_id,
+                content,
+                ..
+            } if message_id == replay_barrier_id => {
+                assert_eq!(content, "wallet-a-replay-barrier");
+                break;
+            }
+            ChannelEvent::ChatMessage { content, .. } => {
+                panic!("wallet A decrypted unexpected chat during replay check: {content}");
+            }
+            ChannelEvent::Error { reason, .. } => {
+                panic!("wallet A emitted unexpected error during replay check: {reason}");
+            }
+            ChannelEvent::Signing { event, .. } => match event {
+                SigningEvent::Request { event_id, .. } if event_id == b_request_id => {
+                    panic!("wallet B request leaked into wallet A");
+                }
+                SigningEvent::Request { event_id, .. } if event_id == req_id => {
+                    panic!("replayed Request bypassed inner-event deduplication");
+                }
+                SigningEvent::Offer { event_id, .. } if event_id == offer_id => {
+                    panic!("replayed Offer bypassed inner-event deduplication");
+                }
+                SigningEvent::RoundPending {
+                    request_id: rid, ..
+                } if rid == req_id => {}
+                other => {
+                    panic!(
+                        "wallet A received unexpected signing event during replay check: {other:?}"
+                    );
+                }
+            },
+            _ => {}
+        }
+    }
+
     // Peer 1 now sends a distinct Offer claiming Peer 0's already-offered share index 1.
     let colliding_offer_id = handle_a
         .send_sign_offer(&keys_a1, req_id, vec![offer_a0.participant_binonces])
         .await
         .unwrap();
 
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
@@ -1338,8 +1416,8 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
         if idx != 0 {
             continue;
         }
-        if let ChannelEvent::Signing { event, .. } = event {
-            match event {
+        match event {
+            ChannelEvent::Signing { event, .. } => match event {
                 SigningEvent::Request { event_id, .. } if event_id == b_request_id => {
                     panic!("wallet B request leaked into wallet A");
                 }
@@ -1366,10 +1444,14 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
                 }
                 other => {
                     panic!(
-                        "wallet A received unexpected signing event during replay check: {other:?}"
+                        "wallet A received unexpected signing event during colliding-offer check: {other:?}"
                     );
                 }
+            },
+            ChannelEvent::Error { reason, .. } => {
+                panic!("wallet A emitted unexpected error during colliding-offer check: {reason}");
             }
+            _ => {}
         }
     }
 }
