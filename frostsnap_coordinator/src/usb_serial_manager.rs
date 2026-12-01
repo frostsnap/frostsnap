@@ -520,6 +520,31 @@ impl UsbSerialManager {
                             "decoded message"
                         );
 
+                        // A frame is only believed from a device announced on the port it arrived
+                        // on, or one device could answer for another and a signer the app
+                        // refused could name itself. An announcement starts a connection, and
+                        // Debug only reaches the log, so those two are taken from anyone.
+                        let speaks_for_itself = self
+                            .device_ports
+                            .get(&message.from)
+                            .is_some_and(|device_port| device_port.port == port_name);
+                        let from_anyone = matches!(
+                            decoded,
+                            DeviceSendBody::Announce { .. }
+                                | DeviceSendBody::AnnounceSigner(_)
+                                | DeviceSendBody::Debug { .. }
+                        );
+                        if !speaks_for_itself && !from_anyone {
+                            event!(
+                                Level::WARN,
+                                from = message.from.to_string(),
+                                port = port_name,
+                                gist = decoded.gist(),
+                                "dropping a message from a device not announced on this port"
+                            );
+                            return;
+                        }
+
                         match decoded {
                             DeviceSendBody::NeedName => {
                                 if let Some(device_port) = self.device_ports.get(&message.from) {

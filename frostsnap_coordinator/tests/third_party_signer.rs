@@ -5,8 +5,8 @@ use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
     SignerAnnouncement, SignerProtocolVersion, SIGNER_PROTOCOL_V1,
 };
 use frostsnap_coordinator::frostsnap_comms::{
-    genuine_check, CoordinatorSendBody, CoordinatorSendMessage, DeviceName, DeviceSendBody,
-    GenuineChallenge, Sha256Digest,
+    genuine_check, CommsMisc, CoordinatorSendBody, CoordinatorSendMessage, DeviceName,
+    DeviceSendBody, GenuineChallenge, Sha256Digest,
 };
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
 use frostsnap_coordinator::frostsnap_core::DeviceId;
@@ -380,6 +380,40 @@ fn a_signer_port_cant_announce_frostsnap_firmware() {
     assert!(connected(&changes, id).is_none(), "{changes:?}");
     assert_eq!(acks(&ports, "signer"), 0);
     assert_eq!(manager.identity_for_device(id), None);
+}
+
+fn app_messages_from(changes: &[DeviceChange], device: DeviceId) -> usize {
+    changes
+        .iter()
+        .filter(|c| matches!(c, DeviceChange::AppMessage(message) if message.from == device))
+        .count()
+}
+
+/// A frame's `from` is only believed on the port its device announced on, or one device could
+/// answer a protocol for another.
+#[test]
+fn a_device_can_only_speak_for_itself_on_its_own_port() {
+    let ports = FakePorts::default();
+    let (device, signer_id) = (new_id(), new_id());
+    ports.plug(frostsnap_port("frostsnap"), vec![frostsnap(device)]);
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(signer_id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    let recorded = || DeviceSendBody::Misc(CommsMisc::BackupRecorded);
+    ports.say("signer", device, recorded());
+    ports.say("signer", device, DeviceSendBody::SetName { name: bob() });
+    ports.say("signer", device, DeviceSendBody::NeedName);
+    let changes = poll(&mut manager);
+    assert_eq!(app_messages_from(&changes, device), 0, "{changes:?}");
+    assert!(!name_change(&changes, device));
+    assert!(!needs_name(&changes, device));
+
+    ports.say("frostsnap", device, recorded());
+    assert_eq!(app_messages_from(&poll(&mut manager), device), 1);
 }
 
 fn disconnected(changes: &[DeviceChange], device: DeviceId) -> bool {
