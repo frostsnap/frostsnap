@@ -133,6 +133,7 @@ class SettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final walletCtx = WalletContext.of(context);
     final logCtx = FrostsnapContext.of(context);
+    final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(title: Text('Settings')),
@@ -184,7 +185,9 @@ class SettingsPage extends StatelessWidget {
                   SettingsItem(
                     title: Text(
                       "Delete wallet",
-                      style: TextStyle(color: Colors.redAccent),
+                      style: TextStyle(
+                        color: legibleAccent(theme, Colors.redAccent),
+                      ),
                     ),
                     icon: Icons.delete_forever,
                     bodyBuilder: (context) {
@@ -334,7 +337,9 @@ class SettingsPage extends StatelessWidget {
                 SettingsItem(
                   title: Text(
                     "Erase multiple devices",
-                    style: TextStyle(color: Colors.redAccent),
+                    style: TextStyle(
+                      color: legibleAccent(theme, Colors.redAccent),
+                    ),
                   ),
                   icon: Icons.delete_sweep,
                   builder: (context, title, icon) {
@@ -353,7 +358,10 @@ class SettingsPage extends StatelessWidget {
                           contentPadding: const EdgeInsets.symmetric(
                             horizontal: 16,
                           ),
-                          leading: Icon(icon, color: Colors.redAccent),
+                          leading: Icon(
+                            icon,
+                            color: legibleAccent(theme, Colors.redAccent),
+                          ),
                           title: title,
                           onTap: () async {
                             await _showEraseAllDialog(context);
@@ -745,6 +753,8 @@ class _ExportDescriptorPageState extends State<ExportDescriptorPage>
                     constraints: BoxConstraints(maxWidth: 300),
                     padding: EdgeInsets.all(16.0),
                     decoration: BoxDecoration(
+                      // White in either appearance: QR codes scan most
+                      // reliably dark-on-light.
                       color: Colors.white,
                       borderRadius: BorderRadius.circular(8.0),
                       boxShadow: const [

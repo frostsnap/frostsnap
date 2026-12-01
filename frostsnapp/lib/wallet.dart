@@ -1287,9 +1287,10 @@ class BackupWarningBanner extends StatelessWidget {
             final hasFunds =
                 (txState?.balance ?? 0) > 0 ||
                 (txState?.untrustedPendingBalance ?? 0) > 0;
+            final theme = Theme.of(context);
             final color = hasFunds
-                ? Theme.of(context).colorScheme.error
-                : cautionColor;
+                ? theme.colorScheme.error
+                : legibleAccent(theme, cautionColor);
 
             if (shrink) {
               return Padding(

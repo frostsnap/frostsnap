@@ -92,7 +92,10 @@ class _StrandedCoinsBannerState extends State<StrandedCoinsBanner> {
                       ),
                     ),
                   ),
-                  leading: Icon(Icons.merge_rounded, color: cautionColor),
+                  leading: Icon(
+                    Icons.merge_rounded,
+                    color: legibleAccent(Theme.of(context), cautionColor),
+                  ),
                   trailing: Icon(Icons.chevron_right),
                   title: Text(
                     count == 1
