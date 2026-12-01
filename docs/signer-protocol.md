@@ -472,7 +472,32 @@ In particular:
 
 A signer with no way to show its user these things can't meet this protocol.
 
-## 7. Relation to BIP 445 and the ChillDKG draft
+## 7. The coordinator's duty: randomize every signing session
+
+A signer chooses its own nonces, and the app can't check that they are honestly random. A
+malicious or buggy signer could leak its key share through the nonces in its signatures, the
+attack known as [Dark Skippy](https://darkskippy.com/). To close that channel, the coordinator
+adds its own randomness to every signature:
+
+- A coordinator MUST start every signing session as a randomized session: it adds a fresh random
+  point to the aggregate binonce, and the matching scalar to the final signature. The Frostsnap
+  app does this with `schnorr_fun`'s `Frost::randomized_coordinator_sign_session`
+  (`frostsnap_core/src/coordinator.rs`, `SignSessionProgress::new`).
+- The nonce in every published signature is then uniformly random, whatever nonces the signers
+  chose. A signer can't steer it, so nothing about its share reaches the blockchain this way.
+- This matters more with signers from several makers: a user shouldn't have to trust each
+  maker's nonce generation. Any app that coordinates signing with signers that speak this
+  protocol MUST do the same.
+
+What this doesn't cover:
+
+- The randomization assumes an honest coordinator. A coordinator that skips it, or a compromised
+  computer running the app, can still receive a leak.
+- A signer can still send data to the app directly: its nonce commitments, `Debug` text and other
+  free-form fields. That only helps an attacker who also controls the app's computer, but a signer
+  that leaks this way is still not one to trust.
+
+## 8. Relation to BIP 445 and the ChillDKG draft
 
 What Frostsnap uses, from `schnorr_fun` 0.13:
 
