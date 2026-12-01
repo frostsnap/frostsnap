@@ -11,6 +11,7 @@ pub mod firmware_version;
 pub mod fixed_string;
 pub mod genuine_certificate;
 pub mod genuine_check;
+pub mod signer_protocol;
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -477,6 +478,9 @@ pub enum DeviceSendBody {
         certificate: Box<Certificate>,
     },
     GenuineCheck(genuine_check::DeviceMessage),
+    /// A third-party signer's announcement, in place of `Announce`. Last, so the variants before
+    /// it keep their bincode indices and older apps fail to decode it rather than misread it.
+    AnnounceSigner(signer_protocol::SignerAnnouncement),
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -581,6 +585,13 @@ impl Gist for DeviceSendBody {
                     attested.certificate().unverified_raw_serial()
                 )
             }
+            DeviceSendBody::AnnounceSigner(announcement) => format!(
+                "AnnounceSigner({} {:?} {:?} {:?})",
+                announcement.protocol,
+                announcement.maker,
+                announcement.model,
+                announcement.software_version
+            ),
             _ => format!("{self:?}"),
         }
     }

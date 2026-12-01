@@ -431,6 +431,14 @@ impl UsbSerialManager {
                                         message: genuine,
                                     })
                                 }
+                                DeviceSendBody::AnnounceSigner(_) => {
+                                    // Not acked, so the signer stays out, as with an older app.
+                                    event!(
+                                        Level::WARN,
+                                        from = message.from.to_string(),
+                                        "ignoring a third-party signer: not supported yet"
+                                    );
+                                }
                             }
                         }
                     }
