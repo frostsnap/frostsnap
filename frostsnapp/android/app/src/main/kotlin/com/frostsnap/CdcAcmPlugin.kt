@@ -37,6 +37,9 @@ class CdcAcmPlugin : FlutterPlugin, MethodCallHandler {
     private var systemEventsChannel: EventChannel? = null
     private var systemEventsSink: EventChannel.EventSink? = null
     private var usbAttachDetachReceiver: BroadcastReceiver? = null
+    // Results for "requestPermission" calls waiting on the user, keyed by device id
+    private val pendingPermissionResults = ConcurrentHashMap<String, MethodChannel.Result>()
+    private var usbPermissionReceiver: BroadcastReceiver? = null
     private val mainThreadHandler = Handler(Looper.getMainLooper())
 
     companion object {
@@ -45,6 +48,7 @@ class CdcAcmPlugin : FlutterPlugin, MethodCallHandler {
         private const val MAIN_CHANNEL_NAME = "com.frostsnap.cdc_acm_plugin/main"
         // EventChannel for system-wide USB attach/detach events. Mostly for detach events.
         private const val SYSTEM_USB_EVENTS_CHANNEL_NAME = "com.frostsnap.cdc_acm_plugin/system_usb_events"
+        private const val ACTION_USB_PERMISSION = "com.frostsnap.USB_PERMISSION"
     }
 
     override fun onAttachedToEngine(@NonNull binding: FlutterPlugin.FlutterPluginBinding) {
@@ -89,6 +93,26 @@ class CdcAcmPlugin : FlutterPlugin, MethodCallHandler {
         } else {
             applicationContext.registerReceiver(usbAttachDetachReceiver, filter)
         }
+
+        usbPermissionReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                } else {
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) as UsbDevice?
+                }
+                val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                Log.i(TAG, "USB permission result for ${device?.let(::deviceId)}: $granted")
+                val result = device?.let { pendingPermissionResults.remove(deviceId(it)) } ?: return
+                mainThreadHandler.post { result.success(granted) }
+            }
+        }
+        val permissionFilter = IntentFilter(ACTION_USB_PERMISSION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            applicationContext.registerReceiver(usbPermissionReceiver, permissionFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            applicationContext.registerReceiver(usbPermissionReceiver, permissionFilter)
+        }
         Log.i(TAG, "CdcAcmPlugin attached. Main channel: $MAIN_CHANNEL_NAME")
     }
 
@@ -100,6 +124,13 @@ class CdcAcmPlugin : FlutterPlugin, MethodCallHandler {
             catch (e: IllegalArgumentException) { Log.w(TAG, "Detach receiver already unregistered or never registered.") }
         }
         usbAttachDetachReceiver = null
+        usbPermissionReceiver?.let {
+            try { applicationContext.unregisterReceiver(it) }
+            catch (e: IllegalArgumentException) { Log.w(TAG, "Permission receiver already unregistered or never registered.") }
+        }
+        usbPermissionReceiver = null
+        pendingPermissionResults.values.forEach { it.success(false) }
+        pendingPermissionResults.clear()
 
         Log.d(TAG, "(FD Mode) detached.")
     }
@@ -164,6 +195,27 @@ class CdcAcmPlugin : FlutterPlugin, MethodCallHandler {
                     Log.e(TAG, "Exception in openDeviceAndGetFd: ${e.message}", e)
                     result.error("OPEN_EXCEPTION", e.message, e.stackTraceToString())
                 }
+            }
+            "hasPermission" -> {
+                // null means the device is gone
+                val id = call.argument<String>("id")
+                val device = usbManager.deviceList.values.firstOrNull { deviceId(it) == id }
+                result.success(device?.let { usbManager.hasPermission(it) })
+            }
+            "requestPermission" -> {
+                val id = call.argument<String>("id")
+                val device = usbManager.deviceList.values.firstOrNull { deviceId(it) == id }
+                if (device == null) {
+                    result.error("DEVICE_NOT_FOUND", "USB $id not found.", null); return
+                }
+                if (usbManager.hasPermission(device)) {
+                    result.success(true); return
+                }
+                pendingPermissionResults.put(id!!, result)?.success(false)
+                // Mutable so the system can attach the result extras
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+                val intent = Intent(ACTION_USB_PERMISSION).setPackage(applicationContext.packageName)
+                usbManager.requestPermission(device, PendingIntent.getBroadcast(applicationContext, 0, intent, flags))
             }
             else -> result.notImplemented()
         }
