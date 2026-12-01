@@ -28,7 +28,7 @@ enum SendPageIndex { recipient, amount, signers }
 const _selectedCoinsGone =
     'A selected coin was spent or frozen. Choose coins again.';
 
-/// The line under the coins button. Send max hides the amount field, and with it the error the
+/// The line under the Coins row. Send max hides the amount field, and with it the error the
 /// field shows, so under send max this line says why ✓ is disabled, whatever the cause, in the
 /// field's error style. Without send max the field says it, and there is no line to say it twice.
 Widget? sendMaxErrorLine(
@@ -52,6 +52,83 @@ bool signersStepMustGoBack({
   required bool amountValid,
   required bool selectedCoinsGone,
 }) => !amountValid || selectedCoinsGone;
+
+/// The amount step's row for choosing which coins pay. It lives beside the amount because the
+/// choice sets the balance Send Max offers and the limit the amount is checked against.
+class CoinsRow extends StatelessWidget {
+  /// How many coins the user chose, or null while the wallet chooses.
+  final int? selectedCount;
+  final VoidCallback onTap;
+
+  const CoinsRow({super.key, required this.selectedCount, required this.onTap});
+
+  /// The amount card's corner radius less its padding, so the row's corners follow the card's.
+  static const _shape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.all(Radius.circular(16)),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final (value, explanation) = switch (selectedCount) {
+      null => ('Automatic', 'The wallet chooses which coins to spend.'),
+      final count => (
+        '$count selected',
+        'This payment spends exactly the selected coins.',
+      ),
+    };
+    // One node, so a screen reader says "Coins, Automatic, button" and then the explanation,
+    // rather than reading the row's texts as unrelated pieces. Only the texts are replaced. The
+    // tile still makes the node a button with a tap action, and reports keyboard focus.
+    return MergeSemantics(
+      child: Semantics(
+        label: 'Coins',
+        value: value,
+        hint: explanation,
+        child: ListTile(
+          onTap: onTap,
+          shape: _shape,
+          tileColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+          contentPadding: const EdgeInsetsDirectional.only(start: 12, end: 8),
+          leading: const Icon(Icons.toll_rounded),
+          title: ExcludeSemantics(child: _titleLine(context, value)),
+          subtitle: ExcludeSemantics(child: Text(explanation)),
+        ),
+      ),
+    );
+  }
+
+  /// "Coins", with the value and its chevron at the end of the same line rather than in a column
+  /// of their own, so on a phone the explanation below gets the row's full width. At large text
+  /// sizes the value drops under the title, and wraps when even a line of its own is too narrow.
+  Widget _titleLine(BuildContext context, String value) {
+    final theme = Theme.of(context);
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          const Text('Coins'),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  value,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+              ),
+              const Icon(Icons.chevron_right_rounded),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 class WalletSendPage extends StatefulWidget {
   final SuperWallet superWallet;
@@ -593,22 +670,16 @@ class _WalletSendPageState extends State<WalletSendPage> {
                   error: amountErr,
                 ),
               ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () => pickCoins(context),
-                icon: Icon(Icons.toll_rounded),
-                label: Text(
-                  selectedCoins == null
-                      ? 'Coins: Automatic'
-                      : 'Coins: $selectedCoins selected',
-                ),
-              ),
+            CoinsRow(
+              selectedCount: selectedCoins,
+              onTap: () => pickCoins(context),
             ),
             if (sendMaxError != null) sendMaxError,
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
+                // Flexible, so on a narrow phone the button gets the width left beside ✓ and the
+                // balance moves under "Send Max" instead of past the card's edge.
                 Flexible(
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
@@ -625,12 +696,17 @@ class _WalletSendPageState extends State<WalletSendPage> {
                                   recipient: 0,
                                   fallbackAmount: amountController.amount,
                                 ),
-                          label: Row(
+                          label: Wrap(
                             spacing: 4.0,
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Text('Send Max'),
-                              SatoshiText(value: availableAmount),
+                              // A balance wider than its line at a large text size shrinks to
+                              // fit, so every digit still shows.
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: SatoshiText(value: availableAmount),
+                              ),
                             ],
                           ),
                           icon: Icon(
