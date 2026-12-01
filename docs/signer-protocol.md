@@ -1,8 +1,8 @@
 # Frostsnap Signer Protocol, v1
 
 This is how a FROST signer talks to the Frostsnap app over USB. Frostsnap devices speak it, and
-any other maker's signer can speak it too, so one wallet can hold shares on signers from
-different makers.
+any other manufacturer's signer can speak it too, so one wallet can hold shares on signers from
+different manufacturers.
 
 The Rust types it names are the authority. Where this document gives bytes, a test pins them:
 `frostsnap_comms/src/signer_protocol.rs` for the frames, and
@@ -25,7 +25,7 @@ The app compares the string exactly as the platform reports it. The match is cas
 nothing is trimmed, and a prefix doesn't count. `FROST signer`, `FROST Signer ` and
 `My FROST Signer` are not opened (but see Linux below). A port with neither is never opened.
 
-A signer from another maker SHOULD keep its maker's own USB ids and MUST set the product string.
+A signer from another manufacturer SHOULD keep its manufacturer's own USB ids and MUST set the product string.
 
 These notes cover each platform.
 
@@ -169,7 +169,7 @@ id `id` is `01 01 01 <id> 05 06 01 00 03 42 6f 62`.
 | Field              | Type                    | Meaning                                                           |
 | ------------------ | ----------------------- | ----------------------------------------------------------------- |
 | `protocol`         | `SignerProtocolVersion` | It's the protocol version the signer speaks, a `u16`.             |
-| `maker`            | `String`                | It says who made the signer. The app shows it to the user.        |
+| `maker`            | `String`                | It names the signer's manufacturer. The app shows it to the user. |
 | `model`            | `String`                | It says which signer this is. The app shows it to the user.       |
 | `software_version` | `String`                | It's the signer's software version. The app shows it to the user. |
 
@@ -183,7 +183,7 @@ announcement from an id registered on the port it arrived on, that registration 
 device had gone, and whatever the app had queued for it is dropped. A registration on another
 port is left alone: anything can claim an id.
 
-The announcement of protocol v1, maker "Acme", model "S1" and software version "0.1.0" is this
+The announcement of protocol v1, manufacturer "Acme", model "S1" and software version "0.1.0" is this
 `WireDeviceSendBody`:
 
 ```text
@@ -284,7 +284,7 @@ The app treats a signer that announces a supported version like this:
   behind a Frostsnap device (section 1).
 - It is never sent a genuine-check challenge and is never shown as genuine. Its badge reads
   "Unverified".
-- Its maker and model are shown with its name.
+- Its manufacturer and model are shown with its name.
 
 An app never acks a signer that announces a version it doesn't support. It logs the announcement
 and leaves the signer out, so the signer never becomes ready and is never sent a request it might
@@ -489,8 +489,8 @@ adds its own randomness to every signature:
   (`frostsnap_core/src/coordinator.rs`, `SignSessionProgress::new`).
 - The nonce in every published signature is then uniformly random, whatever nonces the signers
   chose. A signer can't steer it, so nothing about its share reaches the blockchain this way.
-- This matters more with signers from several makers: a user shouldn't have to trust each
-  maker's nonce generation. Any app that coordinates signing with signers that speak this
+- This matters more with signers from several manufacturers: a user shouldn't have to trust each
+  manufacturer's nonce generation. Any app that coordinates signing with signers that speak this
   protocol MUST do the same.
 
 The randomization doesn't cover two cases:
@@ -503,17 +503,17 @@ The randomization doesn't cover two cases:
 
 ## 8. Threat model
 
-A *t*-of-*n* wallet stays safe while fewer than *t* of its signers misbehave. Signers from one maker
+A *t*-of-*n* wallet stays safe while fewer than *t* of its signers misbehave. Signers from one manufacturer
 don't misbehave independently: they share firmware, an update signing key and a supply chain. So
-once a wallet can hold signers from several makers, the number of signers that run one maker's
+once a wallet can hold signers from several manufacturers, the number of signers that run one manufacturer's
 firmware matters as well as the number that are bad.
 
-- **Theft** needs *t* bad signers. Users should keep any one maker's firmware on fewer than *t* of
+- **Theft** needs *t* bad signers. Users should keep any one manufacturer's firmware on fewer than *t* of
   their signers.
 - **Lockout** needs *n − t + 1* signers that refuse to sign.
 - **A bad app** can't sign. It can show a false receive address, or ask the user to sign a payment
   they didn't mean. Section 6 is the defence: the user checks on the signer. An address checked on
-  signers from two makers can't be faked by one maker's firmware working with the app.
+  signers from two manufacturers can't be faked by one manufacturer's firmware working with the app.
 - **A bad signer** can leak only its own share. Section 7 keeps that share off the blockchain. An
   app working with the bad signer gets that one share anyway, which is still fewer than *t*.
 - **A signer must stay safe even with a bad app.** It never uses a nonce twice. It saves its nonce
