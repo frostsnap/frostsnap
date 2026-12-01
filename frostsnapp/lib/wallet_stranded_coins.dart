@@ -24,9 +24,9 @@ const nudgeFeerate = 10.0;
 /// Nudges the user to consolidate coins sitting past the recovery gap.
 ///
 /// A standard restore crawls addresses and stalls at the first unused stretch wider than its
-/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction
-/// consolidates those coins automatically (`plan_send` force-selects them); this banner exists
-/// so the user knows one is worth making.
+/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction whose coins
+/// the wallet chooses consolidates those coins automatically (`plan_send` force-selects them);
+/// this banner exists so the user knows one is worth making.
 class StrandedCoinsBanner extends StatefulWidget {
   const StrandedCoinsBanner({super.key});
 
@@ -106,7 +106,7 @@ class _StrandedCoinsBannerState extends State<StrandedCoinsBanner> {
                     children: [
                       Expanded(
                         child: Text(
-                          'Consolidate now, or let your next payment do it automatically',
+                          'Consolidate now, or your next payment consolidates automatically unless you choose its coins',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -158,7 +158,11 @@ class ConsolidatePage extends StatefulWidget {
     this.description,
   });
 
-  static Future<void> showWholeWallet(BuildContext context) {
+  /// [anyFrozen] is whether the wallet holds frozen coins, which the merge leaves where they are.
+  static Future<void> showWholeWallet(
+    BuildContext context, {
+    bool anyFrozen = false,
+  }) {
     final walletCtx = WalletContext.of(context)!;
     return showBottomSheetOrDialog(
       context,
@@ -168,7 +172,8 @@ class ConsolidatePage extends StatefulWidget {
           scrollController: scrollController,
           description:
               'Merges this wallet\'s coins into one. This links them together '
-              'on-chain; what is merged returns to this wallet, minus the fee.',
+              'on-chain; what is merged returns to this wallet, minus the fee.'
+              '${anyFrozen ? ' Frozen coins stay out of the merge.' : ''}',
           planner: (feerate, maxInputs) =>
               walletCtx.superWallet.planConsolidateWallet(
                 masterAppkey: walletCtx.masterAppkey,
