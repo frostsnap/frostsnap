@@ -26,37 +26,25 @@ class _RecoveryFlowWithDiscoveryState extends State<RecoveryFlowWithDiscovery> {
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: _targetDevice == null,
-      onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
-        if (_targetDevice != null) {
-          setState(() {
-            _targetDevice = null;
-            _recoverShare = null;
-          });
-        }
-      },
-      child: AnimatedSwitcher(
-        duration: Durations.medium4,
-        child: _targetDevice != null
-            ? WalletRecoveryFlow(
-                key: const ValueKey('recovery_flow'),
-                recoveryContext: widget.recoveryContext,
-                targetDevice: _targetDevice!,
-                recoverShare: _recoverShare,
-              )
-            : DeviceDiscoveryWidget(
-                key: const ValueKey('device_discovery'),
-                recoveryContext: widget.recoveryContext,
-                onDeviceReady: (targetDevice, recoverShare) {
-                  setState(() {
-                    _targetDevice = targetDevice;
-                    _recoverShare = recoverShare;
-                  });
-                },
-              ),
-      ),
+    return AnimatedSwitcher(
+      duration: Durations.medium4,
+      child: _targetDevice != null
+          ? WalletRecoveryFlow(
+              key: const ValueKey('recovery_flow'),
+              recoveryContext: widget.recoveryContext,
+              targetDevice: _targetDevice!,
+              recoverShare: _recoverShare,
+            )
+          : DeviceDiscoveryWidget(
+              key: const ValueKey('device_discovery'),
+              recoveryContext: widget.recoveryContext,
+              onDeviceReady: (targetDevice, recoverShare) {
+                setState(() {
+                  _targetDevice = targetDevice;
+                  _recoverShare = recoverShare;
+                });
+              },
+            ),
     );
   }
 }
