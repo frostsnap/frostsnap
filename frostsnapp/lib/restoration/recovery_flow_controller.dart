@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/restoration/state.dart';
@@ -26,8 +27,24 @@ class RecoveryProtocol {
 
   void cancelProtocol() => coord.cancelProtocol();
 
-  Stream<EnterPhysicalBackupState> enterPhysicalBackup(DeviceId device) =>
-      coord.tellDeviceToEnterPhysicalBackup(deviceId: device);
+  /// A name the device can't take, like one past the length limit that an IME
+  /// is still composing, isn't sent, so the device keeps the last name it was
+  /// shown.
+  void updateNamePreview(DeviceId device, String name) {
+    try {
+      coord.updateNamePreview(id: device, name: name);
+    } on AnyhowException {
+      // Nothing was sent.
+    }
+  }
+
+  Stream<EnterPhysicalBackupState> enterPhysicalBackup(
+    DeviceId device,
+    String deviceName,
+  ) => coord.tellDeviceToEnterPhysicalBackup(
+    deviceId: device,
+    deviceName: deviceName,
+  );
 
   Future<RestorationId> startRestoringWallet({
     required String name,
@@ -126,6 +143,7 @@ class RecoveryFlowController extends ChangeNotifier {
   /// Bumped on every stage entry so async work started by an earlier entry
   /// can tell it no longer owns the flow.
   int _entry = 0;
+  int get stageEntry => _entry;
 
   final List<RecoveryFlowStage> _backStack = [];
 
@@ -149,6 +167,10 @@ class RecoveryFlowController extends ChangeNotifier {
   BackupEntryResult? _pendingBackupEntry;
   BackupEntryResult? get pendingBackupEntry => _pendingBackupEntry;
   bool _savingBackup = false;
+
+  /// Set once the save or consolidation goes out. From then on the device's
+  /// reply decides the outcome, so a later abort no longer ends the entry.
+  bool _backupStoreSent = false;
 
   bool _firmwareUpgrading = false;
   bool get firmwareUpgrading => _firmwareUpgrading;
@@ -251,9 +273,11 @@ class RecoveryFlowController extends ChangeNotifier {
         );
       case CompletingDeviceShareEnrollmentStage(:final candidate):
         unawaited(_completeDeviceShareEnrollment(candidate, _entry));
-      case EnterBackupStage():
+      case EnterBackupStage(:final deviceName):
         _entrySubscriptions.add(
-          _protocol.enterPhysicalBackup(targetDevice.id).listen(_onBackupEvent),
+          _protocol
+              .enterPhysicalBackup(targetDevice.id, deviceName)
+              .listen(_onBackupEvent),
         );
       case WaitReconnectDeviceStage(:final nextStage):
         _watchConnection(
@@ -286,6 +310,7 @@ class RecoveryFlowController extends ChangeNotifier {
       case EnterBackupStage():
         _pendingBackupEntry = null;
         _savingBackup = false;
+        _backupStoreSent = false;
       case FirmwareUpgradeStage():
         _firmwareUpgrading = false;
       default:
@@ -417,6 +442,17 @@ class RecoveryFlowController extends ChangeNotifier {
     _push(const RecoveryFlowStage.enterDeviceName());
   }
 
+  /// Shows the name being typed on the device, only while this flow is open
+  /// and asking for it. The field stays on screen while the next stage, or the
+  /// next flow, slides in, and a preview from it then would land after the
+  /// request to enter the backup, replacing the device's backup screen and the
+  /// name it saves.
+  void previewDeviceName(String name) {
+    if (!_disposed && _outcome == null && _stage is EnterDeviceNameStage) {
+      _protocol.updateNamePreview(targetDevice.id, name);
+    }
+  }
+
   void submitDeviceName(String deviceName) {
     if (_stage is! EnterDeviceNameStage) return;
     final enterBackup = RecoveryFlowStage.enterBackup(deviceName: deviceName);
@@ -454,9 +490,15 @@ class RecoveryFlowController extends ChangeNotifier {
   }
 
   void _onBackupEvent(EnterPhysicalBackupState state) {
+    final abort = state.abort;
+    if (abort != null &&
+        !_backupStoreSent &&
+        _pendingBackupEntry is BackupEntered) {
+      _dropEnteredBackup(abort);
+      return;
+    }
     if (_pendingBackupEntry != null) return;
     final entered = state.entered;
-    final abort = state.abort;
     if (entered != null) {
       _pendingBackupEntry = BackupEntered(entered);
     } else if (abort != null) {
@@ -465,6 +507,19 @@ class RecoveryFlowController extends ChangeNotifier {
       return;
     }
     notifyListeners();
+  }
+
+  /// The device dropped the backup it entered (unplugged, or reset by a
+  /// reconnect) before it was saved, so saving the phase now would send it a
+  /// stale one. A save in progress stops at its next check once the stage
+  /// changes.
+  void _dropEnteredBackup(String reason) {
+    if (_savingBackup) {
+      _popOnError(title: 'Backup Entry Failed', message: reason);
+    } else {
+      _pendingBackupEntry = BackupAborted(reason);
+      notifyListeners();
+    }
   }
 
   Future<void> completeBackupEntry() async {
@@ -512,6 +567,7 @@ class RecoveryFlowController extends ChangeNotifier {
             );
             return;
           }
+          _backupStoreSent = true;
           await coord.tellDeviceToConsolidatePhysicalBackup(
             accessStructureRef: accessStructureRef,
             phase: phase,
@@ -530,9 +586,9 @@ class RecoveryFlowController extends ChangeNotifier {
             threshold: threshold,
             network: network!,
           );
-          // The coordinator sends the save to the device before its future
-          // can fail, so once the save is invoked the device may hold a share
-          // in this restoration. Only an exit before that point cancels it.
+          // Once the save is invoked the device may hold a share in this
+          // restoration. Only an exit before that point cancels it, or a save
+          // the coordinator refused before it went out.
           var saveInvoked = false;
           try {
             final error = await _protocol.checkPhysicalBackupForRestoration(
@@ -550,11 +606,19 @@ class RecoveryFlowController extends ChangeNotifier {
             }
             if (!current()) return;
             saveInvoked = true;
-            await _protocol.tellDeviceToSavePhysicalBackup(
-              phase: phase,
-              restorationId: restorationId,
-              deviceName: deviceName,
-            );
+            _backupStoreSent = true;
+            try {
+              await _protocol.tellDeviceToSavePhysicalBackup(
+                phase: phase,
+                restorationId: restorationId,
+                deviceName: deviceName,
+              );
+            } on AnyhowException {
+              // The coordinator's only error here: the entry ended, and the
+              // device dropped the backup with it, so nothing was sent.
+              saveInvoked = false;
+              rethrow;
+            }
           } finally {
             if (!saveInvoked) await _protocol.cancelRestoration(restorationId);
           }
@@ -576,6 +640,7 @@ class RecoveryFlowController extends ChangeNotifier {
             _popOnError(title: 'Cannot add backup', message: error.toString());
             return;
           }
+          _backupStoreSent = true;
           await _protocol.tellDeviceToSavePhysicalBackup(
             phase: phase,
             restorationId: restorationId,

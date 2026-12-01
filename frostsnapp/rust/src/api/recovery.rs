@@ -171,10 +171,11 @@ impl super::coordinator::Coordinator {
     pub fn tell_device_to_enter_physical_backup(
         &self,
         device_id: DeviceId,
+        device_name: String,
         sink: StreamSink<EnterPhysicalBackupState>,
     ) -> Result<()> {
         self.0
-            .tell_device_to_enter_physical_backup(device_id, SinkWrap(sink))?;
+            .tell_device_to_enter_physical_backup(device_id, &device_name, SinkWrap(sink))?;
 
         Ok(())
     }
@@ -217,7 +218,7 @@ impl super::coordinator::Coordinator {
         phase: &PhysicalBackupPhase,
         restoration_id: RestorationId,
         device_name: String,
-    ) {
+    ) -> Result<()> {
         self.0
             .tell_device_to_save_physical_backup(*phase, restoration_id, device_name)
     }

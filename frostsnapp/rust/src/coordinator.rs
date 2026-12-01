@@ -691,8 +691,8 @@ impl FfiCoordinator {
             if let Some(keygen_id) = keygen_id {
                 coordinator.MUTATE_NO_PERSIST().cancel_keygen(keygen_id);
             }
-            drop(ui_stack);
-            drop(coordinator);
+            // Queued before the stack is free again, so a protocol started next, such as a
+            // backup entry, queues its messages after this Cancel rather than ahead of it.
             self.usb_sender.send_cancel_all();
         }
     }
@@ -1158,8 +1158,23 @@ impl FfiCoordinator {
     pub fn tell_device_to_enter_physical_backup(
         &self,
         device_id: DeviceId,
+        device_name: &str,
         sink: impl Sink<EnterPhysicalBackupState>,
     ) -> Result<()> {
+        let device_name = match DeviceName::try_from(device_name) {
+            Ok(device_name) => device_name,
+            Err(e) => {
+                // An error returned here never reaches the Dart stream, so report it as an abort,
+                // which the restoration flow already handles.
+                sink.send(EnterPhysicalBackupState {
+                    device_id,
+                    entered: None,
+                    saved: false,
+                    abort: Some(format!("invalid device name: {e}")),
+                });
+                return Ok(());
+            }
+        };
         let device_list = self.device_list.clone();
         let coordinator = self.coordinator.clone();
         let key_event_stream = self.key_event_stream.clone();
@@ -1181,7 +1196,7 @@ impl FfiCoordinator {
                 }
             }
         });
-        let proto = EnterPhysicalBackup::new(sink, device_id);
+        let proto = EnterPhysicalBackup::new(sink, device_id, device_name);
         self.start_protocol(proto);
         Ok(())
     }
@@ -1223,9 +1238,12 @@ impl FfiCoordinator {
         phase: PhysicalBackupPhase,
         restoration_id: RestorationId,
         device_name: String,
-    ) {
+    ) -> Result<()> {
         {
             let mut coord = self.coordinator.lock().unwrap();
+            // Held until the save is queued, so the worker can't end the entry in between.
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            backup_still_entered(&mut ui_stack, &phase)?;
             let messages = coord
                 .MUTATE_NO_PERSIST()
                 .tell_device_to_save_physical_backup(phase, restoration_id);
@@ -1261,6 +1279,7 @@ impl FfiCoordinator {
 
             self.emit_key_state();
         }
+        Ok(())
     }
 
     /// This is for telling a device that a physical backup it just entered is ready to be used
@@ -1273,18 +1292,21 @@ impl FfiCoordinator {
         encryption_key: SymmetricKey,
         device_name: String,
     ) -> Result<()> {
-        let msgs = {
+        {
             let mut coordinator = self.coordinator.lock().unwrap();
-            coordinator
+            // Held until the consolidation is queued, so the worker can't end the entry in
+            // between.
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            backup_still_entered(&mut ui_stack, &phase)?;
+            let msgs = coordinator
                 .MUTATE_NO_PERSIST()
                 .tell_device_to_consolidate_physical_backup(
                     phase,
                     access_structure_ref,
                     encryption_key,
-                )?
-        };
-
-        self.usb_sender.send_from_core(msgs);
+                )?;
+            self.usb_sender.send_from_core(msgs);
+        }
 
         {
             let mut db = self.db.lock().unwrap();
@@ -1508,6 +1530,20 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
     api::coordinator::KeyState { keys, restoring }
 }
 
+/// A save or consolidation asks the device for the backup it entered. An unplug or reconnect ends
+/// the entry and drops the backup on the device, which would then panic at the request.
+fn backup_still_entered(ui_stack: &mut UiStack, phase: &PhysicalBackupPhase) -> Result<()> {
+    let entered = ui_stack
+        .get_mut::<EnterPhysicalBackup>()
+        .is_some_and(|entry| entry.holds(phase));
+    if !entered {
+        return Err(anyhow!(
+            "the device was unplugged or reconnected after the backup was entered, so it needs entering again"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -1649,6 +1685,72 @@ mod test {
             .is_none());
     }
 
+    /// An unplug or reconnect ends a backup entry and drops the backup on the device, which a
+    /// save or consolidation of its phase would then panic. Without the entry nothing is sent,
+    /// and the call returns at once instead of waiting for a device that can't answer.
+    #[test]
+    fn saving_a_backup_whose_entry_ended_sends_nothing() {
+        use frostsnap_core::schnorr_fun::{
+            frost::ShareImage,
+            fun::{marker::*, Scalar},
+        };
+        let mut rng = rand::thread_rng();
+        let ffi = ffi_coordinator();
+        let restoration_id = ffi
+            .start_restoring_wallet("w".into(), Some(1), KeyPurpose::Test)
+            .unwrap();
+        let phase = PhysicalBackupPhase {
+            backup: message::EnteredPhysicalBackup {
+                enter_physical_id: frostsnap_core::EnterPhysicalId::new(&mut rng),
+                share_image: ShareImage {
+                    index: Scalar::<Secret, NonZero>::one().public(),
+                    image: Point::random(&mut rng).mark_zero(),
+                },
+            },
+            from: DeviceId::new(Point::random(&mut rng)),
+        };
+
+        let (done, result) = std::sync::mpsc::channel();
+        let saver = ffi.clone();
+        std::thread::spawn(move || {
+            done.send(saver.tell_device_to_save_physical_backup(
+                phase,
+                restoration_id,
+                "Alpha".into(),
+            ))
+            .unwrap()
+        });
+        let saved = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the save waited for the device");
+        assert!(saved.unwrap_err().to_string().contains("entering again"));
+        // Had the save gone out, the coordinator would take the device's confirmation of it.
+        let confirmation = message::DeviceToCoordinatorMessage::Restoration(
+            message::DeviceRestoration::PhysicalSaved(phase.backup.share_image),
+        );
+        assert!(ffi
+            .coordinator
+            .lock()
+            .unwrap()
+            .MUTATE_NO_PERSIST()
+            .recv_device_message(phase.from, confirmation)
+            .is_err());
+
+        let consolidated = ffi.tell_device_to_consolidate_physical_backup(
+            AccessStructureRef {
+                key_id: KeyId([1; 32]),
+                access_structure_id: frostsnap_core::AccessStructureId([2; 32]),
+            },
+            phase,
+            SymmetricKey([3; 32]),
+            "Alpha".into(),
+        );
+        assert!(consolidated
+            .unwrap_err()
+            .to_string()
+            .contains("entering again"));
+    }
+
     #[test]
     fn request_device_sign_takes_coordinator_first() {
         let ffi = ffi_coordinator();
@@ -1706,5 +1808,35 @@ mod test {
             }));
             assert!(result.is_ok(), "{name} took db before coordinator");
         }
+    }
+
+    /// A Rust error from a stream call never reaches the Dart stream, so a name the device can't
+    /// take comes back as an abort, which the restoration flow already handles.
+    #[test]
+    fn enter_physical_backup_reports_an_invalid_name_as_an_abort() {
+        #[derive(Clone, Default)]
+        struct Collect(Arc<Mutex<Vec<EnterPhysicalBackupState>>>);
+        impl Sink<EnterPhysicalBackupState> for Collect {
+            fn send(&self, state: EnterPhysicalBackupState) {
+                self.0.lock().unwrap().push(state);
+            }
+        }
+
+        let ffi = ffi_coordinator();
+        let states = Collect::default();
+        let too_long =
+            "x".repeat(frostsnap_coordinator::frostsnap_comms::DEVICE_NAME_MAX_LENGTH + 1);
+        ffi.tell_device_to_enter_physical_backup(DeviceId([1; 33]), &too_long, states.clone())
+            .unwrap();
+
+        let states = states.0.lock().unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(states[0].abort.is_some());
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+            .is_none());
     }
 }
