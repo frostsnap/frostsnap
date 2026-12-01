@@ -10,9 +10,7 @@ use frostsnap_core::schnorr_fun::fun::{KeyPair, Scalar};
 use frostsnap_core::test::{Env, Run, TEST_ENCRYPTION_KEY};
 use frostsnap_core::{DeviceId, SessionHash};
 use frostsnap_nostr::channel::{ChannelKeys, ChannelSecret, LobbyInvite};
-use frostsnap_nostr::channel_runner::{
-    ChannelMessageDraft, ChannelRunner, ChannelRunnerEvent, NostrProfile,
-};
+use frostsnap_nostr::channel_runner::{ChannelMessageDraft, ChannelRunner, NostrProfile};
 use frostsnap_nostr::keygen::{
     nostr_pubkey_to_device_id, CancelReason, DeviceKind, DeviceRegistration, KeygenProtocolMessage,
     LobbyChannelMetadata, LobbyClient, LobbyEvent, LobbyHandle, LobbyState, ParticipantStatus,
@@ -22,7 +20,9 @@ use frostsnap_nostr::keygen::{
 use frostsnap_nostr::{EventId, NostrIdentity, Nsec, PublicKey, ToBech32};
 use nostr_relay_builder::prelude::*;
 use nostr_sdk::nips::nip44::v2::{self, ConversationKey};
-use nostr_sdk::{Alphabet, Client, Event, Filter, Keys, Kind, SingleLetterTag, TagKind};
+use nostr_sdk::{
+    Alphabet, Client, Event, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag, TagKind,
+};
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -195,6 +195,9 @@ where
             Ok(Some((i, PeerEvent::Lobby(LobbyEvent::LobbyChanged(snapshot))))) => {
                 latest[i] = Some(snapshot.state);
             }
+            Ok(Some((i, PeerEvent::Lobby(LobbyEvent::KeygenResolved { .. })))) => {
+                panic!("unexpected KeygenResolved from peer {i} while waiting for LobbyState");
+            }
             Ok(Some(_)) => {}
             Ok(None) => panic!("event stream closed before LobbyState predicate succeeded"),
             Err(_) => panic!("timed out waiting for LobbyState predicate"),
@@ -206,11 +209,19 @@ where
 async fn wait_for_keygen_resolved(
     event_rx: &mut mpsc::Receiver<(usize, PeerEvent)>,
     selected_indices: &[usize],
-) -> BTreeMap<usize, (ResolvedKeygen, ChannelKeys)> {
-    let expected: BTreeSet<usize> = selected_indices.iter().copied().collect();
+    observer_indices: &[usize],
+) -> (
+    BTreeMap<usize, (ResolvedKeygen, ChannelKeys)>,
+    BTreeMap<usize, LobbyState>,
+) {
+    let expected_selected: BTreeSet<usize> = selected_indices.iter().copied().collect();
+    let expected_observers: BTreeSet<usize> = observer_indices.iter().copied().collect();
     let mut resolved_map = BTreeMap::new();
+    let mut observed_keygen_states = BTreeMap::new();
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
-    while resolved_map.len() < expected.len() {
+    while resolved_map.len() < expected_selected.len()
+        || observed_keygen_states.len() < expected_observers.len()
+    {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         assert!(!remaining.is_zero(), "timed out waiting for KeygenResolved");
         match tokio::time::timeout(remaining, event_rx.recv()).await {
@@ -222,17 +233,22 @@ async fn wait_for_keygen_resolved(
                 }),
             ))) => {
                 assert!(
-                    expected.contains(&i),
+                    expected_selected.contains(&i),
                     "unselected peer {i} must not receive KeygenResolved",
                 );
                 resolved_map.insert(i, (resolved, channel_keys));
+            }
+            Ok(Some((i, PeerEvent::Lobby(LobbyEvent::LobbyChanged(snapshot))))) => {
+                if expected_observers.contains(&i) && snapshot.state.keygen.is_some() {
+                    observed_keygen_states.insert(i, snapshot.state);
+                }
             }
             Ok(Some(_)) => {}
             Ok(None) => panic!("event stream closed while waiting for KeygenResolved"),
             Err(_) => panic!("timed out waiting for KeygenResolved"),
         }
     }
-    resolved_map
+    (resolved_map, observed_keygen_states)
 }
 
 async fn wait_for_all_acked(
@@ -254,6 +270,9 @@ async fn wait_for_all_acked(
             }
             Ok(Some((i, PeerEvent::Lobby(LobbyEvent::LobbyChanged(snapshot))))) => {
                 latest_states.insert(i, snapshot.state);
+            }
+            Ok(Some((i, PeerEvent::Lobby(LobbyEvent::KeygenResolved { .. })))) => {
+                panic!("unexpected KeygenResolved from peer {i} while waiting for AllAcked");
             }
             Ok(Some(_)) => {}
             Ok(None) => panic!("event stream closed while waiting for AllAcked"),
@@ -405,7 +424,7 @@ async fn two_of_three_lobby_and_dkg_converges_on_shared_key() {
         .await
         .unwrap();
 
-    let resolved_map = wait_for_keygen_resolved(&mut lobby_rx, &[0, 1, 2]).await;
+    let (resolved_map, _) = wait_for_keygen_resolved(&mut lobby_rx, &[0, 1, 2], &[0, 1, 2]).await;
     let (host_resolved, host_subchannel_keys) = &resolved_map[&0];
     assert_eq!(host_resolved.keygen_event_id, start_outcome.inner_event_id);
     assert_eq!(host_resolved.threshold, 2);
@@ -647,8 +666,10 @@ async fn leave_before_start_removes_member_and_leave_after_start_cancels_only_wh
         .start_keygen(&peers_pre[0].keys, &remaining_selected, 2)
         .await
         .unwrap();
-    let resolved_pre = wait_for_keygen_resolved(&mut rx_pre, &[0, 1]).await;
+    let (resolved_pre, observed_pre) =
+        wait_for_keygen_resolved(&mut rx_pre, &[0, 1], &[0, 1, 2]).await;
     assert_eq!(resolved_pre.len(), 2);
+    assert!(observed_pre[&2].keygen.is_some());
 
     // After StartKeygen, an unselected member leaving does not cancel the round, while a selected member leaving does.
     let secret_post = ChannelSecret::random(&mut rng);
@@ -702,7 +723,12 @@ async fn leave_before_start_removes_member_and_leave_after_start_cancels_only_wh
         .start_keygen(&peers_post[0].keys, &selected_pair, 2)
         .await
         .unwrap();
-    wait_for_keygen_resolved(&mut rx_post, &[0, 1]).await;
+    let (_, observed_post) = wait_for_keygen_resolved(&mut rx_post, &[0, 1], &[0, 1, 2]).await;
+    let peer2_post_keygen = observed_post[&2]
+        .keygen
+        .as_ref()
+        .expect("excluded peer 2 must observe public keygen state");
+    assert!(!peer2_post_keygen.includes(&PublicKey::from(keys_post[2].public_key())));
 
     // Peer 2 was not selected, so peer 2 leaving only removes peer 2 from participants.
     peers_post[2]
@@ -797,32 +823,35 @@ async fn host_cancel_aborts_lobby_and_non_initiator_controls_are_ignored() {
         .await
         .unwrap();
 
-    // Peer 2 re-registers with a sentinel device name so every peer emits a fresh snapshot after the ignored messages.
+    // Peer 1 re-registers with a replacement device id so every peer emits a fresh snapshot
+    // after the ignored messages and `StartKeygen` can select the updated registration.
     wait_for_next_second().await;
-    let updated_reg = peers[2]
+    let replacement_device_id = test_device_id(31);
+    let updated_reg = peers[1]
         .handle
         .register_devices(
-            &peers[2].keys,
+            &peers[1].keys,
             vec![DeviceRegistration {
-                device_id: test_device_id(22),
-                name: "sentinel-after-ignored".to_string(),
+                device_id: replacement_device_id,
+                name: "updated-after-ignored".to_string(),
                 kind: DeviceKind::Frostsnap,
                 third_party: None,
             }],
         )
         .await
         .unwrap();
-    assert_ne!(updated_reg.inner_event_id, reg_ids[2]);
+    assert_ne!(updated_reg.inner_event_id, reg_ids[1]);
 
     let states = wait_for_lobby_states(&mut rx, 3, |ss| {
         ss.iter().all(|s| {
             s.as_ref().is_some_and(|st| {
                 st.participants
-                    .get(&PublicKey::from(keys[2].public_key()))
+                    .get(&PublicKey::from(keys[1].public_key()))
                     .is_some_and(|info| {
-                        info.devices
-                            .first()
-                            .is_some_and(|d| d.name == "sentinel-after-ignored")
+                        info.devices.first().is_some_and(|d| {
+                            d.device_id == replacement_device_id
+                                && d.name == "updated-after-ignored"
+                        })
                     })
             })
         })
@@ -834,13 +863,42 @@ async fn host_cancel_aborts_lobby_and_non_initiator_controls_are_ignored() {
         assert!(state.keygen.is_none());
     }
 
-    // The host starts keygen selecting peers 0 and 1, then excluded peer 2 sends an AckKeygen that must be ignored.
+    // The host starts keygen selecting peer 0 and peer 1's updated registration. Excluded peer 2
+    // observes the public keygen state without receiving `KeygenResolved`, and its `AckKeygen` is ignored.
+    let updated_selected = vec![
+        SelectedCoordinator {
+            register_event_id: reg_ids[0],
+            pubkey: keys[0].public_key().into(),
+        },
+        SelectedCoordinator {
+            register_event_id: updated_reg.inner_event_id,
+            pubkey: keys[1].public_key().into(),
+        },
+    ];
     let start_outcome = peers[0]
         .handle
-        .start_keygen(&peers[0].keys, &bogus_selected, 2)
+        .start_keygen(&peers[0].keys, &updated_selected, 2)
         .await
         .unwrap();
-    wait_for_keygen_resolved(&mut rx, &[0, 1]).await;
+    let (resolved_map, observed_states) =
+        wait_for_keygen_resolved(&mut rx, &[0, 1], &[0, 1, 2]).await;
+
+    let expected_devices = vec![test_device_id(20), replacement_device_id];
+    let peer2_pk: PublicKey = keys[2].public_key().into();
+    for idx in [0usize, 1] {
+        let (resolved, _) = &resolved_map[&idx];
+        assert_eq!(resolved.devices_in_order(), expected_devices);
+        assert_eq!(
+            resolved.participants[1].devices[0].name,
+            "updated-after-ignored"
+        );
+    }
+    let peer2_keygen = observed_states[&2]
+        .keygen
+        .as_ref()
+        .expect("excluded peer 2 must observe public keygen state");
+    assert_eq!(peer2_keygen.devices_in_order(), expected_devices);
+    assert!(!peer2_keygen.includes(&peer2_pk));
 
     peers[2]
         .handle
@@ -853,7 +911,6 @@ async fn host_cancel_aborts_lobby_and_non_initiator_controls_are_ignored() {
         .await
         .unwrap();
     let acked_states = wait_for_all_acked(&mut rx, &[0, 1]).await;
-    let peer2_pk: PublicKey = keys[2].public_key().into();
     for state in acked_states.values() {
         let resolved = state.keygen.as_ref().unwrap();
         assert!(resolved.all_acked());
@@ -1005,6 +1062,20 @@ async fn protocol_client_filters_non_member_and_impersonated_from_messages() {
         .await
         .unwrap();
 
+    // Corrupt bincode payloads with the protocol kind from an authorized member are dropped.
+    let corrupt_bincode_inner = EventBuilder::new(
+        KIND_FROSTSNAP_KEYGEN_PROTOCOL,
+        BASE64.encode([0xFFu8, 0xFE, 0xFD, 0xFC]),
+    )
+    .tag(Tag::event(nostr_sdk::EventId::from(keygen_event_id)))
+    .build(bob_keys.public_key())
+    .sign_with_keys(&bob_keys)
+    .unwrap();
+    outsider_runner
+        .publish_prepared(corrupt_bincode_inner)
+        .await
+        .unwrap();
+
     // Send a legitimate message from Bob's own device as the final sentinel.
     let valid_hash = SessionHash([0x99; 32]);
     let valid_outcome = bob_handle
@@ -1069,7 +1140,7 @@ async fn protocol_client_filters_non_member_and_impersonated_from_messages() {
 }
 
 #[tokio::test]
-async fn two_of_three_dkg_succeeds_despite_non_member_subchannel_noise() {
+async fn two_of_three_dkg_succeeds_despite_unauthorized_subchannel_noise() {
     let mut rng = ChaCha20Rng::seed_from_u64(505);
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
@@ -1123,7 +1194,7 @@ async fn two_of_three_dkg_succeeds_despite_non_member_subchannel_noise() {
         .start_keygen(&peers[0].keys, &selected, 2)
         .await
         .unwrap();
-    let resolved_map = wait_for_keygen_resolved(&mut lobby_rx, &[0, 1, 2]).await;
+    let (resolved_map, _) = wait_for_keygen_resolved(&mut lobby_rx, &[0, 1, 2], &[0, 1, 2]).await;
     let (host_resolved, subchannel_keys) = &resolved_map[&0];
 
     for peer in &peers[1..] {
@@ -1161,13 +1232,7 @@ async fn two_of_three_dkg_succeeds_despite_non_member_subchannel_noise() {
         .run(connect_client(&relay_url).await)
         .await
         .unwrap();
-    tokio::spawn(async move {
-        while let Some(event) = outsider_rx.recv().await {
-            if let ChannelRunnerEvent::AppEvent { ack: Some(ack), .. } = event {
-                let _ = ack.send(());
-            }
-        }
-    });
+    tokio::spawn(async move { while outsider_rx.recv().await.is_some() {} });
     for device_id in host_resolved.devices_in_order() {
         let noise = KeygenProtocolMessage {
             from: device_id,
@@ -1181,6 +1246,24 @@ async fn two_of_three_dkg_succeeds_despite_non_member_subchannel_noise() {
         .unwrap();
         outsider_runner
             .publish(&outsider_keys, draft)
+            .await
+            .unwrap();
+    }
+
+    // Peer 2 also injects bogus messages impersonating peer 0's device and coordinator ids so
+    // both branches of `ProtocolClient`'s sender filter execute during the live DKG.
+    let peer0_device = host_resolved.devices_in_order()[0];
+    let peer0_coord = nostr_pubkey_to_device_id(&PublicKey::from(peers[0].keys.public_key()));
+    for impersonated in [peer0_device, peer0_coord] {
+        peers[2]
+            .protocol
+            .as_ref()
+            .unwrap()
+            .send_keygen_payload(
+                &peers[2].keys,
+                impersonated,
+                RemoteKeygenPayload::Ack(SessionHash([0xEE; 32])),
+            )
             .await
             .unwrap();
     }

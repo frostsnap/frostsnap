@@ -10,7 +10,10 @@ use frostsnap_nostr::channel_runner::{
 use frostsnap_nostr::{EventId, NostrIdentity, Nsec, PublicKey, ToBech32};
 use nostr_relay_builder::prelude::*;
 use nostr_sdk::nips::nip44::v2::{self, ConversationKey};
-use nostr_sdk::prelude::{MemoryDatabase, MemoryDatabaseOptions};
+use nostr_sdk::prelude::{
+    Backend, DatabaseError, DatabaseEventStatus, Events, MemoryDatabase, MemoryDatabaseOptions,
+    NostrDatabase, RelayPoolNotification, SaveEventStatus,
+};
 use nostr_sdk::{
     Alphabet, Client, Event, EventBuilder, Filter, Keys, Kind, Metadata, SingleLetterTag, Tag,
     TagKind, Timestamp,
@@ -39,6 +42,54 @@ impl WritePolicy for RejectAllPolicy {
         _addr: &'a SocketAddr,
     ) -> BoxedFuture<'a, PolicyResult> {
         Box::pin(async { PolicyResult::Reject("blocked: relay policy rejects writes".to_string()) })
+    }
+}
+
+/// `NoDedupDatabase` never reports an event id as seen so multi-relay tests forward duplicate
+/// outer notifications into `ChannelRunner` instead of filtering them inside `nostr_sdk`.
+#[derive(Debug)]
+struct NoDedupDatabase;
+
+impl NostrDatabase for NoDedupDatabase {
+    fn backend(&self) -> Backend {
+        Backend::Memory
+    }
+
+    fn save_event<'a>(
+        &'a self,
+        _event: &'a Event,
+    ) -> BoxedFuture<'a, Result<SaveEventStatus, DatabaseError>> {
+        Box::pin(async { Ok(SaveEventStatus::Success) })
+    }
+
+    fn check_id<'a>(
+        &'a self,
+        _event_id: &'a nostr_sdk::EventId,
+    ) -> BoxedFuture<'a, Result<DatabaseEventStatus, DatabaseError>> {
+        Box::pin(async { Ok(DatabaseEventStatus::NotExistent) })
+    }
+
+    fn event_by_id<'a>(
+        &'a self,
+        _event_id: &'a nostr_sdk::EventId,
+    ) -> BoxedFuture<'a, Result<Option<Event>, DatabaseError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn count(&self, _filter: Filter) -> BoxedFuture<'_, Result<usize, DatabaseError>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    fn query(&self, filter: Filter) -> BoxedFuture<'_, Result<Events, DatabaseError>> {
+        Box::pin(async move { Ok(Events::new(&filter)) })
+    }
+
+    fn delete(&self, _filter: Filter) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn wipe(&self) -> BoxedFuture<'_, Result<(), DatabaseError>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -393,7 +444,7 @@ async fn creation_event_keeps_first_seen_and_respects_signing_channel_flag() {
 }
 
 #[tokio::test]
-async fn outer_event_shape_and_nip44_round_trip() {
+async fn outer_events_match_nip44_wire_format_and_round_trip() {
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x22; 16]));
@@ -518,7 +569,7 @@ async fn outer_event_shape_and_nip44_round_trip() {
 }
 
 #[tokio::test]
-async fn three_member_delivery_chat_reply_app_event_and_publish_echo_filter() {
+async fn runner_delivers_chat_replies_and_app_events_while_filtering_publish_echo() {
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x33; 16]));
@@ -733,36 +784,62 @@ async fn replay_order_emits_cached_events_oldest_first() {
 
 #[tokio::test]
 async fn dedup_drops_duplicate_outer_and_rewrapped_inner_events() {
-    let relay = MockRelay::run().await.unwrap();
-    let relay_url = relay.url().await.to_string();
+    let relay_one = MockRelay::run().await.unwrap();
+    let relay_two = MockRelay::run().await.unwrap();
+    let relay_one_url = relay_one.url().await.to_string();
+    let relay_two_url = relay_two.url().await.to_string();
     let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x55; 16]));
     let sender_keys = Keys::generate();
     let reader_keys = Keys::generate();
 
+    // Connect one `Client` to both relays using `NoDedupDatabase` so both relays forward
+    // duplicate outer notifications to `ChannelRunner`'s own `seen_ids` check.
+    let live_client = Client::builder().database(NoDedupDatabase).build();
+    live_client.add_relay(&relay_one_url).await.unwrap();
+    live_client.add_relay(&relay_two_url).await.unwrap();
+    live_client.connect().await;
+    let mut raw_notifications = live_client.notifications();
+
     let (_live_handle, mut live_rx) = ChannelRunner::new(channel_keys.clone())
         .with_identity(imported_identity(&reader_keys))
         .unwrap()
-        .run(connect_client(&relay_url).await)
+        .run(live_client)
         .await
         .unwrap();
 
-    let raw_sender = connect_client(&relay_url).await;
+    let raw_sender_one = connect_client(&relay_one_url).await;
+    let raw_sender_two = connect_client(&relay_two_url).await;
 
-    // Wait for a warmup event so the live subscription is active on MockRelay before the sequence starts.
-    let warmup_inner = EventBuilder::new(Kind::ChannelMessage, "dedup-warmup")
+    // Wait for a warmup event from each relay so both live subscriptions are active before sending duplicates.
+    let warmup_one = EventBuilder::new(Kind::ChannelMessage, "dedup-warmup-one")
+        .custom_created_at(Timestamp::from_secs(1_700_000_098))
+        .build(sender_keys.public_key())
+        .sign_with_keys(&sender_keys)
+        .unwrap();
+    raw_sender_one
+        .send_event(&wrap_signed_inner_event(
+            &channel_keys,
+            &warmup_one,
+            Some(Timestamp::from_secs(1_700_000_098)),
+        ))
+        .await
+        .unwrap();
+    wait_for_chat(&mut live_rx, "dedup-warmup-one").await;
+
+    let warmup_two = EventBuilder::new(Kind::ChannelMessage, "dedup-warmup-two")
         .custom_created_at(Timestamp::from_secs(1_700_000_099))
         .build(sender_keys.public_key())
         .sign_with_keys(&sender_keys)
         .unwrap();
-    raw_sender
+    raw_sender_two
         .send_event(&wrap_signed_inner_event(
             &channel_keys,
-            &warmup_inner,
+            &warmup_two,
             Some(Timestamp::from_secs(1_700_000_099)),
         ))
         .await
         .unwrap();
-    wait_for_chat(&mut live_rx, "dedup-warmup").await;
+    wait_for_chat(&mut live_rx, "dedup-warmup-two").await;
 
     // Wrap one signed inner event inside two distinct outer events with separate throwaway keys.
     let inner_once = EventBuilder::new(Kind::ChannelMessage, "deliver-once")
@@ -783,34 +860,81 @@ async fn dedup_drops_duplicate_outer_and_rewrapped_inner_events() {
     assert_ne!(outer_one.id, outer_two.id);
     assert_ne!(outer_one.pubkey, outer_two.pubkey);
 
-    let sentinel_inner = EventBuilder::new(Kind::ChannelMessage, "dedup-sentinel")
+    let sentinel_one = EventBuilder::new(Kind::ChannelMessage, "dedup-sentinel-one")
         .custom_created_at(Timestamp::from_secs(1_700_000_102))
         .build(sender_keys.public_key())
         .sign_with_keys(&sender_keys)
         .unwrap();
-    let sentinel_outer = wrap_signed_inner_event(
+    let sentinel_one_outer = wrap_signed_inner_event(
         &channel_keys,
-        &sentinel_inner,
+        &sentinel_one,
         Some(Timestamp::from_secs(1_700_000_102)),
     );
+    let sentinel_two = EventBuilder::new(Kind::ChannelMessage, "dedup-sentinel-two")
+        .custom_created_at(Timestamp::from_secs(1_700_000_103))
+        .build(sender_keys.public_key())
+        .sign_with_keys(&sender_keys)
+        .unwrap();
+    let sentinel_two_outer = wrap_signed_inner_event(
+        &channel_keys,
+        &sentinel_two,
+        Some(Timestamp::from_secs(1_700_000_103)),
+    );
 
-    raw_sender.send_event(&outer_one).await.unwrap();
-    raw_sender.send_event(&outer_two).await.unwrap();
-    raw_sender.send_event(&sentinel_outer).await.unwrap();
+    // Send the identical outer event to both relays to exercise live `seen_ids` deduplication,
+    // and send the re-wrapped outer event to relay one to exercise `seen_inner_ids` deduplication.
+    raw_sender_one.send_event(&outer_one).await.unwrap();
+    raw_sender_two.send_event(&outer_one).await.unwrap();
+    raw_sender_one.send_event(&outer_two).await.unwrap();
+    raw_sender_one
+        .send_event(&sentinel_one_outer)
+        .await
+        .unwrap();
+    raw_sender_two
+        .send_event(&sentinel_two_outer)
+        .await
+        .unwrap();
 
     let mut live_chats = Vec::new();
-    loop {
+    let mut saw_sentinel_one = false;
+    let mut saw_sentinel_two = false;
+    while !(saw_sentinel_one && saw_sentinel_two) {
         if let ChannelRunnerEvent::ChatMessage { content, .. } = next_event(&mut live_rx).await {
-            live_chats.push(content.clone());
-            if content == "dedup-sentinel" {
-                break;
+            if content == "dedup-sentinel-one" {
+                saw_sentinel_one = true;
+            }
+            if content == "dedup-sentinel-two" {
+                saw_sentinel_two = true;
+            }
+            live_chats.push(content);
+        }
+    }
+    let live_deliver_once_count = live_chats
+        .iter()
+        .filter(|content| content.as_str() == "deliver-once")
+        .count();
+    assert_eq!(live_deliver_once_count, 1);
+
+    // Confirm both relays delivered `outer_one` on the shared notification stream.
+    let mut outer_one_relays = HashSet::new();
+    while let Ok(notification) = raw_notifications.try_recv() {
+        if let RelayPoolNotification::Event {
+            relay_url, event, ..
+        } = notification
+        {
+            if event.id == outer_one.id {
+                outer_one_relays.insert(relay_url);
             }
         }
     }
-    assert_eq!(live_chats, vec!["deliver-once", "dedup-sentinel"]);
+    assert_eq!(
+        outer_one_relays.len(),
+        2,
+        "both relays must deliver outer_one so ChannelRunner's seen_ids deduplicates it",
+    );
 
     // A second `ChannelRunner` with `outer_one` in its local database suppresses `outer_two` during subscription backfill.
-    let cached_client = connect_memory_client(&relay_url).await;
+    let cached_client = connect_memory_client(&relay_one_url).await;
     cached_client
         .database()
         .save_event(&outer_one)
@@ -829,10 +953,10 @@ async fn dedup_drops_duplicate_outer_and_rewrapped_inner_events() {
     let mut saw_sentinel = false;
     while !(saw_warmup && saw_sentinel) {
         if let ChannelRunnerEvent::ChatMessage { content, .. } = next_event(&mut cached_rx).await {
-            if content == "dedup-warmup" {
+            if content == "dedup-warmup-one" {
                 saw_warmup = true;
             }
-            if content == "dedup-sentinel" {
+            if content == "dedup-sentinel-one" {
                 saw_sentinel = true;
             }
             replay_chats.push(content);
@@ -841,15 +965,15 @@ async fn dedup_drops_duplicate_outer_and_rewrapped_inner_events() {
 
     // Send one live tail event after backfill so any remaining duplicate delivery would appear before it.
     let tail_inner = EventBuilder::new(Kind::ChannelMessage, "dedup-tail")
-        .custom_created_at(Timestamp::from_secs(1_700_000_103))
+        .custom_created_at(Timestamp::from_secs(1_700_000_104))
         .build(sender_keys.public_key())
         .sign_with_keys(&sender_keys)
         .unwrap();
-    raw_sender
+    raw_sender_one
         .send_event(&wrap_signed_inner_event(
             &channel_keys,
             &tail_inner,
-            Some(Timestamp::from_secs(1_700_000_103)),
+            Some(Timestamp::from_secs(1_700_000_104)),
         ))
         .await
         .unwrap();
@@ -868,7 +992,7 @@ async fn dedup_drops_duplicate_outer_and_rewrapped_inner_events() {
         .filter(|content| content.as_str() == "deliver-once")
         .count();
     assert_eq!(deliver_once_count, 1);
-    assert!(replay_chats.iter().any(|c| c == "dedup-sentinel"));
+    assert!(replay_chats.iter().any(|c| c == "dedup-sentinel-one"));
 }
 
 #[tokio::test]
@@ -932,7 +1056,7 @@ async fn sender_and_channel_filters_drop_wrong_channel_wrong_key_and_forged_inne
     );
     raw_sender.send_event(&wrong_key_outer).await.unwrap();
 
-    // An outer event with tampered inner content fails inner signature verification and is dropped.
+    // An outer event with tampered inner content fails inner id verification and is dropped.
     let forged_author = Keys::generate();
     let valid_inner = EventBuilder::new(Kind::ChannelMessage, "original-signed-text")
         .build(forged_author.public_key())
@@ -940,6 +1064,8 @@ async fn sender_and_channel_filters_drop_wrong_channel_wrong_key_and_forged_inne
         .unwrap();
     let mut tampered_value = serde_json::to_value(&valid_inner).unwrap();
     tampered_value["content"] = serde_json::Value::String("forged-content".to_string());
+    let tampered_inner: Event = serde_json::from_value(tampered_value.clone()).unwrap();
+    assert!(!tampered_inner.verify_id());
     let tampered_json = serde_json::to_string(&tampered_value).unwrap();
     let forged_outer = wrap_outer_event(
         &channel_a.channel_id_hex(),
@@ -947,6 +1073,32 @@ async fn sender_and_channel_filters_drop_wrong_channel_wrong_key_and_forged_inne
         None,
     );
     raw_sender.send_event(&forged_outer).await.unwrap();
+
+    // An outer event with a valid inner id and a mismatched Schnorr signature fails signature verification and is dropped.
+    let bad_sig_victim = Keys::generate();
+    let bad_sig_attacker = Keys::generate();
+    let mut unsigned_victim = EventBuilder::new(Kind::ChannelMessage, "forged-sig-content")
+        .build(bad_sig_victim.public_key());
+    unsigned_victim.ensure_id();
+    let attacker_signed = EventBuilder::new(Kind::ChannelMessage, "attacker-signed")
+        .build(bad_sig_attacker.public_key())
+        .sign_with_keys(&bad_sig_attacker)
+        .unwrap();
+    let mut bad_sig_value = serde_json::to_value(&unsigned_victim).unwrap();
+    bad_sig_value["sig"] = serde_json::Value::String(attacker_signed.sig.to_string());
+    let bad_sig_inner: Event = serde_json::from_value(bad_sig_value.clone()).unwrap();
+    assert!(
+        bad_sig_inner.verify_id(),
+        "forged signature inner event must pass verify_id before Schnorr signature verification",
+    );
+    assert!(!bad_sig_inner.verify_signature());
+    let bad_sig_json = serde_json::to_string(&bad_sig_value).unwrap();
+    let bad_sig_outer = wrap_outer_event(
+        &channel_a.channel_id_hex(),
+        encrypt_inner_event_raw(&bad_sig_json, channel_a.shared_secret),
+        None,
+    );
+    raw_sender.send_event(&bad_sig_outer).await.unwrap();
 
     // Outer events with empty content or malformed base64 must be ignored without breaking `ChannelRunner`.
     let empty_outer = wrap_outer_event(&channel_a.channel_id_hex(), String::new(), None);
@@ -986,44 +1138,106 @@ async fn sender_and_channel_filters_drop_wrong_channel_wrong_key_and_forged_inne
     assert!(!members.contains(&PublicKey::from(b_author.public_key())));
     assert!(!members.contains(&PublicKey::from(wrong_key_author.public_key())));
     assert!(!members.contains(&PublicKey::from(forged_author.public_key())));
+    assert!(!members.contains(&PublicKey::from(bad_sig_victim.public_key())));
+    assert!(!members.contains(&PublicKey::from(bad_sig_attacker.public_key())));
 }
 
 #[tokio::test]
-async fn profile_precedence_and_identity_modes() {
+async fn in_channel_profiles_override_external_fetches_and_respect_identity_modes() {
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x77; 16]));
 
     let alice_keys = Keys::generate();
     let bob_keys = Keys::generate();
+    let carol_keys = Keys::generate();
     let alice_pk: PublicKey = alice_keys.public_key().into();
     let bob_pk: PublicKey = bob_keys.public_key().into();
+    let carol_pk: PublicKey = carol_keys.public_key().into();
 
-    // Publish a public NIP-01 kind-0 profile for Bob before joining the channel.
+    // Publish public NIP-01 kind-0 profiles for Alice, Bob, and Carol before joining the channel.
     let public_client = connect_client(&relay_url).await;
-    let bob_public_meta = Metadata::new().name("Bob Public");
-    let bob_public_event = EventBuilder::metadata(&bob_public_meta)
-        .build(bob_keys.public_key())
-        .sign_with_keys(&bob_keys)
-        .unwrap();
-    public_client.send_event(&bob_public_event).await.unwrap();
+    for (keys, name) in [
+        (&alice_keys, "Alice Public"),
+        (&bob_keys, "Bob Public"),
+        (&carol_keys, "Carol Public"),
+    ] {
+        let public_event = EventBuilder::metadata(&Metadata::new().name(name))
+            .build(keys.public_key())
+            .sign_with_keys(keys)
+            .unwrap();
+        public_client.send_event(&public_event).await.unwrap();
+    }
 
-    // Alice uses a Generated identity and Bob uses an Imported identity.
+    // Alice uses a Generated identity and Bob uses an Imported identity with event storage enabled
+    // so the test can confirm Bob's external profile fetch for Alice completed on MockRelay.
     let (alice_handle, mut alice_rx) = ChannelRunner::new(channel_keys.clone())
         .with_identity(generated_identity(&alice_keys, "Alice Generated"))
         .unwrap()
         .run(connect_client(&relay_url).await)
         .await
         .unwrap();
+    let bob_client = connect_memory_client(&relay_url).await;
     let (bob_handle, mut bob_rx) = ChannelRunner::new(channel_keys.clone())
         .with_identity(imported_identity(&bob_keys))
         .unwrap()
-        .run(connect_client(&relay_url).await)
+        .run(bob_client.clone())
         .await
         .unwrap();
 
     // Bob learns Alice's Generated profile from Alice's encrypted in-channel kind-0 event.
     wait_for_profile_name(&mut bob_rx, &bob_handle, alice_pk, "Alice Generated").await;
+
+    // Carol speaks in the channel so Bob runs a second external fetch. Wait until Bob's local
+    // database stores Alice's fetched public kind-0 and a chat sentinel drains profile updates.
+    let carol_chat = EventBuilder::new(Kind::ChannelMessage, "carol joined")
+        .build(carol_keys.public_key())
+        .sign_with_keys(&carol_keys)
+        .unwrap();
+    public_client
+        .send_event(&wrap_signed_inner_event(&channel_keys, &carol_chat, None))
+        .await
+        .unwrap();
+    wait_for_profile_name(&mut bob_rx, &bob_handle, carol_pk, "Carol Public").await;
+
+    let alice_public_filter = Filter::new()
+        .author(alice_keys.public_key())
+        .kind(Kind::Metadata)
+        .limit(1);
+    let fetch_deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        if !bob_client
+            .database()
+            .query(alice_public_filter.clone())
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < fetch_deadline,
+            "timed out waiting for Bob's external kind-0 fetch for Alice to complete",
+        );
+        tokio::task::yield_now().await;
+    }
+
+    alice_handle
+        .dispatch_signed(ChannelMessageDraft::text(
+            "after-alice-public-fetch",
+            vec![],
+        ))
+        .await
+        .unwrap();
+    wait_for_chat(&mut bob_rx, "after-alice-public-fetch").await;
+    assert_eq!(
+        bob_handle
+            .member_profile(&alice_pk)
+            .and_then(|p| p.name)
+            .as_deref(),
+        Some("Alice Generated"),
+        "an external public kind-0 fetch must not overwrite an existing in-channel profile",
+    );
 
     // Bob speaks in the channel so Alice discovers Bob and fetches Bob's public kind-0 profile.
     bob_handle
@@ -1033,7 +1247,7 @@ async fn profile_precedence_and_identity_modes() {
     wait_for_chat(&mut alice_rx, "bob joined").await;
     wait_for_profile_name(&mut alice_rx, &alice_handle, bob_pk, "Bob Public").await;
 
-    // An `NostrIdentity::Imported` identity must not publish an encrypted kind-0 event inside the channel.
+    // A `NostrIdentity::Imported` identity must not publish an encrypted kind-0 event inside the channel.
     let outer_events = public_client
         .fetch_events(channel_outer_filter(&channel_keys), Duration::from_secs(5))
         .await
@@ -1080,6 +1294,29 @@ async fn profile_precedence_and_identity_modes() {
         Some("Bob InChannel"),
     );
 
+    // An equal-timestamp in-channel kind-0 event must not overwrite the current in-channel profile.
+    let bob_v2_equal = EventBuilder::metadata(&Metadata::new().name("Bob Equal"))
+        .custom_created_at(Timestamp::from_secs(1_700_000_200))
+        .build(bob_keys.public_key())
+        .sign_with_keys(&bob_keys)
+        .unwrap();
+    public_client
+        .send_event(&wrap_signed_inner_event(&channel_keys, &bob_v2_equal, None))
+        .await
+        .unwrap();
+    bob_handle
+        .dispatch_signed(ChannelMessageDraft::text("after-equal-profile", vec![]))
+        .await
+        .unwrap();
+    wait_for_chat(&mut alice_rx, "after-equal-profile").await;
+    assert_eq!(
+        alice_handle
+            .member_profile(&bob_pk)
+            .and_then(|p| p.name)
+            .as_deref(),
+        Some("Bob InChannel"),
+    );
+
     // A newer in-channel kind-0 event replaces the older in-channel profile.
     let bob_v3 = EventBuilder::metadata(&Metadata::new().name("Bob Newer"))
         .custom_created_at(Timestamp::from_secs(1_700_000_300))
@@ -1091,6 +1328,52 @@ async fn profile_precedence_and_identity_modes() {
         .await
         .unwrap();
     wait_for_profile_name(&mut alice_rx, &alice_handle, bob_pk, "Bob Newer").await;
+    wait_for_profile_name(&mut bob_rx, &bob_handle, bob_pk, "Bob Newer").await;
+
+    // `publish_profile` returns `Ok(None)` when the profile matches the fold and `Ok(Some(_))` when it changes.
+    let unchanged = bob_handle
+        .publish_profile(
+            NostrProfile {
+                name: Some("Bob Newer".to_string()),
+                ..Default::default()
+            },
+            &bob_keys,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged, None);
+
+    let published_id = bob_handle
+        .publish_profile(
+            NostrProfile {
+                name: Some("Bob Published".to_string()),
+                ..Default::default()
+            },
+            &bob_keys,
+        )
+        .await
+        .unwrap();
+    assert!(published_id.is_some());
+    assert_eq!(
+        bob_handle
+            .member_profile(&bob_pk)
+            .and_then(|p| p.name)
+            .as_deref(),
+        Some("Bob Published"),
+    );
+    wait_for_profile_name(&mut alice_rx, &alice_handle, bob_pk, "Bob Published").await;
+
+    let repeated = bob_handle
+        .publish_profile(
+            NostrProfile {
+                name: Some("Bob Published".to_string()),
+                ..Default::default()
+            },
+            &bob_keys,
+        )
+        .await
+        .unwrap();
+    assert_eq!(repeated, None);
 }
 
 #[tokio::test]
@@ -1132,10 +1415,40 @@ async fn dispatch_fails_without_local_apply_when_no_relay_accepts() {
             .is_none(),
         "event stream must close after shutdown",
     );
+
+    // Dropping every `ChannelRunnerHandle` clone without calling `shutdown` also closes the event stream.
+    let (drop_handle, mut drop_rx) =
+        ChannelRunner::new(ChannelKeys::from_channel_secret(&ChannelSecret([0x89; 16])))
+            .with_identity(imported_identity(&Keys::generate()))
+            .unwrap()
+            .run(connect_client(&relay_url).await)
+            .await
+            .unwrap();
+    let drop_clone = drop_handle.clone();
+    drop(drop_handle);
+    tokio::task::yield_now().await;
+    let still_open = loop {
+        match drop_rx.try_recv() {
+            Ok(ChannelRunnerEvent::ReplayComplete) => {}
+            other => break other,
+        }
+    };
+    assert!(
+        matches!(still_open, Err(mpsc::error::TryRecvError::Empty)),
+        "runner must stay open while another handle clone remains",
+    );
+    drop(drop_clone);
+    assert!(
+        tokio::time::timeout(EVENT_TIMEOUT, drop_rx.recv())
+            .await
+            .expect("dropping the last handle clone must close the event stream")
+            .is_none(),
+        "event stream must close after dropping every handle clone",
+    );
 }
 
 #[tokio::test]
-async fn bincode_one_mib_payload_limit() {
+async fn decode_bincode_enforces_one_mib_payload_limit() {
     const ONE_MIB: usize = 1 << 20;
     let keys = Keys::generate();
 
