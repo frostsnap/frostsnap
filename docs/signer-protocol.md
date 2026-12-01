@@ -99,7 +99,7 @@ device they are from and which devices they are for (section 2).
 
 A v1 third-party signer has no downstream port and need not forward anything. A USB signer can't
 sit behind a Frostsnap device unless it also speaks that UART link. If one speaks it, the Frostsnap
-device forwards its messages as it would any other device's. But the app won't upgrade Frostsnap
+device forwards its messages the same way it forwards any other device's. But the app won't upgrade Frostsnap
 firmware until it is unplugged, because the image would be forwarded to it, and Frostsnap
 firmware waits for every device behind it to take each chunk. That holds for any signer that has
 announced behind a Frostsnap device, including one the app refused. The app keeps a record of the
