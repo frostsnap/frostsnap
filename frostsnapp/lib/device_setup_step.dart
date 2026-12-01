@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:frostsnap/animated_gradient_card.dart';
 import 'package:frostsnap/device_action_upgrade.dart';
 import 'package:frostsnap/device_identity_art.dart';
@@ -24,10 +25,18 @@ class DeviceSetupProtocol {
     ConnectedDevice device,
   ) => device.firmwareUpgradeEligibility();
 
-  Future<void> updateNamePreview(DeviceId id, String name) =>
+  /// Whether the device was sent the name. A name it can't take, like one
+  /// past the length limit that an IME is still composing, isn't sent.
+  bool updateNamePreview(DeviceId id, String name) {
+    try {
       coord.updateNamePreview(id: id, name: name);
+      return true;
+    } on AnyhowException {
+      return false;
+    }
+  }
 
-  Future<void> sendCancel(DeviceId id) => coord.sendCancel(id: id);
+  void sendCancel(DeviceId id) => coord.sendCancel(id: id);
 }
 
 /// The ids in [names] whose chosen name collides (case-insensitively, after
@@ -78,6 +87,13 @@ class DeviceSetupController extends ChangeNotifier {
   final Map<DeviceId, String> _names = {};
   Set<DeviceId> _participants = const {};
 
+  /// Whether the user is naming the devices. The page turns this off once the
+  /// names are settled and something else sends them, and dispose turns it off
+  /// for good. While it's off a device that comes back gets no preview, and an
+  /// edit is ignored, such as a late one from a name field still sliding off
+  /// screen.
+  bool editing = true;
+
   /// Replays the latest update, so a list mounted at any time starts from the
   /// same devices this controller sees.
   Stream<DeviceListUpdate> get updates => _updatesStream;
@@ -115,30 +131,50 @@ class DeviceSetupController extends ChangeNotifier {
 
   void _onDeviceListUpdate(DeviceListUpdate update) {
     _devices = update.state.devices;
-    for (final change in update.changes) {
-      if (change.kind != DeviceListChangeKind.added) continue;
-      final name = _names[change.device.id];
-      if (name != null) _protocol.updateNamePreview(change.device.id, name);
+    if (editing) {
+      for (final change in update.changes) {
+        if (change.kind != DeviceListChangeKind.added) continue;
+        _preview(change.device.id);
+      }
     }
     _updates.add(update);
     notifyListeners();
   }
 
-  Future<void> setDeviceName(DeviceId id, String name) async {
+  /// Shows every connected device its name again, for one that may have lost
+  /// it to a cancel or to a reconnect while previews were off.
+  void previewNamesAgain() {
+    for (final device in _devices) {
+      _preview(device.id);
+    }
+  }
+
+  void _preview(DeviceId id) {
+    final name = _names[id];
+    if (name != null) _protocol.updateNamePreview(id, name);
+  }
+
+  void setDeviceName(DeviceId id, String name) {
+    if (!editing) return;
     final trimmed = name.trim();
     if (trimmed.isNotEmpty) {
+      // A name the device can't take changes nothing, so the device and this
+      // keep the last name it was shown.
+      if (!_protocol.updateNamePreview(id, trimmed)) return;
       _names[id] = trimmed;
-      notifyListeners();
-      await _protocol.updateNamePreview(id, trimmed);
     } else {
       _names.remove(id);
-      notifyListeners();
-      await _protocol.sendCancel(id);
+      _protocol.sendCancel(id);
     }
+    notifyListeners();
   }
 
   /// The devices confirmed for the wallet by the last [confirm].
   Set<DeviceId> get participants => _participants;
+
+  /// Keygen panics a device that finalizes without a name, so every
+  /// participant needs one, even one that has since disconnected.
+  bool get participantsNamed => _participants.every(_names.containsKey);
 
   /// Freezes the connected devices as the wallet's participants, replacing any
   /// earlier confirmation, and returns them.
@@ -149,6 +185,7 @@ class DeviceSetupController extends ChangeNotifier {
 
   @override
   void dispose() {
+    editing = false;
     _sub.cancel();
     _updates.close();
     for (final device in _devices) {
