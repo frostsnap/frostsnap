@@ -1,4 +1,4 @@
-use super::chain_sync::ChainClient;
+use super::{chain_sync::ChainClient, coins::FrozenCoins, send::CoinChoice};
 use crate::persist::Persisted;
 use anyhow::{anyhow, Context, Result};
 use bdk_chain::{
@@ -48,6 +48,8 @@ pub type WalletIndexedTxGraphChangeSet =
 pub struct CoordSuperWallet {
     pub(super) tx_graph: Persisted<WalletIndexedTxGraph>,
     pub(super) chain: Persisted<local_chain::LocalChain>,
+    /// Coins the user has frozen. Local to this database — see [`super::coins`].
+    pub(super) frozen: Persisted<FrozenCoins>,
     pub(super) chain_client: ChainClient,
     pub network: bitcoin::Network,
     pub(super) db: Arc<Mutex<rusqlite::Connection>>,
@@ -87,11 +89,14 @@ impl CoordSuperWallet {
             bitcoin::constants::genesis_block(network).block_hash(),
         )
         .context("loading chain from database")?;
+        let frozen =
+            Persisted::new(&mut *db_, ()).context("loading frozen coins from the database")?;
         drop(db_);
 
         Ok(Self {
             tx_graph,
             chain,
+            frozen,
             chain_client,
             db,
             network,
@@ -479,49 +484,69 @@ impl CoordSuperWallet {
         self.chain_client.reconnect()
     }
 
+    /// The most a send to `target_addresses` can pay at `feerate` from the coins `coins` lets it
+    /// draw on, once the fee for spending them is paid: send max's amount, and the ceiling the
+    /// amount field checks against. Negative when those coins cannot cover even the fee.
+    ///
+    /// Automatic counts every unfrozen coin worth more than its own spend cost, the largest
+    /// `max_inputs` of them with a cap: what automatic send max spends. Frozen coins are left out
+    /// before the cap, so they never take a place under it. Manual counts every named coin
+    /// whatever it is worth, because a manual send spends them all, and nothing at all when more
+    /// coins are named than `max_inputs`, because the devices could not sign that send. It is
+    /// lenient where planning is strict: a named coin since spent or frozen is skipped rather than
+    /// refused, so the figure stays a useful hint while the user fixes their choice, and
+    /// [`Self::plan_send`] refuses that coin by name. A coin gone that way still counts against
+    /// the cap, so the figure does not offer a send the choice as made could not be.
     pub fn calculate_avaliable_value(
         &mut self,
         master_appkey: MasterAppkey,
         target_addresses: impl IntoIterator<Item = bitcoin::Address>,
         feerate: f32,
         max_inputs: Option<usize>,
+        coins: &CoinChoice,
     ) -> i64 {
-        self.lazily_initialize_key(master_appkey);
-        use bdk_coin_select::{
-            Candidate, Drain, FeeRate, Target, TargetFee, TargetOutputs, TR_KEYSPEND_TXIN_WEIGHT,
-            TXOUT_BASE_WEIGHT,
+        let values = match coins {
+            CoinChoice::Manual(named) if max_inputs.is_some_and(|max| named.len() > max) => {
+                return 0
+            }
+            CoinChoice::Manual(named) => self
+                .unfrozen_unspent(master_appkey)
+                .into_iter()
+                .filter(|(_, utxo)| named.contains(&utxo.outpoint))
+                .map(|(_, utxo)| utxo.txout.value.to_sat())
+                .collect(),
+            CoinChoice::Automatic => self.unfrozen_values(master_appkey),
         };
+        let spend = match coins {
+            CoinChoice::Automatic => Spend::Spendable { max_inputs },
+            CoinChoice::Manual(_) => Spend::All,
+        };
+        spendable_excess(&values, target_addresses, feerate, spend)
+    }
 
-        let feerate = FeeRate::from_sat_per_vb(feerate);
-        let target = Target {
-            fee: TargetFee::from_feerate(feerate),
-            outputs: TargetOutputs::fund_outputs(
-                target_addresses
-                    .into_iter()
-                    .map(|addr| (TXOUT_BASE_WEIGHT + addr.script_pubkey().len() as u64 * 4, 0)),
-            ),
-        };
-        let candidates = self
-            .tx_graph
-            .graph()
-            .filter_chain_unspents(
-                self.chain.as_ref(),
-                self.chain.tip().block_id(),
-                CanonicalizationParams::default(),
-                self.tx_graph
-                    .index
-                    .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
-            )
-            .map(|(_path, utxo)| Candidate {
-                input_count: 1,
-                value: utxo.txout.value.to_sat(),
-                weight: TR_KEYSPEND_TXIN_WEIGHT,
-                is_segwit: true,
-            })
+    /// What automatic send max could pay if no coin were frozen and nothing capped the inputs.
+    /// Beside [`Self::calculate_avaliable_value`] it tells a form whether an amount the
+    /// unfrozen coins cannot cover is one the frozen coins would.
+    pub fn calculate_avaliable_value_if_unfrozen(
+        &mut self,
+        master_appkey: MasterAppkey,
+        target_addresses: impl IntoIterator<Item = bitcoin::Address>,
+        feerate: f32,
+    ) -> i64 {
+        let values = self
+            .unspent(master_appkey)
+            .into_iter()
+            .map(|(_, utxo)| utxo.txout.value.to_sat())
             .collect::<Vec<_>>();
+        let spend = Spend::Spendable { max_inputs: None };
+        spendable_excess(&values, target_addresses, feerate, spend)
+    }
 
-        let cs = super::coin_select::select_spendable(&candidates, feerate, max_inputs);
-        cs.excess(target, Drain::NONE)
+    fn unfrozen_values(&mut self, master_appkey: MasterAppkey) -> Vec<u64> {
+        self.unfrozen_unspent(master_appkey)
+            .into_iter()
+            .map(|(_, utxo)| utxo.txout.value.to_sat())
+            .collect()
     }
 
     pub(super) fn key_index_range(
@@ -601,6 +626,57 @@ impl ConfirmationTime {
             .checked_sub(self.height)
             .map_or(0, |depth| depth + 1)
     }
+}
+
+/// Which of the coins a spendable figure counts.
+enum Spend {
+    /// Every one, whatever it is worth: a manual choice.
+    All,
+    /// Every one worth more than its own spend cost, the largest `max_inputs` of them with a cap.
+    Spendable { max_inputs: Option<usize> },
+}
+
+/// What coins worth `values` leave for `target_addresses` at `feerate`, once the fee for spending
+/// the ones `spend` counts is paid.
+fn spendable_excess(
+    values: &[u64],
+    target_addresses: impl IntoIterator<Item = bitcoin::Address>,
+    feerate: f32,
+    spend: Spend,
+) -> i64 {
+    use super::coin_select::select_spendable;
+    use bdk_coin_select::{
+        Candidate, CoinSelector, Drain, FeeRate, Target, TargetFee, TargetOutputs,
+        TR_KEYSPEND_TXIN_WEIGHT, TXOUT_BASE_WEIGHT,
+    };
+
+    let feerate = FeeRate::from_sat_per_vb(feerate);
+    let target = Target {
+        fee: TargetFee::from_feerate(feerate),
+        outputs: TargetOutputs::fund_outputs(
+            target_addresses
+                .into_iter()
+                .map(|addr| (TXOUT_BASE_WEIGHT + addr.script_pubkey().len() as u64 * 4, 0)),
+        ),
+    };
+    let candidates = values
+        .iter()
+        .map(|&value| Candidate {
+            input_count: 1,
+            value,
+            weight: TR_KEYSPEND_TXIN_WEIGHT,
+            is_segwit: true,
+        })
+        .collect::<Vec<_>>();
+    let cs = match spend {
+        Spend::Spendable { max_inputs } => select_spendable(&candidates, feerate, max_inputs),
+        Spend::All => {
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            cs
+        }
+    };
+    cs.excess(target, Drain::NONE)
 }
 
 #[cfg(test)]

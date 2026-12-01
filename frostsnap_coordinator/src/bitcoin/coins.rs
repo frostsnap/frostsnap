@@ -1,0 +1,331 @@
+//! Coin control: the unspent coins a key holds, as the user sees them, and the ones the user has
+//! frozen.
+//!
+//! Freezing keeps a coin apart. A coin of known provenance the user does not want linked to the
+//! rest, dust sent to trace them, savings set aside — spending any of them alongside other coins
+//! links them on-chain, irreversibly. So a frozen coin is not spent until the user unfreezes it:
+//! automatic coin selection, the gap-stranded rescue and whole-wallet consolidation all leave it
+//! where it is, a plan that names it is refused, and so is a PSBT that spends it (see
+//! [`CoordSuperWallet::template_from_psbt`]) or a built transaction about to start signing (see
+//! [`CoordSuperWallet::frozen_input`]). A signing session already under way when a coin is frozen
+//! is left as it is: the devices have its transaction, and the user can cancel it.
+//!
+//! Freezing is a preference of this app's database and nothing else. It is not part of a key's
+//! backup and is not shared with another coordinator holding the same key: restore the key
+//! elsewhere and every coin is spendable again.
+
+use super::wallet::{ConfirmationTime, CoordSuperWallet, KeychainId, PsbtValidationError};
+use crate::persist::{Persist, SqlTxid};
+use anyhow::{anyhow, Result};
+use bdk_chain::{
+    bitcoin::{self, OutPoint, Psbt},
+    rusqlite_impl::migrate_schema,
+    CanonicalizationParams, ChainPosition, ConfirmationBlockTime, FullTxOut,
+};
+use frostsnap_core::{
+    bitcoin_transaction::TransactionTemplate,
+    tweak::{BitcoinBip32Path, NormalIndex},
+    MasterAppkey,
+};
+use rusqlite::params;
+use std::{cmp::Reverse, collections::BTreeSet, fmt};
+use tracing::{event, Level};
+
+/// One unspent coin of a key, described for the coin list.
+#[derive(Clone, Debug)]
+pub struct Coin {
+    pub outpoint: OutPoint,
+    pub value: u64,
+    pub path: BitcoinBip32Path,
+    pub address: bitcoin::Address,
+    /// `None` while the coin's transaction is unconfirmed.
+    pub confirmation: Option<ConfirmationTime>,
+    pub frozen: bool,
+}
+
+/// A frozen coin a transaction would spend, as a refusal names it to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenSpend {
+    pub outpoint: OutPoint,
+    /// The coin's value and address, the two things the coin list shows it by. Taken from the
+    /// wallet's own record of the coin, not from the transaction that claims to spend it. `None`
+    /// only if the wallet no longer has the coin's transaction.
+    pub shown_as: Option<(u64, bitcoin::Address)>,
+}
+
+/// "1,234,567 sats at bc1q w508 … 7kv8 f3t4": the value, and the address shortened as the coin
+/// list shortens it — the user finds the coin on that list to unfreeze it, and the list never
+/// shows an outpoint. A coin the wallet has lost the transaction of is named by its outpoint.
+impl fmt::Display for FrozenSpend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.shown_as {
+            Some((value, address)) => write!(
+                f,
+                "{} sats at {}",
+                super::send::group_digits(*value),
+                short_address(&address.to_string())
+            ),
+            None => write!(f, "{}", self.outpoint),
+        }
+    }
+}
+
+/// The app's `shortAddress`: eight characters from each end, in groups of four.
+fn short_address(address: &str) -> String {
+    const KEEP: usize = 8;
+    let grouped = |part: &str| {
+        part.as_bytes()
+            .chunks(4)
+            .map(|group| String::from_utf8_lossy(group).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if address.len() <= KEEP * 2 {
+        return grouped(address);
+    }
+    format!(
+        "{} … {}",
+        grouped(&address[..KEEP]),
+        grouped(&address[address.len() - KEEP..])
+    )
+}
+
+/// The outpoints the user has frozen.
+///
+/// Keyed by outpoint alone, not by key: an outpoint names one coin, and each network has its own
+/// database. A row outlives the coin being spent — only unspent coins are ever listed or selected,
+/// so it costs nothing, and a reorg that drops the spend brings the coin back still frozen.
+#[derive(Debug, Default)]
+pub struct FrozenCoins {
+    outpoints: BTreeSet<OutPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenCoinsMutation {
+    Freeze(OutPoint),
+    Unfreeze(OutPoint),
+}
+
+impl FrozenCoins {
+    pub fn contains(&self, outpoint: &OutPoint) -> bool {
+        self.outpoints.contains(outpoint)
+    }
+
+    fn apply(&mut self, mutation: FrozenCoinsMutation) {
+        match mutation {
+            FrozenCoinsMutation::Freeze(outpoint) => self.outpoints.insert(outpoint),
+            FrozenCoinsMutation::Unfreeze(outpoint) => self.outpoints.remove(&outpoint),
+        };
+    }
+}
+
+impl Persist<rusqlite::Connection> for FrozenCoins {
+    type Update = Vec<FrozenCoinsMutation>;
+    type LoadParams = ();
+
+    fn migrate(conn: &mut rusqlite::Connection) -> Result<()> {
+        const SCHEMA_NAME: &str = "frostsnap_frozen_coins";
+        const MIGRATIONS: &[&str] = &[
+            // Version 0
+            "CREATE TABLE IF NOT EXISTS fs_frozen_coins ( \
+                txid TEXT NOT NULL, \
+                vout INTEGER NOT NULL, \
+                PRIMARY KEY (txid, vout) \
+            )",
+        ];
+
+        let db_tx = conn.transaction()?;
+        migrate_schema(&db_tx, SCHEMA_NAME, MIGRATIONS)?;
+        db_tx.commit()?;
+        Ok(())
+    }
+
+    /// A row that does not decode fails the load rather than being skipped: skipping it would
+    /// quietly unfreeze a coin the user froze, and the next automatic send could spend it.
+    fn load(conn: &mut rusqlite::Connection, _: Self::LoadParams) -> Result<Self> {
+        let mut stmt = conn.prepare("SELECT txid, vout FROM fs_frozen_coins")?;
+        let outpoints = stmt
+            .query_map([], |row| {
+                Ok(OutPoint {
+                    txid: row.get::<_, SqlTxid>(0)?.0,
+                    vout: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self { outpoints })
+    }
+
+    fn persist_update(&self, conn: &mut rusqlite::Connection, update: Self::Update) -> Result<()> {
+        for mutation in update {
+            match mutation {
+                FrozenCoinsMutation::Freeze(outpoint) => conn.execute(
+                    "INSERT OR IGNORE INTO fs_frozen_coins (txid, vout) VALUES (?1, ?2)",
+                    params![SqlTxid(outpoint.txid), outpoint.vout],
+                )?,
+                FrozenCoinsMutation::Unfreeze(outpoint) => conn.execute(
+                    "DELETE FROM fs_frozen_coins WHERE txid = ?1 AND vout = ?2",
+                    params![SqlTxid(outpoint.txid), outpoint.vout],
+                )?,
+            };
+        }
+        Ok(())
+    }
+}
+
+impl CoordSuperWallet {
+    /// Every unspent coin of the key, for the coin list: unconfirmed first, then newest
+    /// confirmation first, ties broken by outpoint so the order does not shuffle between rebuilds.
+    pub fn list_coins(&mut self, master_appkey: MasterAppkey) -> Vec<Coin> {
+        let mut coins = self
+            .unspent(master_appkey)
+            .into_iter()
+            .map(|(keychain_index, utxo)| Coin {
+                outpoint: utxo.outpoint,
+                value: utxo.txout.value.to_sat(),
+                path: bip32_path(keychain_index),
+                address: bitcoin::Address::from_script(&utxo.txout.script_pubkey, self.network)
+                    .expect("a taproot script has an address form"),
+                confirmation: match utxo.chain_position {
+                    ChainPosition::Confirmed { anchor, .. } => Some(ConfirmationTime {
+                        height: anchor.block_id.height,
+                        time: anchor.confirmation_time,
+                    }),
+                    ChainPosition::Unconfirmed { .. } => None,
+                },
+                frozen: self.is_frozen(&utxo.outpoint),
+            })
+            .collect::<Vec<_>>();
+        coins.sort_by_key(|coin| {
+            let newest_first = coin.confirmation.as_ref().map(|c| Reverse(c.height));
+            (newest_first, coin.outpoint)
+        });
+        coins
+    }
+
+    /// Freeze a coin, or lift a freeze.
+    ///
+    /// Freezing must name an unspent coin of this key: a freeze is something the user sees in the
+    /// coin list, and one stored against a coin the list never shows would protect nothing while
+    /// looking like it does. Lifting a freeze restricts nothing, so it is allowed for any outpoint
+    /// and does nothing when there is no freeze to lift.
+    pub fn set_coin_frozen(
+        &mut self,
+        master_appkey: MasterAppkey,
+        outpoint: OutPoint,
+        frozen: bool,
+    ) -> Result<()> {
+        if frozen
+            && !self
+                .unspent(master_appkey)
+                .iter()
+                .any(|(_, utxo)| utxo.outpoint == outpoint)
+        {
+            return Err(anyhow!("{outpoint} is not an unspent coin of this wallet"));
+        }
+        let mutation = if frozen {
+            FrozenCoinsMutation::Freeze(outpoint)
+        } else {
+            FrozenCoinsMutation::Unfreeze(outpoint)
+        };
+        // Written before the set changes, and written even when the set already agrees, so the
+        // two only ever differ for the length of a write. Changing the set first would let a
+        // failed unfreeze free a coin the database and the coin list still call frozen, and a
+        // failed freeze show as one until the next launch quietly dropped it. Both writes are
+        // idempotent, so a repeat costs nothing.
+        let mut db = self.db.lock().unwrap();
+        self.frozen.persist_update(&mut *db, vec![mutation])?;
+        self.frozen.MUTATE_NO_PERSIST().apply(mutation);
+        Ok(())
+    }
+
+    pub(super) fn is_frozen(&self, outpoint: &OutPoint) -> bool {
+        self.frozen.contains(outpoint)
+    }
+
+    /// Read a PSBT `master_appkey` is asked to sign, refusing one that spends a frozen coin.
+    ///
+    /// A PSBT is built elsewhere, often by a watch-only wallet that knows nothing of this app's
+    /// freezes, and the device that signs it shows where the money goes, not which coins it comes
+    /// from. Reading it here is the last moment a frozen coin can be noticed. Every input is
+    /// checked, not only the ones this key signs: a frozen outpoint is always a coin this app
+    /// holds, and a transaction spending it links it whichever key signs the rest.
+    pub fn template_from_psbt(
+        &self,
+        psbt: &Psbt,
+        master_appkey: MasterAppkey,
+    ) -> Result<TransactionTemplate, PsbtValidationError> {
+        let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
+        match self.frozen_input(&template) {
+            Some(frozen) => {
+                event!(
+                    Level::DEBUG,
+                    outpoint = frozen.outpoint.to_string(),
+                    "refusing a PSBT that spends a frozen coin"
+                );
+                Err(PsbtValidationError::Other(format!(
+                    "This PSBT spends the frozen coin of {frozen}. To sign this PSBT, unfreeze \
+                     the coin on the Coins page."
+                )))
+            }
+            None => Ok(template),
+        }
+    }
+
+    /// The first coin `template` spends that is frozen now, if any.
+    ///
+    /// For a transaction already built — committed by [`Self::commit_send`] or read from a PSBT —
+    /// and about to be signed: it was checked when it was built, but a coin can be frozen between
+    /// building and signing. Every input is checked, for the reason
+    /// [`Self::template_from_psbt`] gives.
+    pub fn frozen_input(&self, template: &TransactionTemplate) -> Option<FrozenSpend> {
+        let outpoint = template
+            .inputs()
+            .iter()
+            .map(|input| input.outpoint())
+            .find(|outpoint| self.is_frozen(outpoint))?;
+        let shown_as = self.get_txout(outpoint).and_then(|txout| {
+            let address = bitcoin::Address::from_script(&txout.script_pubkey, self.network).ok()?;
+            Some((txout.value.to_sat(), address))
+        });
+        Some(FrozenSpend { outpoint, shown_as })
+    }
+
+    /// Every unspent coin of the key, frozen or not, in the indexer's terms — the one query each
+    /// view of the key's coins is cut from, so the planner, the spendable figure and the coin list
+    /// cannot disagree about what the wallet holds.
+    pub(super) fn unspent(
+        &mut self,
+        master_appkey: MasterAppkey,
+    ) -> Vec<((KeychainId, u32), FullTxOut<ConfirmationBlockTime>)> {
+        self.lazily_initialize_key(master_appkey);
+        self.tx_graph
+            .graph()
+            .filter_chain_unspents(
+                self.chain.as_ref(),
+                self.chain.tip().block_id(),
+                CanonicalizationParams::default(),
+                self.tx_graph
+                    .index
+                    .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
+            )
+            .collect()
+    }
+
+    /// The coins the wallet may spend without being told which: every unspent coin of the key
+    /// that the user has not frozen.
+    pub(super) fn unfrozen_unspent(
+        &mut self,
+        master_appkey: MasterAppkey,
+    ) -> Vec<((KeychainId, u32), FullTxOut<ConfirmationBlockTime>)> {
+        let mut coins = self.unspent(master_appkey);
+        coins.retain(|(_, utxo)| !self.is_frozen(&utxo.outpoint));
+        coins
+    }
+}
+
+pub(super) fn bip32_path(((_, account_keychain), index): (KeychainId, u32)) -> BitcoinBip32Path {
+    BitcoinBip32Path {
+        account_keychain,
+        index: NormalIndex::new(index).expect("bdk never derives a hardened index"),
+    }
+}
