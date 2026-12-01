@@ -65,22 +65,24 @@ void main() {
       expect(find.text('#1 <unknown>'), findsOneWidget);
     });
 
-    testWidgets('a device short of nonces is greyed out and says why', (
-      tester,
-    ) async {
+    testWidgets('a device that can\'t sign this many inputs at once is greyed '
+        'out and says why', (tester) async {
       final changes = await pumpRows(tester, [
         row(1, name: 'Usable', shareIndex: 1),
         row(
           2,
           name: 'Short',
           shareIndex: 2,
-          refusal: const SignerRefusal.tooFewNonces(available: 3, needed: 5),
+          refusal: const SignerRefusal.tooFewNonces(available: 30, needed: 35),
         ),
       ]);
 
       expect(tile(tester, '#2 Short').onChanged, isNull);
       expect(tile(tester, '#1 Usable').onChanged, isNotNull);
-      expect(find.text('has nonces for 3, this needs 5'), findsOneWidget);
+      expect(
+        find.text('can sign 30 inputs at once, this needs 35'),
+        findsOneWidget,
+      );
 
       await tester.tap(find.text('#2 Short'));
       expect(changes, isEmpty);
@@ -131,7 +133,7 @@ void main() {
 
       expect(tile(tester, '#1 Picked').onChanged, isNotNull);
       expect(tile(tester, '#2 Spare').onChanged, isNull);
-      expect(find.textContaining('has nonces for'), findsNothing);
+      expect(find.textContaining('inputs at once'), findsNothing);
     });
   });
 }

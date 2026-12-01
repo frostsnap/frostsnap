@@ -233,7 +233,7 @@ class LoadPsbtPageState extends State<LoadPsbtPage>
           child: Text(
             awaitingSigners == null
                 ? 'Select $threshold device${threshold > 1 ? "s" : ""} to sign with.'
-                : 'Signing this PSBT needs $threshold device${threshold > 1 ? "s" : ""} with a nonce for each of its ${awaitingSigners.unsignedTx.ownedInputCount()} inputs.',
+                : 'Signing this PSBT needs $threshold device${threshold > 1 ? "s" : ""} that can sign all ${awaitingSigners.unsignedTx.ownedInputCount()} of its inputs at once.',
           ),
         ),
         DeviceSelectorList(selection: selection),
