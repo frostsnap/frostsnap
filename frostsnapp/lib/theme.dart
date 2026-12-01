@@ -1,6 +1,7 @@
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
@@ -13,6 +14,82 @@ final blurFilter = ImageFilter.blur(sigmaX: 21, sigmaY: 21);
 const seedColor = Color(0xFF1595B2);
 const cautionColor = Colors.amber;
 const double iconSize = 20.0;
+
+ColorScheme lightColorScheme() =>
+    ColorScheme.fromSeed(seedColor: seedColor, brightness: Brightness.light);
+
+ColorScheme darkColorScheme() =>
+    ColorScheme.fromSeed(seedColor: seedColor, brightness: Brightness.dark);
+
+/// The app's theme for [colorScheme], in the app's font.
+ThemeData appTheme(ColorScheme colorScheme) {
+  final baseTheme = ThemeData(useMaterial3: true, colorScheme: colorScheme);
+  return baseTheme.copyWith(
+    textTheme: GoogleFonts.notoSansTextTheme(baseTheme.textTheme),
+  );
+}
+
+ThemeMode themeModeFor(Appearance? chosen, {required bool isDesktop}) =>
+    switch (resolveAppearance(chosen, isDesktop: isDesktop)) {
+      Appearance.system => ThemeMode.system,
+      Appearance.light => ThemeMode.light,
+      Appearance.dark => ThemeMode.dark,
+    };
+
+final Map<Color, Color> _lightAccents = {};
+
+/// For screens that paint black edge to edge, such as device prompts and
+/// camera viewfinders: light system icons in either appearance, over the
+/// app's transparent navigation bar.
+const blackSurfaceOverlayStyle = SystemUiOverlayStyle(
+  statusBarIconBrightness: Brightness.light,
+  statusBarBrightness: Brightness.dark,
+  systemNavigationBarColor: Colors.transparent,
+  systemNavigationBarIconBrightness: Brightness.light,
+);
+
+/// [accent] as the dark theme has always shown it, or — in the light theme —
+/// the same hue at tone 40. Saturated accents such as amber, orange and green
+/// fall well below 4.5:1 on a light surface; tone 40 clears it.
+Color legibleAccent(ThemeData theme, Color accent) {
+  if (theme.brightness == Brightness.dark) return accent;
+  return _lightAccents.putIfAbsent(
+    accent,
+    () => ColorScheme.fromSeed(
+      seedColor: accent,
+      brightness: Brightness.light,
+      dynamicSchemeVariant: DynamicSchemeVariant.fidelity,
+    ).primary,
+  );
+}
+
+/// Gives device prompts the dark theme whatever the app's appearance.
+///
+/// A device prompt is drawn black to mirror the device's own screen; dark
+/// text on it would vanish in the light theme.
+class DevicePromptTheme extends StatelessWidget {
+  final Widget child;
+
+  const DevicePromptTheme({super.key, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final ambient = Theme.of(context);
+    if (ambient.brightness == Brightness.dark) return child;
+    final scheme = darkColorScheme();
+    final base = ThemeData(useMaterial3: true, colorScheme: scheme);
+    // Keep the app's fonts; only the colours change.
+    final textTheme = ambient.textTheme.apply(
+      bodyColor: scheme.onSurface,
+      displayColor: scheme.onSurface,
+      decorationColor: scheme.onSurface,
+    );
+    return Theme(
+      data: base.copyWith(textTheme: textTheme),
+      child: child,
+    );
+  }
+}
 
 /// The appearance to use when the user has not picked one.
 ///
@@ -120,6 +197,7 @@ Future<T?> showAppBottomSheet<T>(
   bool isDismissible = true,
   bool showDragHandle = false,
   Clip? clipBehavior,
+  Color Function(BuildContext context)? surface,
 }) {
   // This is the one sanctioned showModalBottomSheet call; the
   // `check-safe-area-surfaces` lint guard forbids it everywhere else.
@@ -131,7 +209,14 @@ Future<T?> showAppBottomSheet<T>(
     showDragHandle: showDragHandle,
     clipBehavior: clipBehavior,
     useSafeArea: true,
-    builder: (context) => SafeArea(top: false, child: builder(context)),
+    builder: (context) {
+      final content = SafeArea(top: false, child: builder(context));
+      // Painted outside the safe area, so the sheet's colour runs under the
+      // home indicator as well.
+      return surface == null
+          ? content
+          : Material(color: surface(context), child: content);
+    },
   );
 }
 
@@ -142,17 +227,20 @@ Future<T?> showBottomSheetOrDialog<T>(
   Color? backgroundColor,
 }) {
   final windowSize = WindowSizeContext.of(context);
-  backgroundColor = backgroundColor ?? Theme.of(context).colorScheme.surface;
   final scrollController = ScrollController();
+  // Resolved inside the route, so an open sheet follows the theme when the
+  // system appearance changes under it.
+  Color background(BuildContext context) =>
+      backgroundColor ?? Theme.of(context).colorScheme.surface;
 
-  final column = ConstrainedBox(
+  Widget column(BuildContext context) => ConstrainedBox(
     constraints: BoxConstraints(maxWidth: 580),
     child: Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         TopBar(
           title: title,
-          backgroundColor: backgroundColor,
+          backgroundColor: background(context),
           scrollController: scrollController,
         ),
         Flexible(
@@ -168,16 +256,19 @@ Future<T?> showBottomSheetOrDialog<T>(
       ? showDialog<T>(
           context: context,
           builder: (context) => Dialog(
-            backgroundColor: backgroundColor,
+            backgroundColor: background(context),
             clipBehavior: Clip.hardEdge,
-            child: column,
+            child: column(context),
           ),
         )
       : showAppBottomSheet<T>(
           context,
           clipBehavior: Clip.hardEdge,
-          backgroundColor: backgroundColor,
-          builder: (context) => column,
+          // The sheet's own colour is fixed when it opens, so the content
+          // paints the background instead.
+          backgroundColor: Colors.transparent,
+          surface: background,
+          builder: column,
         );
 
   // FIXME: Actually this is not quite right since showDialog returns before the

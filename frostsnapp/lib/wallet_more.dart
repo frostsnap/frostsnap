@@ -276,6 +276,7 @@ class _WalletMoreState extends State<WalletMore> {
 }
 
 void showExportWalletDialog(BuildContext context, String descriptor) async {
+  // Light in either appearance: QR codes scan most reliably dark-on-light.
   final theme = Theme.of(context).copyWith(
     colorScheme: ColorScheme.fromSeed(
       brightness: Brightness.light,
