@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/src/rust/api/port.dart';
 
+enum UsbPermissionStatus { none, asking, denied }
+
 class HostPortHandler {
   // Let's us call functionality like list ports and open port
   static const MethodChannel _mainChannel = MethodChannel(
@@ -21,13 +23,30 @@ class HostPortHandler {
     'com.frostsnap/usb_permissions_channel',
   );
 
+  // Frostsnap's USB ids (see device_filter.xml)
+  static const _frostsnapVid = 12346;
+  static const _frostsnapPid = 4097;
+
   final FfiSerial ffiserial;
   StreamSubscription<PortOpen>? _rustPortEventsSubscription;
   StreamSubscription<UsbSystemEvent>? _systemUsbEventsSubscription;
   final Map<String, PortDesc> _approvedSystemDevices = {};
   static Stream<UsbSystemEvent>? _systemEventsStream;
+  // Plugged in devices the user hasn't allowed us to use
+  final Map<String, PortDesc> _unapprovedDevices = {};
+  late final AppLifecycleListener _lifecycleListener;
+  final ValueNotifier<UsbPermissionStatus> permissionStatus = ValueNotifier(
+    UsbPermissionStatus.none,
+  );
 
   HostPortHandler(this.ffiserial) {
+    _lifecycleListener = AppLifecycleListener(onResume: _onResume);
+    // Devices plugged in before we started may have been denied already
+    listDevices().then((devices) async {
+      for (final device in devices.where(_isFrostsnap)) {
+        await _checkPermission(device, UsbPermissionStatus.denied);
+      }
+    });
     _usbPermissionsChannel.setMethodCallHandler(_handleNativeDeviceApproved);
     _systemUsbEventsSubscription = getSystemUsbEventsStream().listen(
       _handleSystemUsbEvent,
@@ -68,10 +87,83 @@ class HostPortHandler {
     );
     if (systemEvent.type == UsbSystemEventType.detached) {
       _approvedSystemDevices.remove(id);
+      _unapprovedDevices.remove(id);
       _updateFfiAvailablePorts();
-    } else if (systemEvent.type == UsbSystemEventType.attached) {
-      // device attached but not yet approved so there's nothing much we need to do.
+      _setPermissionStatus(permissionStatus.value);
+    } else if (systemEvent.type == UsbSystemEventType.attached &&
+        _isFrostsnap(systemEvent.device)) {
+      // Android is about to ask the user unless they chose "always open".
+      // Give an already approved device a moment to come through first.
+      Future.delayed(const Duration(milliseconds: 500), () async {
+        if (_approvedSystemDevices.containsKey(id)) return;
+        await _checkPermission(systemEvent.device, UsbPermissionStatus.asking);
+      });
     }
+  }
+
+  static bool _isFrostsnap(PortDesc device) =>
+      device.vid == _frostsnapVid && device.pid == _frostsnapPid;
+
+  Future<void> _checkPermission(
+    PortDesc device,
+    UsbPermissionStatus ifMissing,
+  ) async {
+    final granted = await hasPermission(device.id);
+    if (granted == null) return;
+    if (granted) {
+      _approve(device);
+    } else {
+      _unapprovedDevices[device.id] = device;
+      _setPermissionStatus(ifMissing);
+    }
+  }
+
+  void _onResume() {
+    if (_unapprovedDevices.isEmpty) return;
+    // Android records the user's answer as its dialog closes, which can be
+    // just after we resume.
+    Future.delayed(const Duration(seconds: 1), () async {
+      for (final device in _unapprovedDevices.values.toList()) {
+        final granted = await hasPermission(device.id);
+        if (granted == null) {
+          _unapprovedDevices.remove(device.id);
+        } else if (granted) {
+          _approve(device);
+        }
+      }
+      _setPermissionStatus(UsbPermissionStatus.denied);
+    });
+  }
+
+  /// Ask Android for permission again for devices the user denied
+  Future<void> retryPermission() async {
+    for (final device in _unapprovedDevices.values.toList()) {
+      _setPermissionStatus(UsbPermissionStatus.asking);
+      try {
+        final granted = await _mainChannel.invokeMethod<bool>(
+          'requestPermission',
+          {'id': device.id},
+        );
+        if (granted == true) _approve(device);
+      } on PlatformException catch (e) {
+        debugPrint("HostPortHandler.retryPermission Error: $e");
+        if (e.code == "DEVICE_NOT_FOUND") _unapprovedDevices.remove(device.id);
+      }
+    }
+    _setPermissionStatus(UsbPermissionStatus.denied);
+  }
+
+  void _approve(PortDesc device) {
+    _unapprovedDevices.remove(device.id);
+    _approvedSystemDevices[device.id] = device;
+    _updateFfiAvailablePorts();
+    _setPermissionStatus(permissionStatus.value);
+  }
+
+  void _setPermissionStatus(UsbPermissionStatus status) {
+    permissionStatus.value = _unapprovedDevices.isEmpty
+        ? UsbPermissionStatus.none
+        : status;
   }
 
   Future<dynamic> _handleNativeDeviceApproved(MethodCall call) async {
@@ -81,8 +173,7 @@ class HostPortHandler {
         final vid = details['vid'] as int;
         final pid = details['pid'] as int;
         final id = details['id'] as String;
-        _approvedSystemDevices[id] = PortDesc(pid: pid, vid: vid, id: id);
-        _updateFfiAvailablePorts();
+        _approve(PortDesc(pid: pid, vid: vid, id: id));
         return "Dart: Processed system-approved device $id";
       }
     }
@@ -97,7 +188,9 @@ class HostPortHandler {
     _rustPortEventsSubscription?.cancel();
     _systemUsbEventsSubscription?.cancel();
     _usbPermissionsChannel.setMethodCallHandler(null);
+    _lifecycleListener.dispose();
     _approvedSystemDevices.clear();
+    _unapprovedDevices.clear();
     _updateFfiAvailablePorts();
   }
 
@@ -129,6 +222,16 @@ class HostPortHandler {
     } catch (e) {
       debugPrint("HostPortHandler.listDevices Error: $e");
       return [];
+    }
+  }
+
+  /// null if the device is no longer plugged in
+  static Future<bool?> hasPermission(String id) async {
+    try {
+      return await _mainChannel.invokeMethod<bool>('hasPermission', {'id': id});
+    } catch (e) {
+      debugPrint("HostPortHandler.hasPermission Error: $e");
+      return null;
     }
   }
 
