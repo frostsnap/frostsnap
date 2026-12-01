@@ -45,7 +45,12 @@ impl nor_flash::NorFlash for TestNorFlash {
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
         assert!(offset.is_multiple_of(WORD_SIZE));
         assert!(bytes.len().is_multiple_of(4));
-        self.0[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+        // Programming only clears bits, as on real NOR flash: what was cleared stays cleared
+        // until the sector is erased.
+        let target = &mut self.0[offset as usize..offset as usize + bytes.len()];
+        for (byte, new) in target.iter_mut().zip(bytes) {
+            *byte &= new;
+        }
 
         Ok(())
     }

@@ -1,7 +1,7 @@
-use embedded_storage::nor_flash::NorFlash;
+use embedded_storage::nor_flash::{MultiwriteNorFlash, NorFlash};
 use frostsnap_comms::{HasMagicBytes, MagicBytes, MAGIC_BYTES_LEN};
 use frostsnap_core::schnorr_fun::fun::{KeyPair, Scalar};
-use frostsnap_embedded::{AbSlot, FlashPartition};
+use frostsnap_embedded::{AbSlot, FlashPartition, WipeStep};
 
 use frostsnap_core::device::DevicePrf;
 
@@ -75,9 +75,32 @@ impl<'a, S: NorFlash> FlashHeader<'a, S> {
         self.ab.write(header)
     }
 
+    /// Writes a new header over slots that hold no readable one. It starts them from blank: an
+    /// erase cut short can leave anything there, even an index nothing can be written after.
     pub fn init(&self, rng: &mut impl rand_core::RngCore) -> Header {
         let header = Header::init(rng);
-        self.write_header(&header);
+        self.ab.write_fresh(&header);
         header
+    }
+}
+
+impl<'a, S: MultiwriteNorFlash> FlashHeader<'a, S> {
+    /// Makes the header unreadable without erasing it, see [`AbSlot::invalidate`], which needs the
+    /// header's leading magic bytes. Boot treats a missing header over non-empty NVS as an erase
+    /// cut short and finishes it, so from the first flash write on the device can't come back with
+    /// its old identity and shares.
+    pub fn invalidate(&self) {
+        self.ab.invalidate()
+    }
+
+    /// Erases `nvs`, the rest of NVS behind the header, and then the header, in the order
+    /// [`frostsnap_embedded::wipe`] explains.
+    pub fn wipe(
+        &self,
+        nvs: &FlashPartition<'a, S>,
+        chunk_sectors: u32,
+        step: impl FnMut(WipeStep),
+    ) {
+        frostsnap_embedded::wipe(&self.ab, nvs, chunk_sectors, step)
     }
 }
