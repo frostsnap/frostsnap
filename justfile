@@ -406,7 +406,7 @@ install-cargo-bins:
         echo "couldn't determine version for flutter_rust_bridge" >&2;
         exit 1
     fi
-    cargo install cargo-ndk@3.5.4 espflash@3.2.0 cargo-expand@1.0.95 "flutter_rust_bridge_codegen@$flutter_rust_bridge_version"
+    cargo install --locked cargo-ndk@3.5.4 espflash@3.2.0 cargo-expand@1.0.95 "flutter_rust_bridge_codegen@$flutter_rust_bridge_version"
 
 fetch-riscv VERSION="2024.09.03-nightly":
     #!/bin/sh
