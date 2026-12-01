@@ -1199,13 +1199,14 @@ impl FfiCoordinator {
         restoration_id: RestorationId,
         device_name: String,
     ) {
-        {
-            let mut coord = self.coordinator.lock().unwrap();
-            let messages = coord
-                .MUTATE_NO_PERSIST()
-                .tell_device_to_save_physical_backup(phase, restoration_id);
-            self.usb_sender.send_from_core(messages);
-        }
+        let request: Vec<_> = self
+            .coordinator
+            .lock()
+            .unwrap()
+            .MUTATE_NO_PERSIST()
+            .tell_device_to_save_physical_backup(phase, restoration_id)
+            .into_iter()
+            .collect();
 
         {
             let mut db = self.db.lock().unwrap();
@@ -1213,7 +1214,7 @@ impl FfiCoordinator {
         }
 
         // hook into to user messages to see when it is successfully saved
-        let success = self.block_for_to_user_message([phase.from], move |to_user| {
+        let success = self.send_and_wait_for_confirmation(phase.from, request, move |to_user| {
             if let &CoordinatorToUserMessage::Restoration(
                 ToUserRestoration::PhysicalBackupSaved {
                     device_id,
@@ -1248,7 +1249,7 @@ impl FfiCoordinator {
         encryption_key: SymmetricKey,
         device_name: String,
     ) -> Result<()> {
-        let msgs = {
+        let request = {
             let mut coordinator = self.coordinator.lock().unwrap();
             coordinator
                 .MUTATE_NO_PERSIST()
@@ -1259,15 +1260,13 @@ impl FfiCoordinator {
                 )?
         };
 
-        self.usb_sender.send_from_core(msgs);
-
         {
             let mut db = self.db.lock().unwrap();
             self.commit_device_name_locally(&mut db, phase.from, &device_name);
         }
 
         // hook into to user messages to see when it is successfully consolidated
-        let success = self.block_for_to_user_message([phase.from], move |to_user| {
+        let success = self.send_and_wait_for_confirmation(phase.from, request, move |to_user| {
             if let &CoordinatorToUserMessage::Restoration(
                 ToUserRestoration::FinishedConsolidation {
                     device_id,
@@ -1290,15 +1289,34 @@ impl FfiCoordinator {
         Ok(())
     }
 
-    fn block_for_to_user_message(
+    /// Sends `request` to `device_id` and waits for the message to the user that `confirms`.
+    /// Returns false if the device isn't connected, or disconnects first.
+    fn send_and_wait_for_confirmation(
         &self,
-        devices: impl IntoIterator<Item = DeviceId>,
-        f: impl FnMut(CoordinatorToUserMessage) -> bool + Send + 'static,
+        device_id: DeviceId,
+        request: impl IntoIterator<Item = CoordinatorSend>,
+        confirms: impl FnMut(CoordinatorToUserMessage) -> bool + Send + 'static,
     ) -> bool {
-        let (proto, waiter) = WaitForToUserMessage::new(devices, f);
-        self.start_protocol(proto);
+        let (waiting, confirmed) = WaitForToUserMessage::new([device_id], confirms);
+        {
+            // The worker removes a device from the list and tells the UI protocols it went under
+            // one `ui_stack` lock, so checking the list under it leaves no gap for a disconnect.
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            if self
+                .device_list
+                .lock()
+                .unwrap()
+                .get_device(device_id)
+                .is_none()
+            {
+                return false;
+            }
+            ui_stack.push(waiting);
+        }
+        // Only once something is listening: the device may answer at once.
+        self.usb_sender.send_from_core(request);
 
-        waiter.recv().expect("unreachable")
+        confirmed.recv().expect("unreachable")
     }
 
     /// i.e. do a consolidation
@@ -1336,8 +1354,6 @@ impl FfiCoordinator {
             }
         };
 
-        self.usb_sender.send_from_core([msg]);
-
         event!(
             Level::INFO,
             id = device_id.to_string(),
@@ -1347,7 +1363,7 @@ impl FfiCoordinator {
 
         // Wait for every share of THIS wallet to finish. Matching device + ref (not
         // device alone) keeps a concurrent per-ref exit from satisfying this waiter.
-        let success = self.block_for_to_user_message([device_id], move |to_user| {
+        let success = self.send_and_wait_for_confirmation(device_id, [msg], move |to_user| {
             matches!(
                 to_user,
                 CoordinatorToUserMessage::Restoration(ToUserRestoration::FinishedConsolidation {
@@ -1487,6 +1503,7 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
 mod test {
     use super::*;
     use frostsnap_coordinator::DesktopSerial;
+    use std::time::Instant;
 
     fn ffi_coordinator() -> Arc<FfiCoordinator> {
         let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
@@ -1615,5 +1632,132 @@ mod test {
             }));
             assert!(result.is_ok(), "{name} took db before coordinator");
         }
+    }
+
+    const DEVICE: DeviceId = DeviceId([2; 33]);
+
+    /// Plugs in a blank device, as one about to have a backup entered on it.
+    fn plug_in(ffi: &FfiCoordinator, id: DeviceId) {
+        let mut device_list = ffi.device_list.lock().unwrap();
+        device_list.consume_manager_event(DeviceChange::Connected {
+            id,
+            firmware_digest: Sha256Digest([0; 32]),
+            latest_firmware_digest: None,
+        });
+        device_list.consume_manager_event(DeviceChange::NeedsName { id });
+    }
+
+    /// As the worker unplugs a device: the device list and the UI protocols both learn of it under
+    /// one `ui_stack` lock, then the protocols are polled.
+    fn unplug(ffi: &FfiCoordinator, id: DeviceId) {
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        ffi.device_list
+            .lock()
+            .unwrap()
+            .consume_manager_event(DeviceChange::Disconnected { id });
+        ui_stack.disconnected(id);
+        end_worker_poll(&mut ui_stack);
+    }
+
+    /// As the worker hands a message for the user to the UI protocols.
+    fn tell_user(ffi: &FfiCoordinator, message: CoordinatorToUserMessage) {
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        ui_stack.process_to_user_message(message);
+        end_worker_poll(&mut ui_stack);
+    }
+
+    fn end_worker_poll(ui_stack: &mut UiStack) {
+        ui_stack.poll();
+        let _ = ui_stack.clean_finished();
+    }
+
+    fn spawn_call<T: Send + 'static>(
+        ffi: &Arc<FfiCoordinator>,
+        call: impl FnOnce(&FfiCoordinator) -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        let ffi = ffi.clone();
+        std::thread::spawn(move || call(&ffi))
+    }
+
+    fn join_in_time<T>(call: std::thread::JoinHandle<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !call.is_finished() {
+            assert!(Instant::now() < deadline, "still waiting for the device");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        call.join().unwrap()
+    }
+
+    /// A request that runs `device` as it is sent, like a device answering at once.
+    fn request_answered_by(
+        device: impl FnOnce() + Send + 'static,
+    ) -> impl IntoIterator<Item = CoordinatorSend> + Send + 'static {
+        let mut device = Some(device);
+        std::iter::from_fn(move || {
+            if let Some(device) = device.take() {
+                device();
+            }
+            None
+        })
+    }
+
+    fn saved(device_id: DeviceId) -> CoordinatorToUserMessage {
+        CoordinatorToUserMessage::Restoration(ToUserRestoration::PhysicalBackupSaved {
+            device_id,
+            restoration_id: RestorationId([4; 16]),
+            share_index: ShareIndex::try_from(1u32).unwrap(),
+        })
+    }
+
+    fn is_saved(message: CoordinatorToUserMessage) -> bool {
+        matches!(
+            message,
+            CoordinatorToUserMessage::Restoration(ToUserRestoration::PhysicalBackupSaved { .. })
+        )
+    }
+
+    #[test]
+    fn a_confirmation_sent_straight_back_is_not_missed() {
+        let ffi = ffi_coordinator();
+        plug_in(&ffi, DEVICE);
+        let request = request_answered_by({
+            let ffi = ffi.clone();
+            move || tell_user(&ffi, saved(DEVICE))
+        });
+
+        let confirmed = join_in_time(spawn_call(&ffi, move |ffi| {
+            ffi.send_and_wait_for_confirmation(DEVICE, request, is_saved)
+        }));
+
+        assert!(confirmed);
+    }
+
+    #[test]
+    fn a_disconnect_as_the_request_goes_out_is_not_missed() {
+        let ffi = ffi_coordinator();
+        plug_in(&ffi, DEVICE);
+        let request = request_answered_by({
+            let ffi = ffi.clone();
+            move || unplug(&ffi, DEVICE)
+        });
+
+        let confirmed = join_in_time(spawn_call(&ffi, move |ffi| {
+            ffi.send_and_wait_for_confirmation(DEVICE, request, is_saved)
+        }));
+
+        assert!(!confirmed);
+    }
+
+    #[test]
+    fn a_device_already_gone_is_not_waited_for() {
+        let ffi = ffi_coordinator();
+        plug_in(&ffi, DEVICE);
+        unplug(&ffi, DEVICE);
+
+        let confirmed = join_in_time(spawn_call(&ffi, |ffi| {
+            ffi.send_and_wait_for_confirmation(DEVICE, [], is_saved)
+        }));
+
+        assert!(!confirmed);
     }
 }
