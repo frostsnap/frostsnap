@@ -19,6 +19,8 @@ rqrr = "0.10.0"
 bitcoin.workspace = true
 image = "0.25"
 ur = { git = "https://github.com/nickfarrow/ur-rs", rev = "2e267e5e019b6c8129f66efba00327ff3d0ae5a4" }
+# the version ur uses, so we read fountain headers exactly as it does
+minicbor = "0.19"
 rusqlite = "0.31.0"
 sha2.workspace = true
 rand = "0.8"

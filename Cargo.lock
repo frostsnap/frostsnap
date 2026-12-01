@@ -4141,6 +4141,7 @@ dependencies = [
  "futures",
  "image",
  "lazy_static",
+ "minicbor",
  "rand 0.8.6",
  "rqrr",
  "rusqlite",
