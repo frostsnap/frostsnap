@@ -270,28 +270,36 @@ async fn spawn_signing_peers(
     (peers, event_rx)
 }
 
-fn wrap_inner_event(channel_keys: &ChannelKeys, inner_event: &Event) -> Event {
+fn wrap_inner_event_with_h_tag(
+    encryption_keys: &ChannelKeys,
+    h_tag_hex: &str,
+    inner_event: &Event,
+) -> Event {
     let inner_json = serde_json::to_string(inner_event).unwrap();
-    let conversation_key = ConversationKey::new(channel_keys.shared_secret);
+    let conversation_key = ConversationKey::new(encryption_keys.shared_secret);
     let encrypted = v2::encrypt_to_bytes(&conversation_key, inner_json.as_bytes()).unwrap();
     let throwaway = Keys::generate();
     EventBuilder::new(Kind::Custom(4), BASE64.encode(encrypted))
         .tag(Tag::custom(
             TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-            vec![channel_keys.channel_id_hex()],
+            vec![h_tag_hex.to_string()],
         ))
         .build(throwaway.public_key())
         .sign_with_keys(&throwaway)
         .unwrap()
 }
 
-fn decrypt_outer_event(outer_event: &Event, channel_keys: &ChannelKeys) -> Event {
-    let payload = BASE64.decode(&outer_event.content).unwrap();
+fn wrap_inner_event(channel_keys: &ChannelKeys, inner_event: &Event) -> Event {
+    wrap_inner_event_with_h_tag(channel_keys, &channel_keys.channel_id_hex(), inner_event)
+}
+
+fn try_decrypt_outer_event(outer_event: &Event, channel_keys: &ChannelKeys) -> Option<Event> {
+    let payload = BASE64.decode(&outer_event.content).ok()?;
     let conversation_key = ConversationKey::new(channel_keys.shared_secret);
-    let plaintext = v2::decrypt_to_bytes(&conversation_key, &payload).unwrap();
-    let inner: Event = serde_json::from_slice(&plaintext).unwrap();
-    inner.verify().unwrap();
-    inner
+    let plaintext = v2::decrypt_to_bytes(&conversation_key, &payload).ok()?;
+    let inner: Event = serde_json::from_slice(&plaintext).ok()?;
+    inner.verify().ok()?;
+    Some(inner)
 }
 
 async fn wait_for_signing_event_all<F>(
@@ -310,18 +318,226 @@ async fn wait_for_signing_event_all<F>(
             .await
             .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
             .expect("channel event stream closed");
-        if let ChannelEvent::Signing { event, pending } = event {
-            assert!(!pending, "dispatched signing events are never pending");
-            if predicate(idx, &event) {
-                seen.insert(idx);
+        match event {
+            ChannelEvent::Signing { event, pending } => {
+                assert!(!pending, "dispatched signing events are never pending");
+                assert!(
+                    predicate(idx, &event),
+                    "unexpected SigningEvent on peer {idx} while waiting for {label}: {event:?}",
+                );
+                assert!(
+                    seen.insert(idx),
+                    "peer {idx} emitted duplicate {label}: {event:?}",
+                );
             }
+            ChannelEvent::Error {
+                event_id,
+                author,
+                reason,
+                ..
+            } => {
+                panic!(
+                    "unexpected ChannelEvent::Error on peer {idx} while waiting for {label}: event_id={event_id}, author={author}, reason={reason}",
+                );
+            }
+            ChannelEvent::MessageSendFailed { message_id, reason } => {
+                panic!(
+                    "unexpected MessageSendFailed on peer {idx} while waiting for {label}: message_id={message_id}, reason={reason}",
+                );
+            }
+            ChannelEvent::ReceiveAddressSendFailed { message_id, reason } => {
+                panic!(
+                    "unexpected ReceiveAddressSendFailed on peer {idx} while waiting for {label}: message_id={message_id}, reason={reason}",
+                );
+            }
+            ChannelEvent::ConnectionState(..)
+            | ChannelEvent::GroupMetadata { .. }
+            | ChannelEvent::ChannelState { .. }
+            | ChannelEvent::ChatMessage { .. }
+            | ChannelEvent::MessageSent { .. }
+            | ChannelEvent::ReceiveAddress { .. }
+            | ChannelEvent::TxObservation { .. } => {}
         }
     }
 }
 
 #[tokio::test]
+async fn settling_timer_emits_pending_below_threshold_then_confirms_at_threshold() {
+    const SETTLING_WINDOW: Duration = Duration::from_millis(50);
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let (mut run, key_context, init_data, access_structure_ref) =
+        build_wallet_fixture(&[1, 1, 1], 2, KeyPurpose::Test, 700);
+
+    let (peers, mut rx) =
+        spawn_signing_peers(&run, &relay_url, &key_context, &init_data, SETTLING_WINDOW).await;
+
+    let sign_task = WireSignTask::Test {
+        message: "pending-then-confirm-check".into(),
+    };
+    let request_id = peers[0]
+        .handle
+        .send_sign_request(&peers[0].keys, sign_task.clone(), "approve".into())
+        .await
+        .unwrap();
+    wait_for_signing_event_all(
+        &mut rx,
+        3,
+        "Request",
+        |_, ev| matches!(ev, SigningEvent::Request { event_id, .. } if *event_id == request_id),
+    )
+    .await;
+
+    let reservation_id = RemoteSignSessionId::new([0x10; 32]);
+
+    // Peer 0 publishes one offer, which is short of threshold two, so each peer emits Offer 0 and then RoundPending.
+    let dev0 = *run.participants[0].devices.keys().next().unwrap();
+    let offer0 = run.participants[0]
+        .coordinator
+        .offer_to_sign(
+            reservation_id,
+            access_structure_ref,
+            sign_task.clone(),
+            dev0,
+        )
+        .unwrap();
+    let offer0_id = peers[0]
+        .handle
+        .send_sign_offer(
+            &peers[0].keys,
+            request_id,
+            vec![offer0.participant_binonces],
+        )
+        .await
+        .unwrap();
+
+    let mut offer0_seen = BTreeSet::new();
+    let mut pending_seen = BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    while offer0_seen.len() < 3 || pending_seen.len() < 3 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for Offer 0 and RoundPending")
+            .expect("channel event stream closed");
+        match event {
+            ChannelEvent::Signing { event, pending } => {
+                assert!(!pending, "dispatched signing events are never pending");
+                match event {
+                    SigningEvent::Offer { event_id, .. } if event_id == offer0_id => {
+                        assert!(
+                            offer0_seen.insert(idx),
+                            "peer {idx} emitted duplicate Offer 0"
+                        );
+                    }
+                    SigningEvent::RoundPending {
+                        request_id: rid,
+                        observed,
+                        threshold,
+                        ..
+                    } if rid == request_id => {
+                        assert!(
+                            offer0_seen.contains(&idx),
+                            "peer {idx} emitted RoundPending before Offer 0"
+                        );
+                        assert_eq!(observed, vec![offer0_id]);
+                        assert_eq!(threshold, 2);
+                        assert!(
+                            pending_seen.insert(idx),
+                            "peer {idx} emitted duplicate RoundPending"
+                        );
+                    }
+                    other => {
+                        panic!("unexpected SigningEvent on peer {idx} before Offer 1: {other:?}")
+                    }
+                }
+            }
+            ChannelEvent::Error { reason, .. } => {
+                panic!("unexpected ChannelEvent::Error on peer {idx}: {reason}");
+            }
+            _ => {}
+        }
+    }
+
+    // RoundPending leaves the round open, so Peer 1's offer reaches threshold two and confirms the round.
+    let dev1 = *run.participants[1].devices.keys().next().unwrap();
+    let offer1 = run.participants[1]
+        .coordinator
+        .offer_to_sign(reservation_id, access_structure_ref, sign_task, dev1)
+        .unwrap();
+    let offer1_id = peers[1]
+        .handle
+        .send_sign_offer(
+            &peers[1].keys,
+            request_id,
+            vec![offer1.participant_binonces],
+        )
+        .await
+        .unwrap();
+
+    let mut offer1_seen = BTreeSet::new();
+    let mut confirmed_by_peer = BTreeMap::new();
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    while offer1_seen.len() < 3 || confirmed_by_peer.len() < 3 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for Offer 1 and RoundConfirmed")
+            .expect("channel event stream closed");
+        match event {
+            ChannelEvent::Signing { event, pending } => {
+                assert!(!pending, "dispatched signing events are never pending");
+                match event {
+                    SigningEvent::Offer { event_id, .. } if event_id == offer1_id => {
+                        assert!(
+                            offer1_seen.insert(idx),
+                            "peer {idx} emitted duplicate Offer 1"
+                        );
+                    }
+                    SigningEvent::RoundConfirmed {
+                        request_id: rid,
+                        subset,
+                        session_id,
+                        ..
+                    } if rid == request_id => {
+                        assert!(
+                            offer1_seen.contains(&idx),
+                            "peer {idx} emitted RoundConfirmed before Offer 1"
+                        );
+                        let ids: Vec<EventId> = subset.iter().map(|entry| entry.event_id).collect();
+                        assert!(
+                            confirmed_by_peer.insert(idx, (session_id, ids)).is_none(),
+                            "peer {idx} emitted duplicate RoundConfirmed"
+                        );
+                    }
+                    other => {
+                        panic!(
+                            "unexpected SigningEvent on peer {idx} during confirmation: {other:?}"
+                        )
+                    }
+                }
+            }
+            ChannelEvent::Error { reason, .. } => {
+                panic!("unexpected ChannelEvent::Error on peer {idx}: {reason}");
+            }
+            _ => {}
+        }
+    }
+
+    let expected = &confirmed_by_peer[&0];
+    assert_eq!(expected.1.len(), 2);
+    assert!(expected.1.contains(&offer0_id));
+    assert!(expected.1.contains(&offer1_id));
+    for peer_idx in 1..3 {
+        assert_eq!(&confirmed_by_peer[&peer_idx], expected);
+    }
+}
+
+#[tokio::test]
 async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
-    const SETTLING_WINDOW: Duration = Duration::from_millis(240);
+    // Use a generous window and a second reference request so timer-reset ordering relies on
+    // sequential processing barriers rather than tight wall-clock sleeps.
+    const SETTLING_WINDOW: Duration = Duration::from_secs(2);
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let (mut run, key_context, init_data, access_structure_ref) =
@@ -341,14 +557,30 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
     wait_for_signing_event_all(
         &mut rx,
         3,
-        "Request",
+        "target Request",
         |_, ev| matches!(ev, SigningEvent::Request { event_id, .. } if *event_id == request_id),
+    )
+    .await;
+
+    let ref_task = WireSignTask::Test {
+        message: "timer-reset-reference".into(),
+    };
+    let ref_request_id = peers[0]
+        .handle
+        .send_sign_request(&peers[0].keys, ref_task.clone(), "reference".into())
+        .await
+        .unwrap();
+    wait_for_signing_event_all(
+        &mut rx,
+        3,
+        "reference Request",
+        |_, ev| matches!(ev, SigningEvent::Request { event_id, .. } if *event_id == ref_request_id),
     )
     .await;
 
     let reservation_id = RemoteSignSessionId::new([0x11; 32]);
 
-    // Peer 0 publishes one offer, which is short of threshold two, so the timer emits RoundPending.
+    // Peer 0 and Peer 1 publish two offers on the target request, reaching threshold two and arming its timer.
     let dev0 = *run.participants[0].devices.keys().next().unwrap();
     let offer0 = run.participants[0]
         .coordinator
@@ -376,22 +608,6 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
     )
     .await;
 
-    wait_for_signing_event_all(&mut rx, 3, "RoundPending", |_, ev| match ev {
-        SigningEvent::RoundPending {
-            request_id: rid,
-            observed,
-            threshold,
-            ..
-        } if *rid == request_id => {
-            assert_eq!(observed, &vec![offer0_id]);
-            assert_eq!(*threshold, 2);
-            true
-        }
-        _ => false,
-    })
-    .await;
-
-    // Peer 1 publishes a second offer, reaching threshold two and arming a 240 ms settling window.
     let dev1 = *run.participants[1].devices.keys().next().unwrap();
     let offer1 = run.participants[1]
         .coordinator
@@ -402,7 +618,6 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
             dev1,
         )
         .unwrap();
-    let offer1_sent_at = tokio::time::Instant::now();
     let offer1_id = peers[1]
         .handle
         .send_sign_offer(
@@ -420,38 +635,38 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
     )
     .await;
 
-    // Observe half of the settling window and verify RoundConfirmed has not fired early.
-    let midpoint = offer1_sent_at + Duration::from_millis(130);
-    while tokio::time::Instant::now() < midpoint {
-        match tokio::time::timeout_at(midpoint, rx.recv()).await {
-            Ok(Some((
-                idx,
-                ChannelEvent::Signing {
-                    event:
-                        SigningEvent::RoundConfirmed {
-                            request_id: rid, ..
-                        },
-                    ..
-                },
-            ))) if rid == request_id => {
-                panic!("peer {idx} confirmed the round before Offer 1's settling window elapsed");
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => panic!("channel event stream closed"),
-            Err(_) => break,
-        }
-    }
+    // Peer 0 arms the reference request strictly after every peer processed Offer 1, so its deadline lands later.
+    let ref_offer = run.participants[0]
+        .coordinator
+        .offer_to_sign(
+            RemoteSignSessionId::new([0x12; 32]),
+            access_structure_ref,
+            ref_task,
+            dev0,
+        )
+        .unwrap();
+    let ref_offer_id = peers[0]
+        .handle
+        .send_sign_offer(
+            &peers[0].keys,
+            ref_request_id,
+            vec![ref_offer.participant_binonces],
+        )
+        .await
+        .unwrap();
+    wait_for_signing_event_all(
+        &mut rx,
+        3,
+        "reference Offer",
+        |_, ev| matches!(ev, SigningEvent::Offer { event_id, .. } if *event_id == ref_offer_id),
+    )
+    .await;
 
-    // Peer 2 publishes a third offer at the midpoint, resetting the 240 ms window on every peer.
+    // Peer 2 publishes Offer 2 strictly after every peer processed the reference offer, resetting the target timer past it.
     let dev2 = *run.participants[2].devices.keys().next().unwrap();
     let offer2 = run.participants[2]
         .coordinator
-        .offer_to_sign(
-            reservation_id,
-            access_structure_ref,
-            sign_task.clone(),
-            dev2,
-        )
+        .offer_to_sign(reservation_id, access_structure_ref, sign_task, dev2)
         .unwrap();
     let offer2_id = peers[2]
         .handle
@@ -470,33 +685,61 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
     )
     .await;
 
+    // Because Offer 2 reset the target timer after the reference timer was armed, every peer must
+    // emit RoundPending for the reference request before emitting RoundConfirmed for the target request.
+    let mut ref_pending_seen = BTreeSet::new();
     let mut confirmed_by_peer = BTreeMap::new();
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
-    while confirmed_by_peer.len() < 3 {
+    while ref_pending_seen.len() < 3 || confirmed_by_peer.len() < 3 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
             .await
-            .expect("timed out waiting for RoundConfirmed")
+            .expect("timed out waiting for reference RoundPending and reset RoundConfirmed")
             .expect("channel event stream closed");
-        if let ChannelEvent::Signing {
-            event:
-                SigningEvent::RoundConfirmed {
-                    request_id: rid,
-                    subset,
-                    session_id,
-                    ..
-                },
-            ..
-        } = event
-        {
-            if rid == request_id {
-                assert!(
-                    tokio::time::Instant::now() >= offer1_sent_at + Duration::from_millis(320),
-                    "Offer 2 must reset the settling timer past Offer 1's original 240 ms deadline"
-                );
-                let ids: Vec<EventId> = subset.iter().map(|entry| entry.event_id).collect();
-                confirmed_by_peer.insert(idx, (session_id, ids));
+        match event {
+            ChannelEvent::Signing { event, pending } => {
+                assert!(!pending, "dispatched signing events are never pending");
+                match event {
+                    SigningEvent::RoundPending {
+                        request_id: rid,
+                        observed,
+                        threshold,
+                        ..
+                    } if rid == ref_request_id => {
+                        assert_eq!(observed, vec![ref_offer_id]);
+                        assert_eq!(threshold, 2);
+                        assert!(
+                            !confirmed_by_peer.contains_key(&idx),
+                            "peer {idx} confirmed the target round before the reference timer expired"
+                        );
+                        assert!(
+                            ref_pending_seen.insert(idx),
+                            "peer {idx} emitted duplicate reference RoundPending"
+                        );
+                    }
+                    SigningEvent::RoundConfirmed {
+                        request_id: rid,
+                        subset,
+                        session_id,
+                        ..
+                    } if rid == request_id => {
+                        assert!(
+                            ref_pending_seen.contains(&idx),
+                            "peer {idx} confirmed the target round before the reference timer expired, so Offer 2 did not reset the settling timer"
+                        );
+                        let ids: Vec<EventId> = subset.iter().map(|entry| entry.event_id).collect();
+                        assert!(
+                            confirmed_by_peer.insert(idx, (session_id, ids)).is_none(),
+                            "peer {idx} emitted duplicate RoundConfirmed"
+                        );
+                    }
+                    other => panic!("unexpected SigningEvent on peer {idx}: {other:?}"),
+                }
             }
+            ChannelEvent::Error { reason, .. } => {
+                panic!("unexpected ChannelEvent::Error on peer {idx}: {reason}");
+            }
+            _ => {}
         }
     }
 
@@ -509,13 +752,13 @@ async fn settling_timer_resets_on_each_offer_and_confirms_after_quiet_window() {
 
 #[tokio::test]
 async fn non_requester_cancel_is_rejected_and_requester_cancel_stops_the_round() {
-    const SETTLING_WINDOW: Duration = Duration::from_millis(80);
+    const SETTLING_WINDOW: Duration = Duration::from_millis(1500);
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let (mut run, key_context, init_data, access_structure_ref) =
         build_wallet_fixture(&[1, 1], 2, KeyPurpose::Test, 702);
 
-    // Use an 80 ms settling window and verify a cancelled request's timer never fires.
+    // Use a generous settling window and a later reference request so a cancelled timer never races Cancel.
     let (peers, mut rx) =
         spawn_signing_peers(&run, &relay_url, &key_context, &init_data, SETTLING_WINDOW).await;
 
@@ -626,6 +869,14 @@ async fn non_requester_cancel_is_rejected_and_requester_cancel_stops_the_round()
         .send_sign_request(&peers[0].keys, second_task.clone(), "second".into())
         .await
         .unwrap();
+    wait_for_signing_event_all(
+        &mut rx,
+        2,
+        "second Request",
+        |_, ev| matches!(ev, SigningEvent::Request { event_id, .. } if *event_id == second_req_id),
+    )
+    .await;
+
     let second_offer = run.participants[0]
         .coordinator
         .offer_to_sign(
@@ -635,7 +886,7 @@ async fn non_requester_cancel_is_rejected_and_requester_cancel_stops_the_round()
             dev0,
         )
         .unwrap();
-    peers[0]
+    let second_offer_id = peers[0]
         .handle
         .send_sign_offer(
             &peers[0].keys,
@@ -645,33 +896,58 @@ async fn non_requester_cancel_is_rejected_and_requester_cancel_stops_the_round()
         .await
         .unwrap();
 
+    let mut second_offer_seen = BTreeSet::new();
     let mut second_pending_seen = BTreeSet::new();
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
-    while second_pending_seen.len() < 2 {
+    while second_offer_seen.len() < 2 || second_pending_seen.len() < 2 {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
             .await
             .expect("timed out waiting for second request RoundPending")
             .expect("channel event stream closed");
-        if let ChannelEvent::Signing { event, .. } = event {
-            match event {
-                SigningEvent::RoundPending {
-                    request_id: rid, ..
-                } if rid == request_id => {
-                    panic!("cancelled first request emitted RoundPending");
+        match event {
+            ChannelEvent::Signing { event, pending } => {
+                assert!(!pending, "dispatched signing events are never pending");
+                match event {
+                    SigningEvent::Offer { event_id, .. } if event_id == second_offer_id => {
+                        assert!(
+                            second_offer_seen.insert(idx),
+                            "peer {idx} emitted duplicate second Offer"
+                        );
+                    }
+                    SigningEvent::RoundPending {
+                        request_id: rid, ..
+                    } if rid == second_req_id => {
+                        assert!(
+                            second_offer_seen.contains(&idx),
+                            "peer {idx} emitted RoundPending before second Offer"
+                        );
+                        assert!(
+                            second_pending_seen.insert(idx),
+                            "peer {idx} emitted duplicate second RoundPending"
+                        );
+                    }
+                    SigningEvent::RoundPending {
+                        request_id: rid, ..
+                    } if rid == request_id => {
+                        panic!("cancelled first request emitted RoundPending on peer {idx}");
+                    }
+                    SigningEvent::RoundConfirmed {
+                        request_id: rid, ..
+                    } if rid == request_id => {
+                        panic!("cancelled first request emitted RoundConfirmed on peer {idx}");
+                    }
+                    other => {
+                        panic!(
+                            "unexpected SigningEvent on peer {idx} after requester Cancel: {other:?}"
+                        )
+                    }
                 }
-                SigningEvent::RoundConfirmed {
-                    request_id: rid, ..
-                } if rid == request_id => {
-                    panic!("cancelled first request emitted RoundConfirmed");
-                }
-                SigningEvent::RoundPending {
-                    request_id: rid, ..
-                } if rid == second_req_id => {
-                    second_pending_seen.insert(idx);
-                }
-                _ => {}
             }
+            ChannelEvent::Error { reason, .. } => {
+                panic!("unexpected ChannelEvent::Error on peer {idx}: {reason}");
+            }
+            _ => {}
         }
     }
 
@@ -736,7 +1012,7 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
         )
         .await
         .unwrap();
-    let handle_b = ChannelClient::new(key_context_b, Some(init_b))
+    let handle_b = ChannelClient::new(key_context_b.clone(), Some(init_b))
         .run(
             shared_client,
             IndexedChannelSink {
@@ -761,7 +1037,15 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
         }
     }
 
-    // A request published on wallet B arrives on wallet B and never leaks into wallet A.
+    let channel_keys_a =
+        ChannelKeys::from_access_structure_id(&key_context_a.access_structure_id());
+    let channel_keys_b =
+        ChannelKeys::from_access_structure_id(&key_context_b.access_structure_id());
+    let raw_sender = connect_client(&relay_url).await;
+
+    // A request published on wallet B and an outer event on wallet A's h-tag encrypted under
+    // wallet B's key must never reach wallet A. Follow both with a relay-delivered wallet A chat
+    // barrier from raw_sender so wallet A's subscription drains both events before moving on.
     let b_request_id = handle_b
         .send_sign_request(
             &keys_b0,
@@ -772,21 +1056,69 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
         )
         .await
         .unwrap();
-    loop {
+
+    let wrong_key_inner = EventBuilder::new(Kind::ChannelMessage, "wrong-key-payload")
+        .build(keys_a1.public_key())
+        .sign_with_keys(&keys_a1)
+        .unwrap();
+    let wrong_key_outer = wrap_inner_event_with_h_tag(
+        &channel_keys_b,
+        &channel_keys_a.channel_id_hex(),
+        &wrong_key_inner,
+    );
+    raw_sender.send_event(&wrong_key_outer).await.unwrap();
+
+    let barrier_inner = EventBuilder::new(Kind::ChannelMessage, "wallet-a-isolation-barrier")
+        .build(keys_a1.public_key())
+        .sign_with_keys(&keys_a1)
+        .unwrap();
+    let barrier_id = EventId::from(barrier_inner.id);
+    raw_sender
+        .send_event(&wrap_inner_event(&channel_keys_a, &barrier_inner))
+        .await
+        .unwrap();
+
+    let mut saw_b_request = false;
+    let mut saw_a_barrier = false;
+    while !(saw_b_request && saw_a_barrier) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
             .await
-            .expect("timed out waiting for wallet B request")
+            .expect("timed out waiting for wallet B request and wallet A isolation barrier")
             .expect("channel event stream closed");
-        if let ChannelEvent::Signing {
-            event: SigningEvent::Request { event_id, .. },
-            ..
-        } = event
-        {
-            assert_eq!(idx, 1, "wallet B request leaked into wallet A");
-            if event_id == b_request_id {
-                break;
+        match (idx, event) {
+            (
+                1,
+                ChannelEvent::Signing {
+                    event: SigningEvent::Request { event_id, .. },
+                    ..
+                },
+            ) if event_id == b_request_id => {
+                saw_b_request = true;
             }
+            (
+                0,
+                ChannelEvent::ChatMessage {
+                    message_id,
+                    content,
+                    ..
+                },
+            ) if message_id == barrier_id => {
+                assert_eq!(content, "wallet-a-isolation-barrier");
+                saw_a_barrier = true;
+            }
+            (0, ChannelEvent::Signing { event, .. }) => {
+                panic!(
+                    "wallet A received unexpected signing event during isolation check: {event:?}"
+                );
+            }
+            (0, ChannelEvent::Error { reason, .. }) => {
+                panic!("wallet A emitted unexpected error during isolation check: {reason}");
+            }
+            (0, ChannelEvent::ChatMessage { content, .. }) => {
+                panic!("wallet A decrypted unexpected chat during isolation check: {content}");
+            }
+            _ => {}
         }
     }
 
@@ -806,26 +1138,24 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
             .expect("timed out waiting for wrong-purpose rejection")
             .expect("channel event stream closed");
         if idx == 0 {
-            if let ChannelEvent::Signing {
-                event:
+            if let ChannelEvent::Signing { event, .. } = event {
+                match event {
                     SigningEvent::Rejected {
                         event_id, reason, ..
-                    },
-                ..
-            } = event
-            {
-                assert_eq!(event_id, wrong_purpose_id);
-                assert!(reason.contains("sign task doesn't fit this key"));
-                break;
+                    } => {
+                        assert_eq!(event_id, wrong_purpose_id);
+                        assert!(reason.contains("sign task doesn't fit this key"));
+                        break;
+                    }
+                    other => {
+                        panic!("wallet A received unexpected signing event before wrong-purpose rejection: {other:?}");
+                    }
+                }
             }
         }
     }
 
     // Inject malformed bincode payloads and missing e-tag signing variants onto wallet A's channel.
-    let channel_keys_a =
-        ChannelKeys::from_access_structure_id(&key_context_a.access_structure_id());
-    let raw_sender = connect_client(&relay_url).await;
-
     let bad_signing = EventBuilder::new(KIND_SIGNING, BASE64.encode([0xFF, 0xFF, 0xFF]))
         .build(keys_a1.public_key())
         .sign_with_keys(&keys_a1)
@@ -890,13 +1220,20 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
             .expect("timed out waiting for ChannelEvent::Error")
             .expect("channel event stream closed");
         if idx == 0 {
-            if let ChannelEvent::Error {
-                event_id, reason, ..
-            } = event
-            {
-                if expected_error_ids.contains(&event_id) {
+            match event {
+                ChannelEvent::Error {
+                    event_id, reason, ..
+                } => {
+                    assert!(
+                        expected_error_ids.contains(&event_id),
+                        "wallet A emitted unexpected ChannelEvent::Error: {event_id} ({reason})"
+                    );
                     seen_errors.insert(event_id, reason);
                 }
+                ChannelEvent::Signing { event, .. } => {
+                    panic!("wallet A received unexpected signing event while checking malformed inputs: {event:?}");
+                }
+                _ => {}
             }
         }
     }
@@ -953,7 +1290,9 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
                     SigningEvent::Offer { event_id, .. } if event_id == offer_id => {
                         saw_offer = true;
                     }
-                    _ => {}
+                    other => {
+                        panic!("wallet A received unexpected signing event while waiting for Request and Offer: {other:?}");
+                    }
                 }
             }
         }
@@ -975,7 +1314,7 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
     for target_id in [req_id, offer_id] {
         let inner = outers
             .iter()
-            .map(|outer| decrypt_outer_event(outer, &channel_keys_a))
+            .filter_map(|outer| try_decrypt_outer_event(outer, &channel_keys_a))
             .find(|inner| EventId::from(inner.id) == target_id)
             .expect("inner event must exist on MockRelay");
         raw_sender
@@ -1001,12 +1340,18 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
         }
         if let ChannelEvent::Signing { event, .. } = event {
             match event {
+                SigningEvent::Request { event_id, .. } if event_id == b_request_id => {
+                    panic!("wallet B request leaked into wallet A");
+                }
                 SigningEvent::Request { event_id, .. } if event_id == req_id => {
                     panic!("replayed Request bypassed inner-event deduplication");
                 }
                 SigningEvent::Offer { event_id, .. } if event_id == offer_id => {
                     panic!("replayed Offer bypassed inner-event deduplication");
                 }
+                SigningEvent::RoundPending {
+                    request_id: rid, ..
+                } if rid == req_id => {}
                 SigningEvent::Rejected {
                     event_id, reason, ..
                 } => {
@@ -1019,10 +1364,23 @@ async fn signing_channel_filters_wrong_channel_wrong_key_replays_and_malformed_e
                     assert!(reason.contains("owned by another member"), "{reason}");
                     break;
                 }
-                _ => {}
+                other => {
+                    panic!(
+                        "wallet A received unexpected signing event during replay check: {other:?}"
+                    );
+                }
             }
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ObservedTxRecord {
+    txid: String,
+    kind: ObservationKind,
+    timestamp: u64,
+    address_reveal_event: Option<EventId>,
+    signing_start_event: Option<EventId>,
 }
 
 fn synthetic_wallet_tx(
@@ -1078,8 +1436,134 @@ fn p2tr_spk_for_path(key_context: &KeyContext, path: BitcoinBip32Path) -> Script
     .spk()
 }
 
+async fn send_and_await_receive_address(
+    peers: &[SigningPeer],
+    rx: &mut mpsc::UnboundedReceiver<(usize, ChannelEvent)>,
+    derivation_index: u32,
+    memo: &str,
+    observations_for_peer1: &mut Vec<ObservedTxRecord>,
+) -> EventId {
+    let announce_id = peers[0]
+        .handle
+        .send_receive_address(&peers[0].keys, derivation_index, memo.to_string())
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    let mut sender_pending = false;
+    let mut sender_sent = false;
+    let mut peer_received = false;
+    while !(sender_pending && sender_sent && peer_received) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for ReceiveAddress delivery")
+            .expect("channel event stream closed");
+        match (idx, event) {
+            (
+                0,
+                ChannelEvent::ReceiveAddress {
+                    message_id,
+                    pending,
+                    derivation_index: got_idx,
+                    memo: got_memo,
+                    ..
+                },
+            ) if message_id == announce_id => {
+                assert!(pending);
+                assert_eq!(got_idx, derivation_index);
+                assert_eq!(got_memo, memo);
+                sender_pending = true;
+            }
+            (0, ChannelEvent::MessageSent { message_id }) if message_id == announce_id => {
+                sender_sent = true;
+            }
+            (
+                1,
+                ChannelEvent::ReceiveAddress {
+                    message_id,
+                    pending,
+                    derivation_index: got_idx,
+                    memo: got_memo,
+                    ..
+                },
+            ) if message_id == announce_id => {
+                assert!(!pending);
+                assert_eq!(got_idx, derivation_index);
+                assert_eq!(got_memo, memo);
+                peer_received = true;
+            }
+            (
+                1,
+                ChannelEvent::TxObservation {
+                    txid,
+                    kind,
+                    timestamp,
+                    address_reveal_event,
+                    signing_start_event,
+                },
+            ) => {
+                observations_for_peer1.push(ObservedTxRecord {
+                    txid,
+                    kind,
+                    timestamp,
+                    address_reveal_event,
+                    signing_start_event,
+                });
+            }
+            _ => {}
+        }
+    }
+    announce_id
+}
+
+async fn drain_peer1_tx_observations(
+    peer1: &SigningPeer,
+    rx: &mut mpsc::UnboundedReceiver<(usize, ChannelEvent)>,
+    observations: &mut Vec<ObservedTxRecord>,
+) {
+    // Queue a local chat command on the same cmd_tx FIFO so every preceding NotifyTxObserved
+    // command has already emitted its TxObservation events before this barrier arrives.
+    let barrier_id = peer1
+        .handle
+        .send_message("tx-observation-barrier".into(), None, &peer1.keys)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for tx observation barrier")
+            .expect("channel event stream closed");
+        if idx != 1 {
+            continue;
+        }
+        match event {
+            ChannelEvent::TxObservation {
+                txid,
+                kind,
+                timestamp,
+                address_reveal_event,
+                signing_start_event,
+            } => {
+                observations.push(ObservedTxRecord {
+                    txid,
+                    kind,
+                    timestamp,
+                    address_reveal_event,
+                    signing_start_event,
+                });
+            }
+            ChannelEvent::ChatMessage { message_id, .. } if message_id == barrier_id => {
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[tokio::test]
-async fn receive_address_and_tx_observation_correlate_chronologically_and_clamp_timestamps() {
+async fn receive_address_correlates_incoming_tx_deduplicates_notifies_and_clamps_confirmed_time() {
     let relay = MockRelay::run().await.unwrap();
     let relay_url = relay.url().await.to_string();
     let (run, key_context, init_data, _ar) = build_wallet_fixture(
@@ -1097,61 +1581,11 @@ async fn receive_address_and_tx_observation_correlate_chronologically_and_clamp_
         Duration::from_secs(4),
     )
     .await;
-    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    let mut observations = Vec::new();
 
     // Peer 0 shares external derivation index 4 with a memo, emitting pending locally and non-pending to Peer 1.
-    let announce_four_id = peers[0]
-        .handle
-        .send_receive_address(&peers[0].keys, 4, "invoice-four".into())
-        .await
-        .unwrap();
-
-    let mut sender_pending = false;
-    let mut sender_sent = false;
-    let mut peer_received = false;
-    while !(sender_pending && sender_sent && peer_received) {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
-            .await
-            .expect("timed out waiting for ReceiveAddress delivery")
-            .expect("channel event stream closed");
-        match (idx, event) {
-            (
-                0,
-                ChannelEvent::ReceiveAddress {
-                    message_id,
-                    pending,
-                    derivation_index,
-                    memo,
-                    ..
-                },
-            ) if message_id == announce_four_id => {
-                assert!(pending);
-                assert_eq!(derivation_index, 4);
-                assert_eq!(memo, "invoice-four");
-                sender_pending = true;
-            }
-            (0, ChannelEvent::MessageSent { message_id }) if message_id == announce_four_id => {
-                sender_sent = true;
-            }
-            (
-                1,
-                ChannelEvent::ReceiveAddress {
-                    message_id,
-                    pending,
-                    derivation_index,
-                    memo,
-                    ..
-                },
-            ) if message_id == announce_four_id => {
-                assert!(!pending);
-                assert_eq!(derivation_index, 4);
-                assert_eq!(memo, "invoice-four");
-                peer_received = true;
-            }
-            _ => {}
-        }
-    }
+    let announce_four_id =
+        send_and_await_receive_address(&peers, &mut rx, 4, "invoice-four", &mut observations).await;
 
     // Observing a mempool payment to external index 4 links address_reveal_event and ignores duplicate notifies.
     let ext_four = BitcoinBip32Path::external(NormalIndex::new(4).unwrap());
@@ -1194,6 +1628,55 @@ async fn receive_address_and_tx_observation_correlate_chronologically_and_clamp_
         .await
         .unwrap();
 
+    drain_peer1_tx_observations(&peers[1], &mut rx, &mut observations).await;
+
+    assert_eq!(
+        observations,
+        vec![
+            ObservedTxRecord {
+                txid: incoming_txid.clone(),
+                kind: ObservationKind::Mempool,
+                timestamp: 2_000,
+                address_reveal_event: Some(announce_four_id),
+                signing_start_event: None,
+            },
+            ObservedTxRecord {
+                txid: incoming_txid,
+                kind: ObservationKind::Confirmed,
+                timestamp: 2_001,
+                address_reveal_event: Some(announce_four_id),
+                signing_start_event: None,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tx_observation_excludes_change_outputs_and_never_back_patches_late_announcements() {
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let (run, key_context, init_data, _ar) = build_wallet_fixture(
+        &[1, 1],
+        2,
+        KeyPurpose::Bitcoin(bitcoin::Network::Bitcoin),
+        706,
+    );
+
+    let (peers, mut rx) = spawn_signing_peers(
+        &run,
+        &relay_url,
+        &key_context,
+        &init_data,
+        Duration::from_secs(4),
+    )
+    .await;
+    let mut observations = Vec::new();
+
+    // Announce external index 4 so a matching internal change index would correlate if keychain filtering failed.
+    let _announce_four_id =
+        send_and_await_receive_address(&peers, &mut rx, 4, "external-four", &mut observations)
+            .await;
+
     // An internal change output at index 4 must not correlate with the external index 4 announcement.
     let int_four = BitcoinBip32Path::internal(NormalIndex::new(4).unwrap());
     let change_only_tx = synthetic_wallet_tx(
@@ -1224,45 +1707,11 @@ async fn receive_address_and_tx_observation_correlate_chronologically_and_clamp_
         .await
         .unwrap();
 
-    let mut observations = Vec::new();
+    drain_peer1_tx_observations(&peers[1], &mut rx, &mut observations).await;
 
-    let announce_nine_id = peers[0]
-        .handle
-        .send_receive_address(&peers[0].keys, 9, "late-announcement".into())
-        .await
-        .unwrap();
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
-            .await
-            .expect("timed out waiting for Peer 1 to observe index 9 announcement")
-            .expect("channel event stream closed");
-        if idx == 1 {
-            match event {
-                ChannelEvent::TxObservation {
-                    txid,
-                    kind,
-                    timestamp,
-                    address_reveal_event,
-                    signing_start_event,
-                } => {
-                    observations.push((
-                        txid,
-                        kind,
-                        timestamp,
-                        address_reveal_event,
-                        signing_start_event,
-                    ));
-                }
-                ChannelEvent::ReceiveAddress { message_id, .. }
-                    if message_id == announce_nine_id =>
-                {
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
+    let _announce_nine_id =
+        send_and_await_receive_address(&peers, &mut rx, 9, "late-announcement", &mut observations)
+            .await;
 
     let unannounced_confirmed = synthetic_wallet_tx(
         0xC3,
@@ -1278,6 +1727,56 @@ async fn receive_address_and_tx_observation_correlate_chronologically_and_clamp_
         .notify_tx_observed(unannounced_confirmed)
         .await
         .unwrap();
+
+    drain_peer1_tx_observations(&peers[1], &mut rx, &mut observations).await;
+
+    assert_eq!(
+        observations,
+        vec![
+            ObservedTxRecord {
+                txid: change_txid,
+                kind: ObservationKind::Mempool,
+                timestamp: 3_000,
+                address_reveal_event: None,
+                signing_start_event: None,
+            },
+            ObservedTxRecord {
+                txid: unannounced_txid.clone(),
+                kind: ObservationKind::Mempool,
+                timestamp: 4_000,
+                address_reveal_event: None,
+                signing_start_event: None,
+            },
+            ObservedTxRecord {
+                txid: unannounced_txid,
+                kind: ObservationKind::Confirmed,
+                timestamp: 4_100,
+                address_reveal_event: None,
+                signing_start_event: None,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn bitcoin_sign_request_correlates_observed_outgoing_transaction() {
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let (run, key_context, init_data, _ar) = build_wallet_fixture(
+        &[1, 1],
+        2,
+        KeyPurpose::Bitcoin(bitcoin::Network::Bitcoin),
+        707,
+    );
+
+    let (peers, mut rx) = spawn_signing_peers(
+        &run,
+        &relay_url,
+        &key_context,
+        &init_data,
+        Duration::from_secs(4),
+    )
+    .await;
 
     // A BitcoinTransaction sign request records its txid so observing that outgoing tx attaches signing_start_event.
     let mut tx_template = TransactionTemplate::new();
@@ -1308,38 +1807,13 @@ async fn receive_address_and_tx_observation_correlate_chronologically_and_clamp_
         )
         .await
         .unwrap();
-    let mut req_seen = BTreeSet::new();
-    while req_seen.len() < 2 {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
-            .await
-            .expect("timed out waiting for BitcoinTransaction Request")
-            .expect("channel event stream closed");
-        match event {
-            ChannelEvent::TxObservation {
-                txid,
-                kind,
-                timestamp,
-                address_reveal_event,
-                signing_start_event,
-            } if idx == 1 => {
-                observations.push((
-                    txid,
-                    kind,
-                    timestamp,
-                    address_reveal_event,
-                    signing_start_event,
-                ));
-            }
-            ChannelEvent::Signing {
-                event: SigningEvent::Request { event_id, .. },
-                ..
-            } if event_id == sign_request_id => {
-                req_seen.insert(idx);
-            }
-            _ => {}
-        }
-    }
+    wait_for_signing_event_all(
+        &mut rx,
+        2,
+        "BitcoinTransaction Request",
+        |_, ev| matches!(ev, SigningEvent::Request { event_id, .. } if *event_id == sign_request_id),
+    )
+    .await;
 
     let mut outgoing_is_mine = HashMap::new();
     let in_path = BitcoinBip32Path::external(NormalIndex::ZERO);
@@ -1360,91 +1834,17 @@ async fn receive_address_and_tx_observation_correlate_chronologically_and_clamp_
         .await
         .unwrap();
 
-    while let Ok((idx, event)) = rx.try_recv() {
-        if idx == 1 {
-            if let ChannelEvent::TxObservation {
-                txid,
-                kind,
-                timestamp,
-                address_reveal_event,
-                signing_start_event,
-            } = event
-            {
-                observations.push((
-                    txid,
-                    kind,
-                    timestamp,
-                    address_reveal_event,
-                    signing_start_event,
-                ));
-            }
-        }
-    }
-    while !observations.iter().any(|(txid, ..)| txid == &outgoing_txid) {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
-            .await
-            .expect("timed out waiting for outgoing TxObservation")
-            .expect("channel event stream closed");
-        if idx == 1 {
-            if let ChannelEvent::TxObservation {
-                txid,
-                kind,
-                timestamp,
-                address_reveal_event,
-                signing_start_event,
-            } = event
-            {
-                observations.push((
-                    txid,
-                    kind,
-                    timestamp,
-                    address_reveal_event,
-                    signing_start_event,
-                ));
-            }
-        }
-    }
+    let mut observations = Vec::new();
+    drain_peer1_tx_observations(&peers[1], &mut rx, &mut observations).await;
 
     assert_eq!(
         observations,
-        vec![
-            (
-                incoming_txid.clone(),
-                ObservationKind::Mempool,
-                2_000,
-                Some(announce_four_id),
-                None,
-            ),
-            (
-                incoming_txid,
-                ObservationKind::Confirmed,
-                2_001,
-                Some(announce_four_id),
-                None,
-            ),
-            (change_txid, ObservationKind::Mempool, 3_000, None, None),
-            (
-                unannounced_txid.clone(),
-                ObservationKind::Mempool,
-                4_000,
-                None,
-                None,
-            ),
-            (
-                unannounced_txid,
-                ObservationKind::Confirmed,
-                4_100,
-                None,
-                None,
-            ),
-            (
-                outgoing_txid,
-                ObservationKind::Mempool,
-                5_000,
-                None,
-                Some(sign_request_id),
-            ),
-        ]
+        vec![ObservedTxRecord {
+            txid: outgoing_txid,
+            kind: ObservationKind::Mempool,
+            timestamp: 5_000,
+            address_reveal_event: None,
+            signing_start_event: Some(sign_request_id),
+        }]
     );
 }
