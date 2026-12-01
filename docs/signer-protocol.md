@@ -13,7 +13,7 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
 ## 1. Transport
 
-### Finding a signer
+### Discovery
 
 A signer is a USB CDC-ACM serial device. The app opens a serial port when either of these holds:
 
@@ -21,13 +21,13 @@ A signer is a USB CDC-ACM serial device. The app opens a serial port when either
 - its USB product string is exactly `FROST Signer`
   (`frostsnap_comms::signer_protocol::SIGNER_USB_PRODUCT`).
 
-The app compares the string exactly as the platform reports it: case-sensitive, nothing trimmed,
-and a prefix doesn't count. `FROST signer`, `FROST Signer ` and `My FROST Signer` are not opened
-(but see Linux below). A port with neither is never opened.
+The app compares the string exactly as the platform reports it. The match is case-sensitive,
+nothing is trimmed, and a prefix doesn't count. `FROST signer`, `FROST Signer ` and
+`My FROST Signer` are not opened (but see Linux below). A port with neither is never opened.
 
 A signer from another maker SHOULD keep its maker's own USB ids and MUST set the product string.
 
-Platform notes:
+These notes cover each platform.
 
 - **Android** matches the product string with a `product-name` entry in the app's USB device
   filter (`frostsnapp/android/app/src/main/res/xml/device_filter.xml`).
@@ -39,9 +39,9 @@ Platform notes:
   unprivileged app can't open it and keeps retrying. A signer's string MUST be exactly
   `FROST Signer`.
 - **macOS** reads the IOKit `USB Product Name`.
-- **Windows: known limitation.** The serial port library the app uses (`serialport` 4.9) reports
-  the port's Windows friendly name, such as `USB Serial Device (COM3)`, in place of the USB
-  product string. On Windows the app finds signers only by Frostsnap's USB ids.
+- **Windows.** The serial port library the app uses (`serialport` 4.9) reports the port's Windows
+  friendly name, such as `USB Serial Device (COM3)`, in place of the USB product string. On
+  Windows the app finds signers only by Frostsnap's USB ids. This is a known limitation.
 
 ### Line settings
 
@@ -60,10 +60,10 @@ standard configuration, which is little-endian with variable-length integers, an
 
 | Byte   | Frame        | Meaning                                                   |
 | ------ | ------------ | --------------------------------------------------------- |
-| `0x00` | `MagicBytes` | Seven magic bytes follow. Starts the handshake.            |
-| `0x01` | `Message`    | A message follows (section 2).                             |
-| `0x02` | `Conch`      | Flow control. Unused in v1.                                |
-| `0x03` | `Reset`      | The sender is about to restart. Nothing follows.           |
+| `0x00` | `MagicBytes` | Seven magic bytes follow. The frame starts the handshake. |
+| `0x01` | `Message`    | A message follows (section 2).                            |
+| `0x02` | `Conch`      | It's for flow control, and v1 doesn't use it.             |
+| `0x03` | `Reset`      | The sender is about to restart. Nothing follows.          |
 
 Kinds `0x04` to `0x0c` are reserved (`Unused8` to `Unused0`), and a receiver ignores them. Any
 other kind is a decode error. The app drops the port and starts over. Frostsnap firmware treats
@@ -72,25 +72,25 @@ device behind it ends only that link: it reports `DisconnectDownstream` and carr
 
 ### Magic bytes
 
-| From          | Frame                     | Constant                     |
-| ------------- | ------------------------- | ---------------------------- |
-| App → signer  | `00 ff 5d a3 85 d4 ee 5a` | `MAGICBYTES_RECV_UPSTREAM`   |
-| Signer → app  | `00 ff e4 31 b8 02 8b 08` | `MAGICBYTES_RECV_DOWNSTREAM` |
+| From         | Frame                     | Constant                     |
+| ------------ | ------------------------- | ---------------------------- |
+| App → signer | `00 ff 5d a3 85 d4 ee 5a` | `MAGICBYTES_RECV_UPSTREAM`   |
+| Signer → app | `00 ff e4 31 b8 02 8b 08` | `MAGICBYTES_RECV_DOWNSTREAM` |
 
-The last magic byte carries a version signal, added to the constant's last byte: 0 from the app,
-2 from the signer (`0x06 + 2 = 0x08`). The app turns on conch flow control only when the signal is
-1. A signer MUST send the bytes above exactly, like Frostsnap firmware. That leaves the conch
-off.
+The last magic byte carries a version signal, added to the constant's last byte. The app adds 0,
+and the signer adds 2 (`0x06 + 2 = 0x08`). The app turns on conch flow control only when the
+signal is 1. A signer MUST send the bytes above exactly, and Frostsnap firmware sends the same
+bytes. That leaves the conch off.
 
 The app writes its magic bytes every 100 ms (`MAGIC_BYTES_PERIOD`) until it reads the signer's.
 
 ### Reset
 
-`0x03` on its own is the reset signal. Frostsnap firmware sends it just before it restarts, after
+`0x03` on its own is the reset signal. Frostsnap firmware sends it right before it restarts, after
 an erase or a firmware upgrade. The app treats it as the port going away and starts again with
 magic bytes. A signer SHOULD send it before it restarts.
 
-### The daisy chain
+### Daisy chain
 
 Frostsnap devices have a second, downstream port. It is a UART link between devices, not USB.
 Each device forwards frames from the devices behind it to the app and from the app to them, so
@@ -108,13 +108,13 @@ changes it, and a full record still counts. The record is cleared when the port 
 Frostsnap device on it reports its downstream gone, which happens when the signer is
 unplugged from it. That clears the whole record for the port: v1 third-party signers have no downstream port,
 so every signer on it was behind the device that reported. The app checks the record when the
-upgrade starts, while the user confirms, and again just before it sends the image, and says:
+upgrade starts, while the user confirms, and again right before it sends the image, and says:
 "Unplug {name} before upgrading: it is chained behind a Frostsnap device."
 
 **Known limitation.** A signer chained on in the last moments before the image is sent may not
 have been read yet, and so isn't seen. The worst case is that the Frostsnap device in front of it
-stalls its upgrade until it is replugged, as it can already with any downstream device that
-misbehaves. v1 third-party signers attach directly by USB, so they don't sit in a chain.
+stalls its upgrade until it is replugged. Any downstream device that misbehaves can already
+cause that stall. v1 third-party signers attach directly by USB, so they don't sit in a chain.
 
 ## 2. Messages
 
@@ -122,10 +122,10 @@ misbehaves. v1 third-party signers attach directly by USB, so they don't sit in 
 
 A `Message` frame from a signer is a `frostsnap_comms::DeviceSendMessage<WireDeviceSendBody>`:
 
-- `from`: the signer's `frostsnap_core::DeviceId`, the 33-byte compressed secp256k1 public key of
+- `from` is the signer's `frostsnap_core::DeviceId`, the 33-byte compressed secp256k1 public key of
   its long-term keypair. Keygen encrypts the signer's share to this key, and the signer certifies
   keygen with it, so a signer MUST keep it while it holds shares.
-- `body`: a `frostsnap_comms::WireDeviceSendBody`. A signer MUST send every body as `EncapsV0`
+- `body` is a `frostsnap_comms::WireDeviceSendBody`. A signer MUST send every body as `EncapsV0`
   (`0x07`), which holds a varint length and then one bincode-encoded
   `frostsnap_comms::DeviceSendBody`. The other variants exist for older Frostsnap firmware.
 
@@ -138,16 +138,16 @@ on.
 A `Message` frame from the app is a
 `frostsnap_comms::CoordinatorSendMessage<WireCoordinatorSendBody>`:
 
-- `target_destinations`: `0x00` for every device, or `0x01`, a varint count and that many 33-byte
+- `target_destinations` is `0x00` for every device, or `0x01`, a varint count and that many 33-byte
   device ids. A signer acts on a message for every device or for its own id, and ignores the rest.
-- `message_body`: a `frostsnap_comms::WireCoordinatorSendBody`:
+- `message_body` is a `frostsnap_comms::WireCoordinatorSendBody`, which has these variants:
 
-  | Byte   | Variant       | Meaning                                                       |
-  | ------ | ------------- | ------------------------------------------------------------- |
-  | `0x02` | `AnnounceAck` | The app has registered the signer.                             |
-  | `0x03` | `Cancel`      | Stop what you're doing (section 5).                            |
-  | `0x04` | `Upgrade`     | Frostsnap firmware only (section 4).                           |
-  | `0x05` | `EncapsV0`    | A varint length, then one `frostsnap_comms::CoordinatorSendBody`. |
+  | Byte   | Variant       | Meaning                                                                   |
+  | ------ | ------------- | ------------------------------------------------------------------------- |
+  | `0x02` | `AnnounceAck` | The app has registered the signer.                                        |
+  | `0x03` | `Cancel`      | It tells the signer to stop what it's doing (section 5).                  |
+  | `0x04` | `Upgrade`     | It's only for Frostsnap firmware (section 4).                             |
+  | `0x05` | `EncapsV0`    | A varint length follows, then one `frostsnap_comms::CoordinatorSendBody`. |
 
   `0x00` and `0x01` are never sent. A signer MUST ignore an `EncapsV0` body it can't decode.
 
@@ -162,16 +162,16 @@ id `id` is `01 01 01 <id> 05 06 01 00 03 42 6f 62`.
 4. The signer MUST wait for `AnnounceAck` before it sends anything else.
 5. Once acked, the signer sends `SetName { name }` if it has a name, or `NeedName` if it hasn't.
 
-### The announcement
+### Announcement
 
 `frostsnap_comms::signer_protocol::SignerAnnouncement` has four fields:
 
-| Field              | Type                    | Meaning                                       |
-| ------------------ | ----------------------- | --------------------------------------------- |
-| `protocol`         | `SignerProtocolVersion` | The protocol version it speaks (a `u16`).     |
-| `maker`            | `String`                | Who made it, shown to the user.               |
-| `model`            | `String`                | Which signer it is, shown to the user.        |
-| `software_version` | `String`                | Its software version, shown to the user.      |
+| Field              | Type                    | Meaning                                                           |
+| ------------------ | ----------------------- | ----------------------------------------------------------------- |
+| `protocol`         | `SignerProtocolVersion` | It's the protocol version the signer speaks, a `u16`.             |
+| `maker`            | `String`                | It says who made the signer. The app shows it to the user.        |
+| `model`            | `String`                | It says which signer this is. The app shows it to the user.       |
+| `software_version` | `String`                | It's the signer's software version. The app shows it to the user. |
 
 Each string MUST be 1 to 32 bytes (`ANNOUNCE_FIELD_MAX`) of printable ASCII, `0x20` to `0x7e`,
 and MUST NOT start or end with a space. The app neither acks nor registers an announcement that
@@ -198,15 +198,15 @@ The announcement of protocol v1, maker "Acme", model "S1" and software version "
 
 On the wire it is the frame `01`, then the signer's 33-byte id, then those 18 bytes.
 
-### The ack
+### Ack
 
-The app acks with `01 01 01 <id> 02`: a message for the signer's id alone, with body
+The app acks with `01 01 01 <id> 02`. That's a message for the signer's id alone, with body
 `AnnounceAck`.
 
 A signer MUST wait for it. An older app can't decode `AnnounceSigner`, so it ignores it and never
 acks. If the signer sent `NeedName` anyway, that app would get a name request for a device it
 never registered, and `append` in `frostsnapp/rust/src/device_list.rs` panics on
-`expect("invariant")` there. With the wait, an older app just never acks, and the signer stays
+`expect("invariant")` there. With the wait, an older app never acks, and the signer stays
 out. Frostsnap firmware waits the same way: it queues its name message right after its announce,
 but sends nothing more until the ack (`dequeue_message` in `device/src/lib.rs`).
 
@@ -218,7 +218,7 @@ app too old for any signer and one too old for the signer's protocol version.
 
 `NeedName` is `07 01 05`. `SetName` with the name "Bob" is `07 05 03 03 42 6f 62`. A name is a
 `frostsnap_comms::DeviceName`. A third-party signer's name MUST follow the announcement's rule,
-with 14 bytes as the limit: printable ASCII only, and no space at either end
+with 14 bytes as the limit. It MUST be printable ASCII with no space at either end
 (`validate_signer_name`). The app ignores a name that breaks it, and doesn't register the signer
 under it. Names the app gives meet it already: its name field takes only letters, digits,
 spaces, `_`, `-` and apostrophes, and trims the ends.
@@ -233,14 +233,15 @@ given a name, the app ignores `NeedName` from it until the next connection.
 
 While the user names a signer, the app sends `Naming(NameCommand::Preview(name))` for it to show.
 A signer MUST keep the latest preview as its pending name, and drop it on `Cancel` and whenever
-the handshake starts over. Like Frostsnap firmware, the signer saves the name and
-sends `SetName` when one of these finishes with a name pending:
+the handshake starts over. The signer saves the name and sends `SetName` when one of these
+finishes with a name pending. Frostsnap firmware saves its name at the same points:
 
 - `KeyGen(Finalize)`, which Frostsnap firmware refuses to finish without a pending name.
-- `Restoration(SavePhysicalBackup2)` or `Restoration(SavePhysicalBackup)`, which it refuses the same way.
+- `Restoration(SavePhysicalBackup2)` or `Restoration(SavePhysicalBackup)`, which it also refuses
+  to finish without a pending name.
 - `Restoration(Consolidate)`, if a name is pending.
 
-### Starting over
+### Restarts
 
 The app's magic bytes mean different things at different points:
 
@@ -248,7 +249,7 @@ The app's magic bytes mean different things at different points:
 - **Between its reply and the ack,** a few more can arrive: the app writes them every 100 ms until
   it reads the reply, so some cross it in flight. A signer MUST NOT treat those as a restart. If
   they keep arriving, the app didn't see the reply, and the signer MUST start over at step 2.
-  Frostsnap firmware does that once more than 9 of its reads have ended with the app's magic
+  Frostsnap firmware starts over once more than 9 of its reads have ended with the app's magic
   bytes (`MAGIC_BYTES_RESET_THRESHOLD` in `device/src/esp32_run.rs`), about a second at the app's
   100 ms period.
 - **After the ack,** they mean the app has started over, for example after reopening the port.
@@ -263,7 +264,7 @@ them after the handshake, and starts over.
 A protocol version is a `frostsnap_comms::signer_protocol::SignerProtocolVersion`, shown as
 `v{n}`. This app supports `SUPPORTED_SIGNER_PROTOCOLS`, which is v1 only.
 
-### What v1 promises
+### Guarantees
 
 v1 is the message set of Frostsnap firmware 0.4, without the parts only Frostsnap firmware has:
 firmware upgrade, the genuine check and factory attestation. It covers the framing, the handshake
@@ -286,19 +287,19 @@ The app treats a signer that announces a supported version like this:
 - Its maker and model are shown with its name.
 
 An app never acks a signer that announces a version it doesn't support. It logs the announcement
-and leaves the signer out, like an older app, so the signer never becomes ready and is never
-sent a request it might misread. The signer's 5-second rule (section 3) tells its user to update
-the app.
+and leaves the signer out, so the signer never becomes ready and is never sent a request it might
+misread. An older app leaves it out too. The signer's 5-second rule (section 3) tells its user to
+update the app.
 
-### What counts as breaking
+### Breaking changes
 
 A change is breaking if a signer and an app that both claim the same version could misread each
-other. These need a new version number:
+other. A change needs a new version number in any of these cases:
 
-- Changing, removing or reordering a variant or field of any type in section 5, or of the frame
-  and message types in sections 1 and 2.
-- Changing the framing, the magic bytes, `BINCODE_CONFIG` or the handshake.
-- Changing what a message asks of a signer, or requiring a reply that was optional.
+- A variant or field of any type in section 5, or of the frame and message types in sections 1
+  and 2, changes, is removed or is reordered.
+- The framing, the magic bytes, `BINCODE_CONFIG` or the handshake changes.
+- A message asks something different of a signer, or a reply that was optional becomes required.
 
 Appending an enum variant is not breaking if the app never sends it to a signer that announced an
 older version, or if such a signer can safely ignore it.
@@ -312,34 +313,36 @@ number the signer protocol from here on. They don't renumber Frostsnap's release
 
 A third-party signer MUST NOT send `Announce`. The app ignores `Announce` on a port it opened
 only for its product string, so such a port can't be taken for Frostsnap hardware. If the id
-was registered on that same port, the registration ends, as for a refused announcement.
+was registered on that same port, the registration ends. A refused announcement ends it the
+same way.
 
 **Known limitation.** Announcements aren't authenticated. A signer using Frostsnap's own USB ids
 could send `Announce` with a Frostsnap digest and be taken for Frostsnap firmware. The genuine
 check is what tells real Frostsnap hardware apart: such a signer would fail it and stay
 "Unverified".
 
-### Messages only for Frostsnap firmware
+### Frostsnap-only messages
 
 The app never addresses one of these to a third-party signer's id, and never sends one on a port
 where third-party signers are the only devices. A signer chained behind a Frostsnap device can
 still receive one: the Frostsnap device forwards what it receives with the destinations it came
 with, less its own id, so a message for every device, or for devices further down the chain,
-reaches the signer as it was. A signer MUST ignore any of these it receives, even one for every
-device. They are:
+reaches the signer unchanged. A signer MUST ignore any of these it receives, even one for every
+device. There are two kinds:
 
-- **Firmware upgrade.** `CoordinatorSendBody::Upgrade` (`PrepareUpgrade`, `PrepareUpgrade2`,
-  `EnterUpgradeMode`) and the firmware image that follows.
-- **The genuine check, including factory attestation.** `CoordinatorSendBody::GenuineCheck`
-  (`RequestFactoryAttestation`, `RequestIdentityAttestation`) and `_LegacyChallenge`.
+- **Firmware upgrade.** These are `CoordinatorSendBody::Upgrade` (`PrepareUpgrade`,
+  `PrepareUpgrade2`, `EnterUpgradeMode`) and the firmware image that follows.
+- **The genuine check, including factory attestation.** These are
+  `CoordinatorSendBody::GenuineCheck` (`RequestFactoryAttestation`,
+  `RequestIdentityAttestation`) and `_LegacyChallenge`.
 
 A v1 signer MUST NOT send their replies: `GenuineCheck`, `Misc(AckUpgradeMode)`,
 `_LegacyAckUpgradeMode` and `_LegacySignedChallenge`. It has no downstream port, so it doesn't
 send `DisconnectDownstream` either.
 
-## 5. Message catalog
+## 5. Catalog
 
-"App" is the coordinator, "signer" the device. Core messages travel inside `Core`:
+"App" means the coordinator, and "signer" means the device. Core messages travel inside `Core`:
 `CoordinatorSendBody::Core(frostsnap_core::message::CoordinatorToDeviceMessage)` from the app, and
 `DeviceSendBody::Core(frostsnap_core::message::DeviceToCoordinatorMessage)` from the signer.
 `frostsnap_core::device::FrostSigner` implements the signer's side of every core message.
@@ -349,33 +352,33 @@ Paths below are relative to those crates: `comms::` is `frostsnap_comms` and `co
 
 ### Handshake and naming
 
-| Message                         | Direction    | Purpose                                         | Rust type                                       |
-| ------------------------------- | ------------ | ----------------------------------------------- | ----------------------------------------------- |
-| `AnnounceSigner`                | signer → app | Says what the signer is (section 3).            | `comms::signer_protocol::SignerAnnouncement`    |
-| `AnnounceAck`                   | app → signer | The app has registered the signer.              | `comms::CoordinatorSendBody::AnnounceAck`       |
-| `NeedName`                      | signer → app | The signer has no name yet.                     | `comms::DeviceSendBody::NeedName`               |
-| `SetName`                       | signer → app | The signer's name, after it saves one.          | `comms::DeviceSendBody::SetName`                |
-| `Naming(Preview)`               | app → signer | The name the user is typing, to show.           | `comms::NameCommand::Preview`                   |
+| Message           | Direction    | Purpose                                                            | Rust type                                    |
+| ----------------- | ------------ | ------------------------------------------------------------------ | -------------------------------------------- |
+| `AnnounceSigner`  | signer → app | The signer says what it is (section 3).                            | `comms::signer_protocol::SignerAnnouncement` |
+| `AnnounceAck`     | app → signer | The app has registered the signer.                                 | `comms::CoordinatorSendBody::AnnounceAck`    |
+| `NeedName`        | signer → app | The signer has no name yet.                                        | `comms::DeviceSendBody::NeedName`            |
+| `SetName`         | signer → app | The signer gives its name after it saves one.                      | `comms::DeviceSendBody::SetName`             |
+| `Naming(Preview)` | app → signer | The app sends the name the user is typing, for the signer to show. | `comms::NameCommand::Preview`                |
 
 ### Cancel
 
-| Message  | Direction    | Purpose                                                                 | Rust type                            |
-| -------- | ------------ | ----------------------------------------------------------------------- | ------------------------------------ |
-| `Cancel` | app → signer | Dismiss whatever is in progress or on screen, and the pending name.     | `comms::CoordinatorSendBody::Cancel` |
+| Message  | Direction    | Purpose                                                                                | Rust type                            |
+| -------- | ------------ | -------------------------------------------------------------------------------------- | ------------------------------------ |
+| `Cancel` | app → signer | The signer dismisses whatever is in progress or on screen, and drops the pending name. | `comms::CoordinatorSendBody::Cancel` |
 
-The app sends `Cancel` at these times, and only these:
+The app sends `Cancel` only at these times:
 
-- **To every device,** when it cancels the request it has running: keygen, signing, nonce
-  generation, address verification, or showing, checking or entering a backup. That happens when
-  the user cancels or closes that screen, and when a restoration's dialog closes. If no request
-  is running at that moment, for example because waiting for the device has already finished,
-  nothing is sent.
-- **To particular signers by id,** during wallet creation when the user clears a signer's name
-  or leaves wallet creation, when the user closes a restoration while it is naming the signer,
-  and when the user cancels an erase before confirming it on the signer.
-- **Not at all** when the user goes back within a restoration: from naming the signer, from
-  entering a backup, or to choosing a device. A name preview, or a request to enter a backup, can
-  then stay pending on the signer.
+- The app sends it **to every device** when it cancels the request it has running. That request
+  can be keygen, signing, nonce generation, address verification, or showing, checking or
+  entering a backup. The app cancels the request when the user cancels or closes that screen, and
+  when a restoration's dialog closes. If no request is running at that moment, for example
+  because waiting for the device has already finished, nothing is sent.
+- The app sends it **to particular signers by id** during wallet creation when the user clears a
+  signer's name or leaves wallet creation, when the user closes a restoration while it is naming
+  the signer, and when the user cancels an erase before confirming it on the signer.
+- The app sends **no** `Cancel` when the user goes back within a restoration, from naming the
+  signer, from entering a backup, or to choosing a device. A name preview, or a request to enter
+  a backup, can then stay pending on the signer.
 
 A signer MUST dismiss whatever it has in progress or on screen when `Cancel` comes, and drop its
 pending name. Because `Cancel` doesn't always come, a signer MUST also replace its pending name
@@ -384,83 +387,84 @@ finishes.
 
 ### Keygen
 
-| Message                | Direction    | Purpose                                                                      | Rust type                                    |
-| ---------------------- | ------------ | ---------------------------------------------------------------------------- | -------------------------------------------- |
-| `KeyGen(Begin)`        | app → signer | Start keygen: the signers, threshold, key name and purpose.                  | `core::message::keygen::Begin`               |
-| `KeyGen(Response)`     | signer → app | The signer's keygen input.                                                   | `core::message::KeyGenResponse`              |
-| `KeyGen(CertifyPlease)`| app → signer | The aggregated input, for the signer to check and certify.                   | `core::message::keygen::Keygen::CertifyPlease` |
-| `KeyGen(Certify)`      | signer → app | The signer's VRF certificate over the aggregated input.                      | `core::message::keygen::DeviceKeygen::Certify` |
-| `KeyGen(Check)`        | app → signer | Every signer's certificate. The signer shows the keygen check to its user.   | `core::message::keygen::Keygen::Check`       |
-| `KeyGen(Ack)`          | signer → app | The user confirmed the check on the signer.                                  | `core::message::KeyGenAck`                   |
-| `KeyGen(Finalize)`     | app → signer | Save the key. The signer then saves its name and sends `SetName`.            | `core::message::keygen::Keygen::Finalize`    |
+| Message                 | Direction    | Purpose                                                                                       | Rust type                                      |
+| ----------------------- | ------------ | --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `KeyGen(Begin)`         | app → signer | The app starts keygen with the signers, threshold, key name and purpose.                      | `core::message::keygen::Begin`                 |
+| `KeyGen(Response)`      | signer → app | The signer sends its keygen input.                                                            | `core::message::KeyGenResponse`                |
+| `KeyGen(CertifyPlease)` | app → signer | The app sends the aggregated input for the signer to check and certify.                       | `core::message::keygen::Keygen::CertifyPlease` |
+| `KeyGen(Certify)`       | signer → app | The signer sends its VRF certificate over the aggregated input.                               | `core::message::keygen::DeviceKeygen::Certify` |
+| `KeyGen(Check)`         | app → signer | The app sends every signer's certificate. The signer shows the keygen check to its user.      | `core::message::keygen::Keygen::Check`         |
+| `KeyGen(Ack)`           | signer → app | The user confirmed the check on the signer.                                                   | `core::message::KeyGenAck`                     |
+| `KeyGen(Finalize)`      | app → signer | The app tells the signer to save the key. The signer then saves its name and sends `SetName`. | `core::message::keygen::Keygen::Finalize`      |
 
 ### Nonces
 
-| Message                     | Direction    | Purpose                                                   | Rust type                                       |
-| --------------------------- | ------------ | --------------------------------------------------------- | ----------------------------------------------- |
-| `Signing(OpenNonceStreams)` | app → signer | Make nonces ahead of signing, on these streams.           | `core::message::signing::OpenNonceStreams`      |
-| `Signing(NonceResponse)`    | signer → app | The nonces made.                                          | `core::message::signing::DeviceSigning::NonceResponse` |
+| Message                     | Direction    | Purpose                                                     | Rust type                                              |
+| --------------------------- | ------------ | ----------------------------------------------------------- | ------------------------------------------------------ |
+| `Signing(OpenNonceStreams)` | app → signer | The app asks for nonces on these streams, ahead of signing. | `core::message::signing::OpenNonceStreams`             |
+| `Signing(NonceResponse)`    | signer → app | The signer sends the nonces it made.                        | `core::message::signing::DeviceSigning::NonceResponse` |
 
 ### Signing
 
-| Message                   | Direction    | Purpose                                                                      | Rust type                                              |
-| ------------------------- | ------------ | ---------------------------------------------------------------------------- | ------------------------------------------------------ |
-| `Signing(RequestSign)`    | app → signer | Sign a task. The signer shows the user what it is signing.                   | `core::message::RequestSign`                           |
-| `Signing(SignatureShare)` | signer → app | The signer's signature shares, after the user confirmed, and maybe new nonces. | `core::message::signing::DeviceSigning::SignatureShare` |
+| Message                   | Direction    | Purpose                                                                               | Rust type                                               |
+| ------------------------- | ------------ | ------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `Signing(RequestSign)`    | app → signer | The app asks the signer to sign a task. The signer shows the user what it is signing. | `core::message::RequestSign`                            |
+| `Signing(SignatureShare)` | signer → app | The signer sends its signature shares after the user confirms, and maybe new nonces.  | `core::message::signing::DeviceSigning::SignatureShare` |
 
 ### Address verification
 
-| Message                       | Direction    | Purpose                                         | Rust type                                           |
-| ----------------------------- | ------------ | ----------------------------------------------- | --------------------------------------------------- |
-| `ScreenVerify(VerifyAddress)` | app → signer | Show the address at this derivation index.      | `core::message::screen_verify::ScreenVerify`        |
+| Message                       | Direction    | Purpose                                                               | Rust type                                    |
+| ----------------------------- | ------------ | --------------------------------------------------------------------- | -------------------------------------------- |
+| `ScreenVerify(VerifyAddress)` | app → signer | The app asks the signer to show the address at this derivation index. | `core::message::screen_verify::ScreenVerify` |
 
 ### Backup display and check
 
-| Message                         | Direction    | Purpose                                                                  | Rust type                                         |
-| ------------------------------- | ------------ | ------------------------------------------------------------------------ | ------------------------------------------------- |
-| `Restoration(DisplayBackup)`    | app → signer | Show this share's backup, after the user confirms on the signer.         | `core::message::CoordinatorRestoration::DisplayBackup` |
-| `Misc(BackupRecorded)`          | signer → app | The user confirmed on the signer that they wrote the backup down.        | `comms::CommsMisc::BackupRecorded`                |
-| `Restoration(CheckBackup)`      | app → signer | Have the user enter this share's backup on the signer to check it.       | `core::message::CoordinatorRestoration::CheckBackup` |
-| `Misc(BackupChecked)`           | signer → app | The user finished the check.                                             | `comms::CommsMisc::BackupChecked`                 |
-| `Misc(DisplayBackupConfrimed)`  | signer → app | Deprecated: older firmware. Send `BackupRecorded` instead.               | `comms::CommsMisc::DisplayBackupConfrimed`        |
+| Message                        | Direction    | Purpose                                                                                    | Rust type                                              |
+| ------------------------------ | ------------ | ------------------------------------------------------------------------------------------ | ------------------------------------------------------ |
+| `Restoration(DisplayBackup)`   | app → signer | The app asks the signer to show this share's backup after the user confirms on the signer. | `core::message::CoordinatorRestoration::DisplayBackup` |
+| `Misc(BackupRecorded)`         | signer → app | The user confirmed on the signer that they wrote the backup down.                          | `comms::CommsMisc::BackupRecorded`                     |
+| `Restoration(CheckBackup)`     | app → signer | The app asks the signer to have the user enter this share's backup to check it.            | `core::message::CoordinatorRestoration::CheckBackup`   |
+| `Misc(BackupChecked)`          | signer → app | The user finished the check.                                                               | `comms::CommsMisc::BackupChecked`                      |
+| `Misc(DisplayBackupConfrimed)` | signer → app | Older firmware sends this. It's deprecated, so a signer sends `BackupRecorded` instead.    | `comms::CommsMisc::DisplayBackupConfrimed`             |
 
 ### Restoration
 
-| Message                             | Direction    | Purpose                                                              | Rust type                                                  |
-| ----------------------------------- | ------------ | -------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `Restoration(RequestHeldShares)`    | app → signer | Which shares do you hold?                                            | `core::message::CoordinatorRestoration::RequestHeldShares` |
-| `Restoration(HeldShares2)`          | signer → app | The shares the signer holds.                                         | `core::message::HeldShare2`                                |
-| `Restoration(HeldShares)`           | signer → app | The same, from older firmware.                                       | `core::message::HeldShare`                                 |
-| `Restoration(EnterPhysicalBackup)`  | app → signer | Have the user enter a backup on the signer.                          | `core::message::CoordinatorRestoration::EnterPhysicalBackup` |
-| `Restoration(PhysicalEntered)`      | signer → app | The entered backup's share image.                                    | `core::message::EnteredPhysicalBackup`                     |
-| `Restoration(SavePhysicalBackup2)`  | app → signer | Keep the entered share, for this key.                                | `core::message::CoordinatorRestoration::SavePhysicalBackup2` |
-| `Restoration(SavePhysicalBackup)`   | app → signer | The same in an older form. This app sends `SavePhysicalBackup2`.     | `core::message::CoordinatorRestoration::SavePhysicalBackup` |
-| `Restoration(PhysicalSaved)`        | signer → app | The share was kept.                                                  | `core::message::DeviceRestoration::PhysicalSaved`          |
-| `Restoration(Consolidate)`          | app → signer | Turn the kept share into a share encrypted like one from keygen.     | `core::message::ConsolidateBackup`                         |
-| `Restoration(FinishedConsolidation)`| signer → app | Done.                                                                | `core::message::DeviceRestoration::FinishedConsolidation`  |
+| Message                              | Direction    | Purpose                                                                                      | Rust type                                                    |
+| ------------------------------------ | ------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `Restoration(RequestHeldShares)`     | app → signer | The app asks which shares the signer holds.                                                  | `core::message::CoordinatorRestoration::RequestHeldShares`   |
+| `Restoration(HeldShares2)`           | signer → app | The signer lists the shares it holds.                                                        | `core::message::HeldShare2`                                  |
+| `Restoration(HeldShares)`            | signer → app | Older firmware sends the same list in this form.                                             | `core::message::HeldShare`                                   |
+| `Restoration(EnterPhysicalBackup)`   | app → signer | The app asks the signer to have the user enter a backup.                                     | `core::message::CoordinatorRestoration::EnterPhysicalBackup` |
+| `Restoration(PhysicalEntered)`       | signer → app | The signer sends the entered backup's share image.                                           | `core::message::EnteredPhysicalBackup`                       |
+| `Restoration(SavePhysicalBackup2)`   | app → signer | The app tells the signer to keep the entered share for this key.                             | `core::message::CoordinatorRestoration::SavePhysicalBackup2` |
+| `Restoration(SavePhysicalBackup)`    | app → signer | This is the same request in an older form. This app sends `SavePhysicalBackup2`.             | `core::message::CoordinatorRestoration::SavePhysicalBackup`  |
+| `Restoration(PhysicalSaved)`         | signer → app | The share was kept.                                                                          | `core::message::DeviceRestoration::PhysicalSaved`            |
+| `Restoration(Consolidate)`           | app → signer | The app tells the signer to turn the kept share into a share encrypted like one from keygen. | `core::message::ConsolidateBackup`                           |
+| `Restoration(FinishedConsolidation)` | signer → app | The signer has finished consolidating.                                                       | `core::message::DeviceRestoration::FinishedConsolidation`    |
 
 ### Erase
 
-| Message               | Direction    | Purpose                                                                     | Rust type                               |
-| --------------------- | ------------ | --------------------------------------------------------------------------- | --------------------------------------- |
-| `DataErase`           | app → signer | Erase everything, once the user confirms on the signer.                     | `comms::CoordinatorSendBody::DataErase` |
-| `Misc(EraseConfirmed)`| signer → app | The user confirmed, and erasing has started. The signer then sends `Reset`. | `comms::CommsMisc::EraseConfirmed`      |
+| Message                | Direction    | Purpose                                                                           | Rust type                               |
+| ---------------------- | ------------ | --------------------------------------------------------------------------------- | --------------------------------------- |
+| `DataErase`            | app → signer | The app asks the signer to erase everything once the user confirms on the signer. | `comms::CoordinatorSendBody::DataErase` |
+| `Misc(EraseConfirmed)` | signer → app | The user confirmed, and erasing has started. The signer then sends `Reset`.       | `comms::CommsMisc::EraseConfirmed`      |
 
-After an erase a signer MUST start over with a new device id, like Frostsnap firmware. Erasing
+After an erase a signer MUST start over with a new device id. Frostsnap firmware gets a new id
+too. Erasing
 wipes the seed its keypair comes from, and it makes a new one when it restarts. Nothing about the
 erased signer, its name included, carries over to the new id.
 
 ### Diagnostics
 
-| Message | Direction    | Purpose                            | Rust type                       |
-| ------- | ------------ | ---------------------------------- | ------------------------------- |
-| `Debug` | signer → app | Free text for the app's log.       | `comms::DeviceSendBody::Debug`  |
+| Message | Direction    | Purpose                                       | Rust type                      |
+| ------- | ------------ | --------------------------------------------- | ------------------------------ |
+| `Debug` | signer → app | The signer sends free text for the app's log. | `comms::DeviceSendBody::Debug` |
 
-## 6. The signer's duty to the user
+## 6. Confirmation
 
 The app can't see a signer's screen, so it can't check what the signer shows. A signer MUST show
 its user what it is about to do, and MUST act only after the user confirms on the signer itself.
-In particular:
+This covers each of these operations:
 
 - **Keygen.** It shows the keygen check, and sends `Ack` only after the user confirms it matches
   the app.
@@ -472,7 +476,7 @@ In particular:
 
 A signer with no way to show its user these things can't meet this protocol.
 
-## 7. The coordinator's duty: randomize every signing session
+## 7. Randomization
 
 A signer chooses its own nonces, and the app can't check that they are honestly random. A
 malicious or buggy signer could leak its key share through the nonces in its signatures, the
@@ -481,7 +485,7 @@ adds its own randomness to every signature:
 
 - A coordinator MUST start every signing session as a randomized session: it adds a fresh random
   point to the aggregate binonce, and the matching scalar to the final signature. The Frostsnap
-  app does this with `schnorr_fun`'s `Frost::randomized_coordinator_sign_session`
+  app starts these sessions with `schnorr_fun`'s `Frost::randomized_coordinator_sign_session`
   (`frostsnap_core/src/coordinator.rs`, `SignSessionProgress::new`).
 - The nonce in every published signature is then uniformly random, whatever nonces the signers
   chose. A signer can't steer it, so nothing about its share reaches the blockchain this way.
@@ -489,7 +493,7 @@ adds its own randomness to every signature:
   maker's nonce generation. Any app that coordinates signing with signers that speak this
   protocol MUST do the same.
 
-What this doesn't cover:
+The randomization doesn't cover two cases:
 
 - The randomization assumes an honest coordinator. A coordinator that skips it, or a compromised
   computer running the app, can still receive a leak.
@@ -501,8 +505,8 @@ What this doesn't cover:
 
 A *t*-of-*n* wallet stays safe while fewer than *t* of its signers misbehave. Signers from one maker
 don't misbehave independently: they share firmware, an update signing key and a supply chain. So
-once a wallet can hold signers from several makers, what matters is not only how many signers are
-bad, but how many run one maker's firmware.
+once a wallet can hold signers from several makers, the number of signers that run one maker's
+firmware matters as well as the number that are bad.
 
 - **Theft** needs *t* bad signers. Users should keep any one maker's firmware on fewer than *t* of
   their signers.
@@ -518,23 +522,23 @@ bad, but how many run one maker's firmware.
   require any one implementation, and closer alignment with BIP 445 (section 9) would let signers
   share less.
 
-## 9. Relation to BIP 445 and the ChillDKG draft
+## 9. BIP 445 and ChillDKG
 
-What Frostsnap uses, from `schnorr_fun` 0.13:
+Frostsnap uses these, from `schnorr_fun` 0.13:
 
-- **Keygen.** `schnorr_fun::frost::chilldkg::certpedpop`, certified with VRF proofs
+- **Keygen.** It uses `schnorr_fun::frost::chilldkg::certpedpop`, certified with VRF proofs
   (`certpedpop::vrf_cert::VrfCertScheme<Sha256>`, scheme id `cert-vrf-v0`,
   `frostsnap_core::message::keygen::VRF_CERT_SCHEME_ID`).
-- **Signing.** FROST from `schnorr_fun::frost`, producing BIP 340 signatures.
-- **Nonces.** Made ahead of time in nonce streams (`frostsnap_core/src/nonce_stream.rs`,
+- **Signing.** It uses FROST from `schnorr_fun::frost`, which produces BIP 340 signatures.
+- **Nonces.** They're made ahead of time in nonce streams (`frostsnap_core/src/nonce_stream.rs`,
   `frostsnap_core/src/device_nonces.rs`).
 
 This document makes no claim of compatibility with BIP 445 (FROST signing) or the ChillDKG draft.
-To be checked:
+These questions are still open:
 
 - [ ] Does `schnorr_fun`'s FROST signing compute nonce commitments, binding factors, the challenge
-      and signature shares like BIP 445, with the same tagged hashes, encodings and even-y
-      handling?
+      and signature shares the way BIP 445 specifies them, with the same tagged hashes,
+      encodings and even-y handling?
 - [ ] Do Frostsnap's nonce streams, made ahead of signing and replenished with each signature,
       meet BIP 445's requirements for nonce generation?
 - [ ] How do Frostsnap's tweaks and derivation (`frostsnap_core/src/tweak.rs`, `MasterAppkey`)
