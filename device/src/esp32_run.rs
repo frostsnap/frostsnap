@@ -45,6 +45,10 @@ type EspSigner<'a> = FrostSigner<NonceAbSlot<'a, esp_storage::FlashStorage<'stat
 /// At the 100 ms coord cadence this is ~1 s before we give up and re-handshake.
 const MAGIC_BYTES_RESET_THRESHOLD: u32 = 9;
 
+/// How long a USB host can stay silent before we ask the user to tap Allow.
+/// Long enough that an already-approved app connects first.
+const AWAITING_APP_DELAY: Duration = Duration::from_secs(3);
+
 struct DeviceLoop<'a> {
     // Borrowed from Resources
     rng: &'a mut ChaCha20Rng,
@@ -73,6 +77,7 @@ struct DeviceLoop<'a> {
     inbox: Vec<CoordinatorSendBody>,
     next_write_magic_bytes_downstream: Instant,
     magic_bytes_timeout_counter: u32,
+    upstream_power_on_at: Option<Instant>,
     upgrade: Option<ota::FirmwareUpgradeMode<'a>>,
     erase_state: Option<erase::Erase>,
     pending_device_name: Option<DeviceName>,
@@ -190,6 +195,7 @@ impl<'a> DeviceLoop<'a> {
             inbox: vec![],
             next_write_magic_bytes_downstream: Instant::EPOCH,
             magic_bytes_timeout_counter: 0,
+            upstream_power_on_at: None,
             upgrade: None,
             erase_state: None,
             pending_device_name: None,
@@ -233,6 +239,7 @@ impl<'a> DeviceLoop<'a> {
         if self.soft_reset {
             self.soft_reset = false;
             self.magic_bytes_timeout_counter = 0;
+            self.upstream_power_on_at = None;
             self.signer.clear_tmp_data();
             self.downstream_connection_state = DownstreamConnectionState::Disconnected;
             self.upstream_connection
@@ -484,6 +491,20 @@ impl<'a> DeviceLoop<'a> {
                 }
             }
         }
+
+        // Only the device plugged into the host (over USB) prompts. A silent
+        // host usually means the phone is still asking for USB permission.
+        let now = Instant::now();
+        if self.upstream_connection.get_state() == UpstreamConnectionState::PowerOn {
+            self.upstream_power_on_at.get_or_insert(now);
+        } else {
+            self.upstream_power_on_at = None;
+        }
+        let awaiting_app = self.upstream_serial.is_jtag()
+            && self
+                .upstream_power_on_at
+                .is_some_and(|since| now - since > AWAITING_APP_DELAY);
+        self.ui.set_awaiting_app(awaiting_app);
 
         if let Some(message) = self.upstream_connection.dequeue_message() {
             self.upstream_serial

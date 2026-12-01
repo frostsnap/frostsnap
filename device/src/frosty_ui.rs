@@ -41,6 +41,7 @@ pub struct FrostyUi<'a> {
     pub downstream_connection_state: DownstreamConnectionState,
     pub upstream_connection_state: Option<UpstreamConnectionState>,
     pub busy_task: Option<BusyTask>,
+    pub awaiting_app: bool,
     pub current_widget_index: usize,
     default_workflow: Option<Workflow>,
 }
@@ -76,6 +77,7 @@ impl<'a> FrostyUi<'a> {
             last_redraw_time: Instant::EPOCH,
             current_widget_index: 0,
             busy_task: Default::default(),
+            awaiting_app: false,
             default_workflow: None,
         }
     }
@@ -91,6 +93,20 @@ impl<'a> UserInteraction for FrostyUi<'a> {
     fn set_upstream_connection_state(&mut self, state: crate::UpstreamConnectionState) {
         if Some(state) != self.upstream_connection_state {
             self.upstream_connection_state = Some(state);
+        }
+    }
+
+    fn set_awaiting_app(&mut self, awaiting: bool) {
+        if awaiting == self.awaiting_app {
+            return;
+        }
+        self.awaiting_app = awaiting;
+        if let WidgetTree::Standby(standby) = self.widget.inner_mut().current_mut() {
+            if awaiting {
+                standby.set_tap_allow();
+            } else {
+                self.go_to_default();
+            }
         }
     }
 

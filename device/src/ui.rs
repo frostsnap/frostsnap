@@ -14,6 +14,8 @@ use frostsnap_widgets::Frac;
 pub trait UserInteraction {
     fn set_downstream_connection_state(&mut self, state: crate::DownstreamConnectionState);
     fn set_upstream_connection_state(&mut self, state: crate::UpstreamConnectionState);
+    /// Plugged into a USB host that hasn't spoken to us yet
+    fn set_awaiting_app(&mut self, awaiting: bool);
     fn set_workflow(&mut self, workflow: Workflow);
     fn set_default_workflow(&mut self, workflow: Workflow);
     fn go_to_default(&mut self);
@@ -31,6 +33,10 @@ impl<T: UserInteraction + ?Sized> UserInteraction for Box<T> {
 
     fn set_upstream_connection_state(&mut self, state: crate::UpstreamConnectionState) {
         (**self).set_upstream_connection_state(state)
+    }
+
+    fn set_awaiting_app(&mut self, awaiting: bool) {
+        (**self).set_awaiting_app(awaiting)
     }
 
     fn set_workflow(&mut self, workflow: Workflow) {
