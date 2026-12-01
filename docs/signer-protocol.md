@@ -497,7 +497,28 @@ What this doesn't cover:
   free-form fields. That only helps an attacker who also controls the app's computer, but a signer
   that leaks this way is still not one to trust.
 
-## 8. Relation to BIP 445 and the ChillDKG draft
+## 8. Threat model
+
+A *t*-of-*n* wallet stays safe while fewer than *t* of its signers misbehave. Signers from one maker
+don't misbehave independently: they share firmware, an update signing key and a supply chain. So
+once a wallet can hold signers from several makers, what matters is not only how many signers are
+bad, but how many run one maker's firmware.
+
+- **Theft** needs *t* bad signers. Users should keep any one maker's firmware on fewer than *t* of
+  their signers.
+- **Lock-out** needs *n − t + 1* signers that refuse to sign.
+- **A bad app** can't sign. It can show a false receive address, or ask the user to sign a payment
+  they didn't mean. Section 6 is the defence: the user checks on the signer. An address checked on
+  signers from two makers can't be faked by one maker's firmware working with the app.
+- **A bad signer** can leak only its own share. Section 7 keeps that share off the blockchain. An
+  app working with the bad signer gets that one share anyway, which is still fewer than *t*.
+- **A signer must stay safe whatever the app does.** It never uses a nonce twice: it saves its nonce
+  state before any signature share leaves, and never goes back to an earlier nonce (#694).
+- **Shared code:** signers built on the same libraries share their bugs. This protocol doesn't
+  require any one implementation, and closer alignment with BIP 445 (section 9) would let signers
+  share less.
+
+## 9. Relation to BIP 445 and the ChillDKG draft
 
 What Frostsnap uses, from `schnorr_fun` 0.13:
 
