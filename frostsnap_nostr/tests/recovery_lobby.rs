@@ -397,6 +397,7 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
     // Leader publishing CancelLobby aborts the lobby for both participants.
     leader_handle.cancel_lobby().await.unwrap();
     let mut cancelled_peers = [false, false];
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     while !cancelled_peers.iter().all(|v| *v) {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let (idx, event) = tokio::time::timeout(remaining, rx.recv())
