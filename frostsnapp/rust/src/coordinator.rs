@@ -68,7 +68,7 @@ pub struct FfiCoordinator {
     ui_stack: Arc<Mutex<UiStack>>,
     pub(crate) usb_sender: UsbSender,
     firmware_bin: Option<ValidatedFirmwareBin>,
-    firmware_upgrade_progress: Arc<Mutex<Option<Box<dyn Sink<f32>>>>>,
+    firmware_upgrade_progress: Arc<Mutex<Option<StreamSink<f32>>>>,
     device_list: Arc<Mutex<DeviceList>>,
     device_list_stream: Arc<Mutex<Option<Box<dyn Sink<DeviceListUpdate>>>>>,
     // // persisted things
@@ -187,7 +187,7 @@ impl FfiCoordinator {
 
                 // check for firmware upgrade mode before locking anything else
                 let mut firmware_upgrade_progress_loop = firmware_upgrade_progress.lock().unwrap();
-                if let Some(firmware_upgrade_pogress) = &mut *firmware_upgrade_progress_loop {
+                if let Some(firmware_upgrade_pogress) = firmware_upgrade_progress_loop.take() {
                     // We're in a firmware upgrade.
                     // Do the firmware upgrade and then carry on as usual
                     let mut error = Ok(());
@@ -196,7 +196,7 @@ impl FfiCoordinator {
                             for progress in progress_iter {
                                 match progress {
                                     Ok(progress) => {
-                                        firmware_upgrade_pogress.send(progress);
+                                        let _ = firmware_upgrade_pogress.add(progress);
                                     }
                                     Err(e) => {
                                         error = Err(e);
@@ -206,11 +206,13 @@ impl FfiCoordinator {
                             }
                         }
                         Err(e) => {
+                            // Refused before anything was written, so the devices are still
+                            // waiting to enter upgrade mode. Let them go.
+                            usb_sender.send_cancel_all();
                             error = Err(e);
                         }
                     }
 
-                    *firmware_upgrade_progress_loop = None;
                     match error {
                         Ok(_) => {
                             event!(Level::INFO, "firmware upgrade completed")
@@ -221,6 +223,8 @@ impl FfiCoordinator {
                                 error = e.to_string(),
                                 "firmware upgrade error'd out"
                             );
+                            // The app shows why it stopped rather than a generic failure.
+                            let _ = firmware_upgrade_pogress.add_error(e);
                         }
                     }
                 }
@@ -681,7 +685,7 @@ impl FfiCoordinator {
         }
     }
 
-    pub fn enter_firmware_upgrade_mode(&self, sink: impl Sink<f32>) -> Result<()> {
+    pub fn enter_firmware_upgrade_mode(&self, sink: StreamSink<f32>) -> Result<()> {
         match &mut *self.firmware_upgrade_progress.lock().unwrap() {
             Some(_) => {
                 event!(
@@ -692,7 +696,7 @@ impl FfiCoordinator {
                     "trierd to enter firmware upgrade mode while already in an upgrade"
                 ));
             }
-            progress => *progress = Some(Box::new(sink)),
+            progress => *progress = Some(sink),
         }
         Ok(())
     }

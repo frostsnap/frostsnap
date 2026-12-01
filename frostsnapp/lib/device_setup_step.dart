@@ -324,7 +324,7 @@ class AddDeviceRow extends StatelessWidget {
       return DeviceArtCard(
         focusable: false,
         art: art,
-        main: DeviceNameText(name),
+        main: withSignerMaker(device, DeviceNameText(name)),
         notice: DeviceNotice(
           icon: Icons.warning_rounded,
           title: 'Already holds a key',
@@ -339,7 +339,7 @@ class AddDeviceRow extends StatelessWidget {
       FirmwareUpgradeEligibility_NotApplicable() => DeviceArtCard(
         focusable: false,
         art: art,
-        main: nameEditor(context),
+        main: withSignerMaker(device, nameEditor(context)),
         // The name field it focuses is itself a Tab stop.
         trailing: ExcludeFocusTraversal(
           child: IconButton(
@@ -357,7 +357,10 @@ class AddDeviceRow extends StatelessWidget {
       FirmwareUpgradeEligibility_CanUpgrade() => DeviceArtCard(
         focusable: false,
         art: art,
-        main: const DevicePlaceholderText('Name it after upgrading'),
+        main: withSignerMaker(
+          device,
+          const DevicePlaceholderText('Name it after upgrading'),
+        ),
         notice: const DeviceNotice(
           icon: Icons.system_update_alt_rounded,
           title: 'Old firmware',
@@ -369,7 +372,10 @@ class AddDeviceRow extends StatelessWidget {
       FirmwareUpgradeEligibility_CannotUpgrade(:final reason) => DeviceArtCard(
         focusable: false,
         art: art,
-        main: const DevicePlaceholderText("Can't join this wallet"),
+        main: withSignerMaker(
+          device,
+          const DevicePlaceholderText("Can't join this wallet"),
+        ),
         notice: DeviceNotice(
           icon: Icons.warning_rounded,
           title: 'Incompatible firmware',

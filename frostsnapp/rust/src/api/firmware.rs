@@ -30,7 +30,7 @@ impl Coordinator {
     }
 
     pub fn enter_firmware_upgrade_mode(&self, progress: StreamSink<f32>) -> Result<()> {
-        self.0.enter_firmware_upgrade_mode(SinkWrap(progress))
+        self.0.enter_firmware_upgrade_mode(progress)
     }
 }
 

@@ -167,11 +167,16 @@ impl DeviceList {
         }
     }
 
-    /// The genuine check's latest status for `id`. Ignored unless `id` is connected.
+    /// The genuine check's latest status for `id`. Ignored unless `id` is connected, and for a
+    /// third-party signer, which can never be genuine: a status still queued from the connection
+    /// it replaced must not land on it.
     pub fn set_genuine(&mut self, id: DeviceId, status: GenuineStatus) {
         let Some(device) = self.connected.get_mut(&id) else {
             return;
         };
+        if device.third_party.is_some() {
+            return;
+        }
         device.genuine = api::GenuineStatus::from_coordinator(status);
         let device = device.clone();
         match self.index_of(id) {
@@ -416,6 +421,25 @@ mod test {
             name: "Bob".to_string(),
         });
         assert!(list.state().get_device(A).unwrap().ready());
+    }
+
+    /// The genuine check's events for an id can still be queued from the connection a third-party
+    /// signer's announcement replaced, in the same poll. None of them may land on the signer.
+    #[test]
+    fn a_third_party_signer_is_never_shown_genuine() {
+        let mut list = DeviceList::default();
+        list.consume_manager_event(DeviceChange::Connected {
+            id: A,
+            identity: SignerIdentity::ThirdParty(acme(SIGNER_PROTOCOL_V1)),
+            latest_firmware_digest: None,
+        });
+        list.take_update();
+        list.set_genuine(A, genuine());
+        assert!(matches!(
+            list.state().get_connected(A).unwrap().genuine,
+            api::GenuineStatus::Unverified { .. }
+        ));
+        assert!(!list.update_ready());
     }
 
     #[test]

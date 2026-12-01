@@ -68,6 +68,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
             final name? => DeviceNameText(name),
             null => const DevicePlaceholderText('Unnamed'),
           },
+          if (device.thirdParty case final signer?) SignerMakerText(signer),
           Text(
             device.name == null
                 ? '~'

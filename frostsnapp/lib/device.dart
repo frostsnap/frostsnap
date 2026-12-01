@@ -173,7 +173,8 @@ class _DeviceDetailsState extends State<DeviceDetails> {
         ? [
             Builder(
               builder: (context) {
-                final (title, subtitle) = device.genuine.explanation;
+                final look = device.genuineLook;
+                final (title, subtitle) = look.explanation;
                 return ListTile(
                   contentPadding: EdgeInsets.symmetric(horizontal: 16),
                   title: Text(title),
@@ -182,11 +183,15 @@ class _DeviceDetailsState extends State<DeviceDetails> {
                     style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
                   ),
                   leading: Icon(
-                    device.genuine.icon,
-                    color: device.genuine.color(theme.colorScheme),
+                    look.icon,
+                    color: look.color(theme.colorScheme),
                   ),
                   trailing: Icon(Icons.info_outline_rounded),
-                  onTap: () => showGenuineExplanation(context, device.genuine),
+                  onTap: () => showGenuineExplanation(
+                    context,
+                    device.genuine,
+                    look: look,
+                  ),
                 );
               },
             ),
@@ -272,6 +277,16 @@ class _DeviceDetailsState extends State<DeviceDetails> {
       children: [
         ...(isEmpty ? emptyRows : nonEmptyRows),
         ...authenticityRows,
+        // A third-party signer runs no Frostsnap firmware, so it shows what it says it is.
+        if (device.thirdParty case final signer?)
+          ListTile(
+            contentPadding: EdgeInsets.symmetric(horizontal: 16),
+            leading: Icon(Icons.developer_board_rounded),
+            title: Text('${signer.maker} ${signer.model}'),
+            subtitle: Text(
+              'Software ${signer.softwareVersion}, signer protocol v${signer.protocol.field0}',
+            ),
+          ),
         if (device.firmware case final firmware?)
           CopyListTile(
             data: firmware.digest.toString(),
