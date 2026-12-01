@@ -7,13 +7,15 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
+import 'package:frostsnap/receive_amount.dart';
+import 'package:frostsnap/receive_qr_dialog.dart';
+import 'package:frostsnap/receive_share.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 import 'package:glowy_borders/glowy_borders.dart';
-import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 
 import 'global.dart';
@@ -213,8 +215,6 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool verificationSuccess = false;
 
   ReceivePageFocus _focus = ReceivePageFocus.share;
-  bool _copyJustHit = false;
-  Timer? _copyRevertTimer;
   ReceivePageFocus get focus => _focus;
   set focus(ReceivePageFocus v) {
     // The device only ever derives the receive keychain from the index we send.
@@ -307,17 +307,6 @@ class _ReceiverPageState extends State<ReceivePage> {
   static const sectionHideDuration = Durations.medium4;
   static const sectionHideCurve = Curves.easeInOutCubicEmphasized;
 
-  QrImage addressQrImage(AddressInfo address) {
-    final qrCode = QrCode.fromData(
-      // the BIP recommends uppercasing the the string before going into the QR
-      // so it can pack it more efficiently but it doesn't seem to make too much
-      // difference.
-      data: address.address.bip21Uri(),
-      errorCorrectLevel: QrErrorCorrectLevel.M,
-    );
-    return QrImage(qrCode);
-  }
-
   @override
   void initState() {
     super.initState();
@@ -348,7 +337,6 @@ class _ReceiverPageState extends State<ReceivePage> {
     _verifyStreamSub?.cancel();
     txStreamSub.cancel();
     _fullscreenDialogController?.dispose();
-    _copyRevertTimer?.cancel();
     super.dispose();
   }
 
@@ -373,7 +361,13 @@ class _ReceiverPageState extends State<ReceivePage> {
         SliverToBoxAdapter(child: buildVerifyCard(context)),
         SliverToBoxAdapter(child: activityCard(context)),
         SliverSafeArea(
-          sliver: SliverPadding(padding: EdgeInsets.only(bottom: 4)),
+          // A bottom sheet does not move above the keyboard by itself, and the
+          // amount field and Copy / QR Code row must stay visible while typing.
+          sliver: SliverPadding(
+            padding: EdgeInsets.only(
+              bottom: 4 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+          ),
         ),
       ],
     );
@@ -405,74 +399,18 @@ class _ReceiverPageState extends State<ReceivePage> {
         _ => () => focus = ReceivePageFocus.share,
       },
     );
-    final addressText = Text(
-      spacedHex(_address?.address.toString() ?? ''),
-      style: theme.textTheme.labelLarge?.copyWith(
-        fontFamily: monospaceTextStyle.fontFamily,
-        color: theme.colorScheme.onSurfaceVariant,
-      ),
-      textAlign: TextAlign.start,
-    );
-
-    final cardBody = Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Padding(
-          padding: tilePadding.copyWith(top: 20, bottom: 20),
-          child: addressText,
-        ),
-        Padding(
-          padding: EdgeInsets.symmetric(vertical: 12, horizontal: 20),
-          child: Row(
-            spacing: 12,
-            children: [
-              Expanded(
-                child: FilledButton.tonalIcon(
-                  onPressed: _address == null
-                      ? null
-                      : () async {
-                          const beforeVerify = Duration(milliseconds: 300);
-                          // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
-                          const copyRevert = Duration(milliseconds: 800);
-                          setState(() => _copyJustHit = true);
-                          _copyRevertTimer?.cancel();
-                          _copyRevertTimer = Timer(copyRevert, () {
-                            if (mounted) {
-                              setState(() => _copyJustHit = false);
-                            }
-                          });
-                          await copyToClipboardQuietly(
-                            _address!.address.toString(),
-                          );
-                          if (!mounted) return;
-                          markAddressShared(context, _address!);
-                          await Future.delayed(beforeVerify);
-                          if (!mounted) return;
-                          focus = ReceivePageFocus.verify;
-                        },
-                  label: Text(_copyJustHit ? 'Copied' : 'Copy'),
-                  icon: Icon(
-                    _copyJustHit ? Icons.check_rounded : Icons.copy_rounded,
-                    color: _copyJustHit
-                        ? Theme.of(context).colorScheme.primary
-                        : null,
-                  ),
-                ),
-              ),
-              Expanded(
-                child: FilledButton.tonalIcon(
-                  onPressed: _address == null
-                      ? null
-                      : () async => showAddressQr(context, _address!),
-                  label: Text('QR Code'),
-                  icon: Icon(Icons.qr_code_2_rounded),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
+    final address = _address;
+    final cardBody = address == null
+        ? const SizedBox.shrink()
+        : ReceiveShareBody(
+            address: address.address,
+            minNonDust: address.address.minimalNonDust(),
+            // Change addresses are never handed out, so never with a request.
+            allowAmount: !isChange,
+            onCopy: (text) => copyThenVerify(context, text),
+            onShowQr: (data, amount) =>
+                showAddressQr(context, address, data, amount),
+          );
     final activeCard = Card.outlined(
       shape: cardShape(context),
       margin: sectionPadding,
@@ -675,50 +613,28 @@ class _ReceiverPageState extends State<ReceivePage> {
     updateToIndex(address.index);
   }
 
-  void showAddressQr(BuildContext context, AddressInfo address) async {
+  Future<void> copyThenVerify(BuildContext context, String text) async {
+    const beforeVerify = Duration(milliseconds: 300);
+    await copyToClipboardQuietly(text);
+    if (!mounted || !context.mounted) return;
+    markAddressShared(context, _address!);
+    await Future.delayed(beforeVerify);
+    if (!mounted) return;
+    focus = ReceivePageFocus.verify;
+  }
+
+  void showAddressQr(
+    BuildContext context,
+    AddressInfo address,
+    String data,
+    RequestedAmount? amount,
+  ) async {
     if (mounted) focus = ReceivePageFocus.share;
-    final theme = Theme.of(context).copyWith(
-      colorScheme: ColorScheme.fromSeed(
-        brightness: Brightness.light,
-        seedColor: seedColor,
-      ),
-    );
-    final img = addressQrImage(address);
     final isDone =
         await showDialog<bool>(
           context: context,
           barrierDismissible: true,
-          builder: (context) {
-            return Theme(
-              data: theme,
-              child: PopScope(
-                canPop: false,
-                child: Dialog(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: 580),
-                    child: SingleChildScrollView(
-                      padding: EdgeInsets.all(16),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: 28,
-                        children: [
-                          AspectRatio(
-                            aspectRatio: 1,
-                            child: PrettyQrView(qrImage: img),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(context, true),
-                            child: Text('Done'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
+          builder: (context) => ReceiveQrDialog(data: data, amount: amount),
         ) ??
         false;
     if (isDone) {

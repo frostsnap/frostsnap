@@ -13,16 +13,68 @@ String receiveCopyText(Address address, int? amountSats) => amountSats == null
 String receiveQrData(Address address, int? amountSats) =>
     address.bip21Uri(amount: amountSats);
 
+/// What the receive amount field asks a payer for.
+sealed class AmountRequest {
+  const AmountRequest();
+}
+
+/// No amount (none entered, zero, or removed): share the bare address.
+final class NoAmount extends AmountRequest {
+  const NoAmount();
+}
+
+/// The field shows an error. Nothing may be shared until the user fixes the
+/// amount or removes it, so the payer never gets less than the user meant.
+final class InvalidAmount extends AmountRequest {
+  const InvalidAmount();
+}
+
+/// An amount a payer can send, in the unit the receiver typed it in.
+final class RequestedAmount extends AmountRequest {
+  final int sats;
+  final AmountUnit unit;
+
+  const RequestedAmount(this.sats, this.unit);
+
+  /// The amount as the receiver typed it: "25,000 sat" or "0.00025 ₿".
+  String get text => switch (unit) {
+    AmountUnit.satoshi => '${_groupThousands(sats)} sat',
+    AmountUnit.bitcoin => '${_bitcoinDecimal(sats)} \u20BF',
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is RequestedAmount && other.sats == sats && other.unit == unit;
+
+  @override
+  int get hashCode => Object.hash(sats, unit);
+
+  @override
+  String toString() => 'RequestedAmount($sats, ${unit.name})';
+}
+
+String _groupThousands(int n) =>
+    n.toString().replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (_) => ',');
+
+// Integer arithmetic, so no amount picks up float rounding.
+String _bitcoinDecimal(int sats) {
+  final whole = sats ~/ satoshisInOneBtc;
+  final fraction = (sats % satoshisInOneBtc)
+      .toString()
+      .padLeft(8, '0')
+      .replaceFirst(RegExp(r'0+$'), '');
+  return fraction.isEmpty ? '$whole' : '$whole.$fraction';
+}
+
 /// An optional amount to request when sharing a receive address.
 ///
-/// Collapsed to an "Add amount" button until asked for. Reports the amount in
-/// satoshis while a payer could send it, and `null` otherwise (empty, zero,
-/// unparsable or below the address's dust limit), so a request never carries
-/// an amount the field shows as wrong.
+/// Collapsed to an "Add amount" button until asked for. Reports what the
+/// field asks for after every change; an amount below the address's dust
+/// limit or one that does not parse is an [InvalidAmount], shown in the field.
 class ReceiveAmountControl extends StatefulWidget {
   /// The smallest amount an output to the shared address can carry.
   final int minNonDust;
-  final ValueChanged<int?> onChanged;
+  final ValueChanged<AmountRequest> onChanged;
 
   const ReceiveAmountControl({
     super.key,
@@ -55,13 +107,17 @@ class _ReceiveAmountControlState extends State<ReceiveAmountControl> {
     _controller.customError = isBelowDust
         ? 'Minimum amount is ${widget.minNonDust} sat'
         : null;
-    // `error` covers the dust limit as well as parse errors.
-    final isRequestable = sats != null && sats > 0 && _controller.error == null;
-    widget.onChanged(isRequestable ? sats : null);
+    // `error` covers the dust limit as well as parse errors, which report
+    // no amount; it comes first so neither reads as "no amount".
+    widget.onChanged(switch (sats) {
+      _ when _controller.error != null => const InvalidAmount(),
+      null || 0 => const NoAmount(),
+      final sats => RequestedAmount(sats, _controller.unit),
+    });
   }
 
   void _remove() {
-    // Clearing the text reports null through the controller.
+    // Clearing the text reports NoAmount through the controller.
     _controller.textEditingController.clear();
     setState(() => _expanded = false);
   }
