@@ -112,6 +112,20 @@ impl super::coordinator::Coordinator {
         self.0.cancel_restoration(restoration_id)
     }
 
+    /// Whether the wallet already has `recover_share`, on the device holding it.
+    #[frb(sync)]
+    pub fn wallet_has_share(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        recover_share: &RecoverShare,
+    ) -> bool {
+        self.0.inner().knows_about_share(
+            recover_share.held_by,
+            access_structure_ref,
+            recover_share.held_share.share_image.index,
+        )
+    }
+
     pub fn check_recover_share(
         &self,
         access_structure_ref: AccessStructureRef,
@@ -212,30 +226,33 @@ impl super::coordinator::Coordinator {
             .err()
     }
 
+    /// Whether the device confirmed the save. If it disconnected first it may still have saved
+    /// the backup.
     pub fn tell_device_to_save_physical_backup(
         &self,
         phase: &PhysicalBackupPhase,
         restoration_id: RestorationId,
         device_name: String,
-    ) {
+    ) -> bool {
         self.0
             .tell_device_to_save_physical_backup(*phase, restoration_id, device_name)
     }
 
+    /// Whether the device confirmed the consolidation, as for
+    /// [`Self::tell_device_to_save_physical_backup`].
     pub fn tell_device_to_consolidate_physical_backup(
         &self,
         access_structure_ref: AccessStructureRef,
         phase: &PhysicalBackupPhase,
         encryption_key: SymmetricKey,
         device_name: String,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.0.tell_device_to_consolidate_physical_backup(
             access_structure_ref,
             *phase,
             encryption_key,
             device_name,
-        )?;
-        Ok(())
+        )
     }
 
     pub fn exit_recovery_mode(
@@ -327,6 +344,10 @@ struct _RecoveringAccessStructure {
 impl RecoveringAccessStructure {
     #[frb(sync)]
     pub fn effective_threshold(&self) -> Option<u16> {}
+
+    #[frb(sync)]
+    #[allow(unused_variables)]
+    pub fn has_got_share(&self, device_id: DeviceId, share_image: ShareImage) -> bool {}
 }
 
 #[frb(mirror(RestorationStatus))]

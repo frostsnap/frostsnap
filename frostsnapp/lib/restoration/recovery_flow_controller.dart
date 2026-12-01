@@ -48,7 +48,9 @@ class RecoveryProtocol {
     encryptionKey: await SecureKeyProvider.getEncryptionKey(),
   );
 
-  Future<void> tellDeviceToSavePhysicalBackup({
+  /// Whether the device confirmed the save. If it went first it may still
+  /// have saved the backup.
+  Future<bool> tellDeviceToSavePhysicalBackup({
     required PhysicalBackupPhase phase,
     required RestorationId restorationId,
     required String deviceName,
@@ -60,6 +62,41 @@ class RecoveryProtocol {
 
   Future<void> cancelRestoration(RestorationId restorationId) =>
       coord.cancelRestoration(restorationId: restorationId);
+
+  Future<bool> checkPhysicalBackup({
+    required AccessStructureRef accessStructureRef,
+    required PhysicalBackupPhase phase,
+    required SymmetricKey encryptionKey,
+  }) => coord.checkPhysicalBackup(
+    accessStructureRef: accessStructureRef,
+    phase: phase,
+    encryptionKey: encryptionKey,
+  );
+
+  /// Whether the device confirmed the consolidation, as for
+  /// [tellDeviceToSavePhysicalBackup].
+  Future<bool> tellDeviceToConsolidatePhysicalBackup({
+    required AccessStructureRef accessStructureRef,
+    required PhysicalBackupPhase phase,
+    required SymmetricKey encryptionKey,
+    required String deviceName,
+  }) => coord.tellDeviceToConsolidatePhysicalBackup(
+    accessStructureRef: accessStructureRef,
+    phase: phase,
+    encryptionKey: encryptionKey,
+    deviceName: deviceName,
+  );
+
+  // Continuing establishes the finished key rather than decrypting existing
+  // data, so it uses the establish surface.
+  Future<void> continueRestoringWalletFromDeviceShare({
+    required RestorationId restorationId,
+    required RecoverShare recoverShare,
+  }) async => coord.continueRestoringWalletFromDeviceShare(
+    restorationId: restorationId,
+    recoverShare: recoverShare,
+    encryptionKey: await SecureKeyProvider.getEncryptionKey(),
+  );
 }
 
 /// Resolves the key of an existing wallet, or returns null once it has told
@@ -81,6 +118,12 @@ final class RecoveryFlowFinished extends RecoveryFlowOutcome {
 
 final class RecoveryFlowDismissed extends RecoveryFlowOutcome {
   const RecoveryFlowDismissed();
+}
+
+/// Start again from device discovery, in [recoveryContext].
+final class RecoveryFlowRestart extends RecoveryFlowOutcome {
+  const RecoveryFlowRestart(this.recoveryContext);
+  final RecoveryContext recoveryContext;
 }
 
 sealed class BackupEntryResult {
@@ -265,6 +308,7 @@ class RecoveryFlowController extends ChangeNotifier {
       case EnterRestorationDetailsStage():
       case EnterThresholdStage():
       case PhysicalBackupSuccessStage():
+      case SaveUnconfirmedStage():
       case ErrorStage():
         break;
     }
@@ -293,6 +337,24 @@ class RecoveryFlowController extends ChangeNotifier {
     }
   }
 
+  /// Nothing confirmed the device saved the backup, yet it may have. Only
+  /// device discovery can tell: a device holding the share is enrolled from
+  /// it, and only a blank one is asked for the backup again. A new
+  /// restoration exists by now, so trying again continues it rather than
+  /// asking for its details and starting another.
+  void _saveUnconfirmed(String deviceName) {
+    if (_recoveryContext case NewRestorationContext(:final restorationId?)) {
+      _recoveryContext = RecoveryContext.continuingRestoration(
+        restorationId: restorationId,
+      );
+    }
+    _backStack.clear();
+    _go(
+      RecoveryFlowStage.saveUnconfirmed(deviceName: deviceName),
+      forward: true,
+    );
+  }
+
   void _popOnError({
     required String title,
     required String message,
@@ -318,12 +380,6 @@ class RecoveryFlowController extends ChangeNotifier {
     _ => const RecoveryFlowStage.enterDeviceName(),
   };
 
-  RestorationId? get _restorationId => switch (_recoveryContext) {
-    NewRestorationContext(:final restorationId) => restorationId,
-    ContinuingRestorationContext(:final restorationId) => restorationId,
-    AddingToWalletContext() => null,
-  };
-
   /// The user's back gesture. Stages with protocol work in flight ignore it.
   void back() {
     switch (_stage) {
@@ -337,6 +393,7 @@ class RecoveryFlowController extends ChangeNotifier {
         dismiss();
         return;
       case PhysicalBackupSuccessStage():
+      case SaveUnconfirmedStage():
         finish();
         return;
       default:
@@ -347,7 +404,8 @@ class RecoveryFlowController extends ChangeNotifier {
 
   void dismiss() => _end(const RecoveryFlowDismissed());
 
-  void finish() => _end(RecoveryFlowFinished(_restorationId));
+  void finish() =>
+      _end(RecoveryFlowFinished(_recoveryContext.currentRestorationId));
 
   void confirmCandidate() {
     final stage = _stage;
@@ -447,6 +505,12 @@ class RecoveryFlowController extends ChangeNotifier {
     }
   }
 
+  /// From the unconfirmed save's warning: look for a device again.
+  void restart() {
+    if (_stage is! SaveUnconfirmedStage) return;
+    _end(RecoveryFlowRestart(_recoveryContext));
+  }
+
   void retryFromError() {
     final stage = _stage;
     if (stage is! ErrorStage) return;
@@ -487,6 +551,10 @@ class RecoveryFlowController extends ChangeNotifier {
     int entry,
   ) async {
     bool current() => !_disposed && _outcome == null && entry == _entry;
+    // The coordinator sends the save to the device before its future can
+    // fail, so once the save is invoked the device may hold the share,
+    // whatever the future says.
+    var sent = false;
     try {
       switch (_recoveryContext) {
         case AddingToWalletContext(:final accessStructureRef):
@@ -499,7 +567,7 @@ class RecoveryFlowController extends ChangeNotifier {
             dismiss();
             return;
           }
-          final isValid = await coord.checkPhysicalBackup(
+          final isValid = await _protocol.checkPhysicalBackup(
             accessStructureRef: accessStructureRef,
             phase: phase,
             encryptionKey: encryptionKey,
@@ -512,12 +580,19 @@ class RecoveryFlowController extends ChangeNotifier {
             );
             return;
           }
-          await coord.tellDeviceToConsolidatePhysicalBackup(
-            accessStructureRef: accessStructureRef,
-            phase: phase,
-            encryptionKey: encryptionKey,
-            deviceName: deviceName,
-          );
+          sent = true;
+          final consolidated = await _protocol
+              .tellDeviceToConsolidatePhysicalBackup(
+                accessStructureRef: accessStructureRef,
+                phase: phase,
+                encryptionKey: encryptionKey,
+                deviceName: deviceName,
+              );
+          if (!current()) return;
+          if (!consolidated) {
+            _saveUnconfirmed(deviceName);
+            return;
+          }
           finish();
 
         case NewRestorationContext(
@@ -530,10 +605,8 @@ class RecoveryFlowController extends ChangeNotifier {
             threshold: threshold,
             network: network!,
           );
-          // The coordinator sends the save to the device before its future
-          // can fail, so once the save is invoked the device may hold a share
-          // in this restoration. Only an exit before that point cancels it.
-          var saveInvoked = false;
+          // Only an exit before the save is invoked cancels the restoration.
+          final bool saved;
           try {
             final error = await _protocol.checkPhysicalBackupForRestoration(
               restorationId: restorationId,
@@ -549,18 +622,22 @@ class RecoveryFlowController extends ChangeNotifier {
               return;
             }
             if (!current()) return;
-            saveInvoked = true;
-            await _protocol.tellDeviceToSavePhysicalBackup(
+            sent = true;
+            _recoveryContext = (_recoveryContext as NewRestorationContext)
+                .copyWith(restorationId: restorationId);
+            saved = await _protocol.tellDeviceToSavePhysicalBackup(
               phase: phase,
               restorationId: restorationId,
               deviceName: deviceName,
             );
           } finally {
-            if (!saveInvoked) await _protocol.cancelRestoration(restorationId);
+            if (!sent) await _protocol.cancelRestoration(restorationId);
           }
           if (!current()) return;
-          _recoveryContext = (_recoveryContext as NewRestorationContext)
-              .copyWith(restorationId: restorationId);
+          if (!saved) {
+            _saveUnconfirmed(deviceName);
+            return;
+          }
           _go(
             RecoveryFlowStage.physicalBackupSuccess(deviceName: deviceName),
             forward: true,
@@ -576,12 +653,17 @@ class RecoveryFlowController extends ChangeNotifier {
             _popOnError(title: 'Cannot add backup', message: error.toString());
             return;
           }
-          await _protocol.tellDeviceToSavePhysicalBackup(
+          sent = true;
+          final saved = await _protocol.tellDeviceToSavePhysicalBackup(
             phase: phase,
             restorationId: restorationId,
             deviceName: deviceName,
           );
           if (!current()) return;
+          if (!saved) {
+            _saveUnconfirmed(deviceName);
+            return;
+          }
           _go(
             RecoveryFlowStage.physicalBackupSuccess(deviceName: deviceName),
             forward: true,
@@ -589,6 +671,10 @@ class RecoveryFlowController extends ChangeNotifier {
       }
     } catch (e, stackTrace) {
       if (!current()) return;
+      if (sent) {
+        _saveUnconfirmed(deviceName);
+        return;
+      }
       _popOnError(
         title: 'Failed to save backup',
         message: '$e\n\nStack trace:\n$stackTrace',
@@ -605,15 +691,11 @@ class RecoveryFlowController extends ChangeNotifier {
     try {
       switch (_recoveryContext) {
         case ContinuingRestorationContext(:final restorationId):
-          // Continuing establishes the finished key rather than decrypting
-          // existing data, so it uses the establish surface.
-          final encryptionKey = await SecureKeyProvider.getEncryptionKey();
-          await coord.continueRestoringWalletFromDeviceShare(
+          await _protocol.continueRestoringWalletFromDeviceShare(
             restorationId: restorationId,
             recoverShare: candidate,
-            encryptionKey: encryptionKey,
           );
-          if (current()) _end(const RecoveryFlowFinished(null));
+          if (current()) _end(RecoveryFlowFinished(restorationId));
         case AddingToWalletContext(:final accessStructureRef):
           final encryptionKey = await _existingWalletKey(
             accessStructureRef,
