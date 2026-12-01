@@ -20,10 +20,11 @@ pub struct Erase {
 /// The header is an A/B slot, so *both* of its sectors must go before confirming: with only one
 /// erased, the other still reads as a valid header and the device would boot with its old
 /// identity and shares intact instead of resuming the erase.
+///
+/// The first step erases the header as soon as it starts, so after the device loop has handled the
+/// user's confirmation, no upstream write runs before both header sectors are erased.
 enum State {
-    /// Show progress bar, transition to ErasingFirst
-    Initial,
-    /// Erase the header sectors, send confirmation, transition to ErasingRest
+    /// Show progress bar, erase the header sectors, send confirmation, transition to ErasingRest
     ErasingFirst,
     /// Erase remaining sectors in a blocking loop with progress updates, then reset
     ErasingRest,
@@ -31,7 +32,6 @@ enum State {
 }
 
 pub enum ErasePoll {
-    Pending,
     SendConfirmation(Box<DeviceSendBody>),
     Reset,
 }
@@ -42,7 +42,7 @@ impl Erase {
         S: embedded_storage::nor_flash::NorFlash,
     {
         Self {
-            state: State::Initial,
+            state: State::ErasingFirst,
             n_sectors: partition.n_sectors(),
         }
     }
@@ -56,14 +56,12 @@ impl Erase {
         S: embedded_storage::nor_flash::NorFlash,
     {
         match self.state {
-            State::Initial => {
+            State::ErasingFirst => {
+                // Give the progress screen a poll before the header erase blocks.
                 ui.set_workflow(ui::Workflow::EraseProgress {
                     progress: Frac::ZERO,
                 });
-                self.state = State::ErasingFirst;
-                ErasePoll::Pending
-            }
-            State::ErasingFirst => {
+                ui.poll();
                 partition
                     .erase_sectors(0, HEADER_SECTORS)
                     .expect("failed to erase header sectors");

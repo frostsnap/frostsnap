@@ -238,8 +238,11 @@ impl<'a> DeviceLoop<'a> {
             self.upstream_connection
                 .set_state(UpstreamConnectionState::PowerOn, self.ui);
             self.next_write_magic_bytes_downstream = Instant::EPOCH;
-            Self::update_default_workflow(&self.name, &self.signer, self.ui);
-            self.ui.go_to_default();
+            // A reset doesn't hide a confirmed erase's progress screen.
+            if self.erase_state.is_none() {
+                Self::update_default_workflow(&self.name, &self.signer, self.ui);
+                self.ui.go_to_default();
+            }
             self.upgrade = None;
             self.pending_device_name = None;
             self.outbox.clear();
@@ -247,6 +250,25 @@ impl<'a> DeviceLoop<'a> {
             self.crypto.force_normal_mode();
             self.inbox.clear();
             self.ui_events.clear();
+        }
+
+        // A reset neither pauses a confirmed erase nor hides its screen, and the erase is polled
+        // before any upstream write in this poll, which can block on a port nobody reads.
+        if let Some(erase_) = &mut self.erase_state {
+            match erase_.poll(&self.full_nvs, self.ui) {
+                erase::ErasePoll::SendConfirmation(msg) => {
+                    self.upstream_connection.send_to_coordinator([*msg]);
+                }
+                // Without a session there is no one to tell, and the blocking reset signal could
+                // wait forever on a port nobody reads.
+                erase::ErasePoll::Reset => {
+                    if self.upstream_session_live() {
+                        reset(self.upstream_serial)
+                    } else {
+                        esp_hal::system::software_reset()
+                    }
+                }
+            }
         }
 
         let is_usb_connected_downstream = !self.downstream_detect.is_high();
@@ -439,7 +461,23 @@ impl<'a> DeviceLoop<'a> {
                             }
                         }
                         Err(e) => {
-                            panic!("upstream read fail:\n{}", e);
+                            // The stream is out of frame, for example because a coordinator died
+                            // mid-write, or went away and left us established before a stray
+                            // byte arrived. The soft reset takes us back to `PowerOn`, whose scan
+                            // for magic bytes resyncs: the same recovery a new coordinator's magic
+                            // bytes already trigger. What decoded cleanly before this still
+                            // applies.
+                            //
+                            // Only our incoming stream is out of frame, so we tell the peer, best
+                            // effort: a coordinator disconnects and reopens the port, and a parent
+                            // device marks its downstream disconnected and re-handshakes. Neither
+                            // would send us magic bytes again otherwise. A new coordinator still
+                            // awaiting magic bytes skips the byte while it scans. Nothing else
+                            // goes upstream this poll.
+                            log!("upstream read fail, resetting: {e}");
+                            self.upstream_serial.send_reset_signal_nb();
+                            self.soft_reset = true;
+                            break;
                         }
                     };
                 }
@@ -466,29 +504,23 @@ impl<'a> DeviceLoop<'a> {
                     }
                 }
 
-                if let Some(upgrade_) = &mut self.upgrade {
-                    let message = upgrade_.poll(self.ui);
-                    self.upstream_connection.send_to_coordinator(message);
-                }
-
-                if let Some(erase_) = &mut self.erase_state {
-                    match erase_.poll(&self.full_nvs, self.ui) {
-                        erase::ErasePoll::Pending => {}
-                        erase::ErasePoll::SendConfirmation(msg) => {
-                            self.upstream_connection.send_to_coordinator([*msg]);
-                        }
-                        erase::ErasePoll::Reset => {
-                            reset(self.upstream_serial);
-                        }
+                // A pending reset abandons the upgrade, so don't move it along: a finished
+                // prepare would tell the coordinator to send firmware we won't take.
+                if self.upstream_session_live() {
+                    if let Some(upgrade_) = &mut self.upgrade {
+                        let message = upgrade_.poll(self.ui);
+                        self.upstream_connection.send_to_coordinator(message);
                     }
                 }
             }
         }
 
-        if let Some(message) = self.upstream_connection.dequeue_message() {
-            self.upstream_serial
-                .send(message)
-                .expect("failed to send message upstream");
+        if self.upstream_session_live() {
+            if let Some(message) = self.upstream_connection.dequeue_message() {
+                self.upstream_serial
+                    .send(message)
+                    .expect("failed to send message upstream");
+            }
         }
 
         self.ui_events.extend(self.ui.poll());
@@ -496,8 +528,15 @@ impl<'a> DeviceLoop<'a> {
         if let AttestPoll::Done(outcome) = self.crypto.poll() {
             self.send_factory_attestation(outcome);
         }
-        let Some(mut crypto) = self.crypto.try_normal_mode() else {
-            return;
+        // A pending reset abandons an attestation in flight anyway, so take the crypto back now:
+        // the messages that decoded cleanly before the reset must still be applied.
+        let mut crypto = if self.soft_reset {
+            self.crypto.force_normal_mode()
+        } else {
+            let Some(crypto) = self.crypto.try_normal_mode() else {
+                return;
+            };
+            crypto
         };
 
         // Process inbox messages
@@ -799,6 +838,12 @@ impl<'a> DeviceLoop<'a> {
         if let Some(message) = genuine_check {
             self.genuine_check(&message);
         }
+    }
+
+    /// Whether we may still talk to the upstream peer this poll. A pending reset ends the session
+    /// before the next poll tears it down.
+    fn upstream_session_live(&self) -> bool {
+        !self.soft_reset && self.upstream_connection.get_state() != UpstreamConnectionState::PowerOn
     }
 
     fn genuine_check(&mut self, message: &genuine_check::CoordinatorMessage) {
