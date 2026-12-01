@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -54,17 +55,21 @@ class FullscreenActionDialogController<T> extends ChangeNotifier {
     this.body,
     this.actionButtons,
     this.onDismissed,
+    @visibleForTesting Stream<Set<DeviceId>>? connectedDevices,
   }) : _actionNeeded = devices.toSet(),
-       _connectedDevices = coord
-           .deviceListState()
-           .devices
-           .map((dev) => dev.id)
-           .toSet() {
+       _connectedDevices = connectedDevices != null
+           ? {}
+           : coord.deviceListState().devices.map((dev) => dev.id).toSet() {
     _navigator = Navigator.of(context, rootNavigator: true);
-    _deviceListSubscription = GlobalStreams.deviceListSubject.listen((update) {
-      _connectedDevices = update.state.devices.map((dev) => dev.id).toSet();
-      _reconcile();
-    });
+    _deviceListSubscription =
+        (connectedDevices ??
+                GlobalStreams.deviceListSubject.map(
+                  (update) => update.state.devices.map((dev) => dev.id).toSet(),
+                ))
+            .listen((connected) {
+              _connectedDevices = connected;
+              _reconcile();
+            });
     // Defer the initial reconcile: the constructor is typically called from
     // `initState`, where pushing a route synchronously would throw because
     // the widget tree is mid-build. Subsequent reconciles (from the device
@@ -294,11 +299,7 @@ Future<T?> showFullscreenActionDialog<T>(
             popScheduled = false;
             return;
           }
-          // Only pop if we're still the current route. If a caller has
-          // stacked another dialog on top, popping blindly would whack
-          // that one instead.
-          final route = ModalRoute.of(context);
-          if (route?.isCurrent == true) Navigator.of(context).pop();
+          if (context.mounted) closeOwnRoute(context);
         });
       }
       final isCompact =

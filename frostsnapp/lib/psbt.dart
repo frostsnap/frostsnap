@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/camera/camera.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
@@ -37,12 +38,41 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     accessStructure: accessStructure,
   );
   SignedTx? signedTx;
+  // Loading awaits the scanner or picker and the PSBT's validation before the signing sheet
+  // covers these buttons, and a second load in that gap would open a second signing session.
+  bool _loading = false;
+
+  // Back leaves this route mounted while it animates out, and nothing may be shown or navigated
+  // from it then.
+  bool _routeActive(BuildContext context) =>
+      context.mounted && (ModalRoute.of(context)?.isActive ?? false);
+
+  Future<void> _load(
+    BuildContext context,
+    Future<Uint8List?> Function() readPsbt,
+  ) => _whileLoading(() async {
+    final psbtBytes = await readPsbt();
+    if (psbtBytes == null || !_routeActive(context)) return;
+    await tryStartSigningPsbt(context, psbtBytes);
+  });
+
+  Future<void> _whileLoading(Future<void> Function() load) async {
+    // A button can be pressed again before the frame that disables it.
+    if (_loading) return;
+    setState(() => _loading = true);
+    try {
+      await load();
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
 
   /// A PSBT that the chosen devices turned out not to have the nonces for, waiting on a new choice.
   /// Signers are picked before loading, because how many nonces are needed isn't known until then.
   ({Psbt psbt, UnsignedTx unsignedTx})? awaitingSigners;
 
-  Future<bool> tryStartSigningPsbt(
+  /// A PSBT that can't be signed is reported and closes this page.
+  Future<void> tryStartSigningPsbt(
     BuildContext context,
     Uint8List psbtBytes,
   ) async {
@@ -54,14 +84,8 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     try {
       psbt = parseImportedPsbt(bytes: psbtBytes);
     } catch (e) {
-      if (context.mounted) {
-        await showExceptionDialog(
-          context,
-          subtitle: 'Invalid PSBT',
-          exception: e,
-        );
-      }
-      return false;
+      await _failLoad(context, 'Invalid PSBT', e);
+      return;
     }
 
     try {
@@ -71,24 +95,30 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
         signers: selection,
       );
     } on PsbtValidationError catch (e) {
-      if (context.mounted) {
-        await showExceptionDialog(
-          context,
-          subtitle: 'Unable to process PSBT',
-          exception: e,
-        );
-      }
-      return false;
+      await _failLoad(context, 'Unable to process PSBT', e);
+      return;
     }
 
-    if (!mounted) return true;
+    if (!_routeActive(context)) return;
     if (selection.remaining() == 0) {
       if (context.mounted) await showDetails(context, psbt, unsignedTx);
     } else {
       setState(() => awaitingSigners = (psbt: psbt, unsignedTx: unsignedTx));
     }
+  }
 
-    return true;
+  Future<void> _failLoad(
+    BuildContext context,
+    String subtitle,
+    Object exception,
+  ) async {
+    if (!_routeActive(context)) return;
+    await showExceptionDialog(
+      context,
+      subtitle: subtitle,
+      exception: exception,
+    );
+    if (context.mounted) closeOwnRoute(context);
   }
 
   Future<void> showDetails(
@@ -131,18 +161,13 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     Widget scanPsbtButton(bool enoughSelected) => TextButton.icon(
       onPressed: !enoughSelected
           ? null
-          : () async {
-              if (context.mounted) {
-                final psbtBytes = await MaybeFullscreenDialog.show<Uint8List>(
-                  context: context,
-                  child: PsbtCameraReader(),
-                );
-                if (psbtBytes == null) return;
-                if (!context.mounted) return;
-                final ok = await tryStartSigningPsbt(context, psbtBytes);
-                if (context.mounted && !ok) Navigator.pop(context);
-              }
-            },
+          : () => _load(
+              context,
+              () => MaybeFullscreenDialog.show<Uint8List>(
+                context: context,
+                child: PsbtCameraReader(),
+              ),
+            ),
       label: Text("Scan"),
       icon: Icon(Icons.qr_code_scanner),
     );
@@ -151,18 +176,13 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     Widget loadPsbtFileButton(bool enoughSelected) => TextButton.icon(
       onPressed: !enoughSelected
           ? null
-          : () async {
+          : () => _load(context, () async {
               FilePickerResult? fileResult = await FilePicker.platform
                   .pickFiles();
-              if (fileResult == null) return;
-
+              if (fileResult == null) return null;
               File file = File(fileResult.files.single.path!);
-              Uint8List psbtBytes = await file.readAsBytes();
-
-              if (!context.mounted) return;
-              final ok = await tryStartSigningPsbt(context, psbtBytes);
-              if (context.mounted && !ok) Navigator.pop(context);
-            },
+              return file.readAsBytes();
+            }),
       label: Text("Open file"),
       icon: Icon(Icons.file_open),
     );
@@ -215,7 +235,7 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
             child: SignerSelectionBuilder(
               selection: selection,
               builder: (context) {
-                final enoughSelected = selection.remaining() == 0;
+                final enoughSelected = !_loading && selection.remaining() == 0;
                 return Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   spacing: 8,
@@ -228,10 +248,12 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
                           FilledButton(
                             onPressed: !enoughSelected
                                 ? null
-                                : () => showDetails(
-                                    context,
-                                    awaitingSigners.psbt,
-                                    awaitingSigners.unsignedTx,
+                                : () => _whileLoading(
+                                    () => showDetails(
+                                      context,
+                                      awaitingSigners.psbt,
+                                      awaitingSigners.unsignedTx,
+                                    ),
                                   ),
                             child: Text('Continue'),
                           ),

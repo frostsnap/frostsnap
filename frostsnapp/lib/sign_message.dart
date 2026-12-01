@@ -7,11 +7,11 @@ import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/global.dart';
-import 'package:frostsnap/wallet_key_mismatch.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
-import 'package:frostsnap/stream_ext.dart';
+import 'package:frostsnap/signing_driver.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/theme.dart';
 import 'hex.dart';
 
@@ -57,6 +57,9 @@ class _SignMessageFormState extends State<SignMessageForm> {
   late final selection = coord.signerSelection(
     accessStructure: accessStructure,
   );
+  // Starting is a round trip to Rust before the progress dialog covers the button, and a second
+  // tap in that gap would open a second signing session.
+  bool _starting = false;
 
   @override
   void dispose() {
@@ -96,6 +99,7 @@ class _SignMessageFormState extends State<SignMessageForm> {
             selection: selection,
             builder: (context) {
               final ready =
+                  !_starting &&
                   selection.remaining() == 0 &&
                   _messageController.text.isNotEmpty;
               return FilledButton(
@@ -110,30 +114,65 @@ class _SignMessageFormState extends State<SignMessageForm> {
   }
 
   Future<void> _submit(BuildContext context) async {
+    // The button can be pressed again before the frame that disables it.
+    if (_starting) return;
+    setState(() => _starting = true);
     final message = _messageController.text;
-    final signingStream = coord
-        .startSigning(
-          accessStructureRef: accessStructure.accessStructureRef(),
-          devices: selection.selected(),
-          message: message,
-        )
-        .toBehaviorSubject();
-
-    await signMessageWorkflowDialog(context, signingStream, message);
-    if (context.mounted) {
-      Navigator.pop(context);
+    final accessStructureRef = accessStructure.accessStructureRef();
+    final SigningSessionHandle handle;
+    try {
+      handle = await coord.startSigning(
+        accessStructureRef: accessStructureRef,
+        devices: selection.selected(),
+        message: message,
+      );
+    } catch (e) {
+      if (context.mounted) {
+        showErrorSnackbar(
+          context,
+          'Signing failed: ${displayExceptionMessage(e)}',
+        );
+      }
+      return;
+    } finally {
+      if (mounted) setState(() => _starting = false);
     }
+    // A route on its way out after Back is still mounted until its exit animation ends.
+    if (!context.mounted || !(ModalRoute.of(context)?.isActive ?? false)) {
+      // Nobody will see this session, so it goes as a dismissal would.
+      handle.cancel();
+      try {
+        await coord.cancelSignSession(ssid: handle.sessionId());
+      } finally {
+        handle.dispose();
+      }
+      return;
+    }
+
+    try {
+      await signMessageWorkflowDialog(
+        context,
+        handle,
+        accessStructureRef,
+        message,
+      );
+    } finally {
+      handle.dispose();
+    }
+    if (context.mounted) closeOwnRoute(context);
   }
 }
 
 Future<bool> signMessageWorkflowDialog(
   BuildContext context,
-  Stream<SigningState> signingStream,
+  SigningSessionHandle handle,
+  AccessStructureRef accessStructureRef,
   String message,
 ) async {
   final signatures = await showSigningProgressDialog(
     context,
-    signingStream,
+    handle,
+    accessStructureRef,
     Text("signing ‘$message’"),
   );
   if (signatures != null && context.mounted) {
@@ -142,69 +181,64 @@ Future<bool> signMessageWorkflowDialog(
   return signatures == null;
 }
 
+/// Cancels and discards the session if the user dismisses the dialog, and closes without
+/// signatures if the session is aborted from elsewhere. The caller still owns `handle`.
 Future<List<EncodedSignature>?> showSigningProgressDialog(
   BuildContext context,
-  Stream<SigningState> signingStream,
+  SigningSessionHandle handle,
+  AccessStructureRef accessStructureRef,
   Widget description,
 ) async {
-  final stream = signingStream.toBehaviorSubject();
-  SignSessionId? sessionId;
-
-  final finishedSigning = stream
-      .asyncMap((event) {
-        return event.finishedSignatures;
-      })
-      .firstWhere((signatures) => signatures != null);
-
-  stream.forEach((signingState) async {
-    sessionId = signingState.sessionId;
-    final asRef = coord
-        .activeSigningSession(sessionId: sessionId!)
-        ?.accessStructureRef();
-    if (asRef == null) return;
-    final encryptionKey = await existingWalletKey(
-      context: context.mounted ? context : null,
-      accessStructureRef: asRef,
-      action: 'sign this message',
-    );
-    if (encryptionKey == null) return;
-    for (final deviceId in signingState.connectedButNeedRequest) {
-      coord.requestDeviceSign(
-        deviceId: deviceId,
-        sessionId: sessionId!,
-        encryptionKey: encryptionKey,
-      );
-    }
-  });
-
-  final result = await showDeviceActionDialog(
+  final finished = Completer<List<EncodedSignature>?>();
+  final driver = SigningDriver(
     context: context,
-    complete: finishedSigning,
-    builder: (context) {
-      return Column(
-        children: [
-          DialogHeader(
-            child: Column(
-              children: [
-                description,
-                SizedBox(height: 10),
-                Text("plug in each device"),
-              ],
-            ),
-          ),
-          DeviceSigningProgress(stream: stream),
-        ],
-      );
+    handle: handle,
+    accessStructureRef: accessStructureRef,
+    action: 'sign this message',
+    onState: (state) async {
+      if (finished.isCompleted) return;
+      final signatures = state.finishedSignatures;
+      if (signatures != null) {
+        finished.complete(signatures);
+      } else if (state.aborted != null) {
+        finished.complete(null);
+      }
     },
   );
 
-  if (result == null) {
-    if (sessionId != null) {
-      coord.cancelSignSession(ssid: sessionId!);
+  try {
+    final result = await showDeviceActionDialog(
+      context: context,
+      complete: finished.future,
+      builder: (context) {
+        return Column(
+          children: [
+            DialogHeader(
+              child: Column(
+                children: [
+                  description,
+                  SizedBox(height: 10),
+                  Text("plug in each device"),
+                ],
+              ),
+            ),
+            DeviceSigningProgress(stream: handle.subState().watch()),
+          ],
+        );
+      },
+    );
+    await driver.close();
+    if (result == null) {
+      // An abort from elsewhere, a global cancel, completed `finished` and leaves the session to
+      // be resumed; only a dismissal discards it.
+      final dismissed = !finished.isCompleted;
+      handle.cancel();
+      if (dismissed) await coord.cancelSignSession(ssid: handle.sessionId());
     }
-    coord.cancelProtocol();
+    return result;
+  } finally {
+    await driver.close();
   }
-  return result;
 }
 
 Future<void> _showSignatureDialog(

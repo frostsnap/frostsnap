@@ -582,97 +582,19 @@ impl FfiCoordinator {
         Ok(())
     }
 
-    pub fn start_signing(
+    /// Wraps a signing session's state sink so every update also pokes the key's signing
+    /// signal, which is how wallet screens learn their list of sessions changed.
+    pub(crate) fn with_signing_signal(
         &self,
-        access_structure_ref: AccessStructureRef,
-        devices: BTreeSet<DeviceId>,
-        task: WireSignTask,
+        key_id: KeyId,
         sink: impl Sink<SigningState>,
-    ) -> anyhow::Result<()> {
-        let session_id = self.coordinator.lock().unwrap().staged_mutate(
-            &mut self.db.lock().unwrap(),
-            |coordinator| {
-                Ok(coordinator.start_sign(
-                    access_structure_ref,
-                    task,
-                    &devices,
-                    &mut rand::thread_rng(),
-                )?)
-            },
-        )?;
-
+    ) -> impl Sink<SigningState> {
         let signals = self.signing_session_signals.clone();
-        let sink = sink.inspect(move |_| {
-            if let Some(signal_sink) = signals.lock().unwrap().get(&access_structure_ref.key_id) {
-                signal_sink.send(());
-            }
-        });
-
-        let mut ui_protocol = frostsnap_coordinator::signing::SigningDispatcher::new(
-            devices,
-            access_structure_ref.key_id,
-            session_id,
-            sink,
-        );
-        ui_protocol.emit_state();
-        self.start_protocol(ui_protocol);
-
-        Ok(())
-    }
-
-    pub fn request_device_sign(
-        &self,
-        device_id: DeviceId,
-        session_id: SignSessionId,
-        encryption_key: SymmetricKey,
-    ) -> anyhow::Result<()> {
-        // Same order as the worker thread: coordinator, db, ui_stack (#652).
-        let mut coordinator = self.coordinator.lock().unwrap();
-        let mut db = self.db.lock().unwrap();
-        let mut ui_stack = self.ui_stack.lock().unwrap();
-
-        let signing = ui_stack
-            .get_mut::<frostsnap_coordinator::signing::SigningDispatcher>()
-            .ok_or(anyhow!("somehow UI was not in KeyGen state"))?;
-
-        let sign_req = coordinator.staged_mutate(&mut *db, |coordinator| {
-            Ok(coordinator.request_device_sign(session_id, device_id, encryption_key))
-        })?;
-
-        signing.send_sign_request(sign_req);
-
-        Ok(())
-    }
-
-    pub fn try_restore_signing_session(
-        &self,
-        session_id: SignSessionId,
-        sink: impl Sink<SigningState>,
-    ) -> anyhow::Result<()> {
-        let coordinator = self.coordinator.lock().unwrap();
-
-        let active_sign_session = coordinator
-            .active_signing_sessions_by_ssid()
-            .get(&session_id)
-            .ok_or(anyhow!("this signing session no longer exists"))?;
-
-        let key_id = active_sign_session.key_id;
-
-        let signals = self.signing_session_signals.clone();
-        let sink = sink.inspect(move |_| {
+        sink.inspect(move |_| {
             if let Some(signal_sink) = signals.lock().unwrap().get(&key_id) {
                 signal_sink.send(());
             }
-        });
-
-        let mut dispatcher =
-            frostsnap_coordinator::signing::SigningDispatcher::restore_signing_session(
-                active_sign_session,
-                sink,
-            );
-        dispatcher.emit_state();
-        self.start_protocol(dispatcher);
-        Ok(())
+        })
     }
 
     pub fn begin_upgrade_firmware(
@@ -1642,16 +1564,18 @@ mod test {
         let key_id = KeyId([1; 32]);
         let session_id = SignSessionId([2; SignSessionId::LEN]);
         let device_id = DeviceId([2; 33]);
-        // Without a signing dispatcher the request gives up before it reaches `db`.
-        ffi.start_protocol(frostsnap_coordinator::signing::SigningDispatcher::new(
+        let state = crate::api::broadcast::BehaviorBroadcast::empty();
+        let (dispatcher, commands) = frostsnap_coordinator::signing::SigningDispatcher::new(
             [device_id].into(),
             key_id,
             session_id,
-            (),
-        ));
+            Box::new(state.clone()),
+        );
+        let mut handle =
+            crate::api::signing::SigningSessionHandle::install(&ffi, dispatcher, commands, state);
 
-        assert_takes_coordinator_first(&ffi, move |ffi| {
-            let _ = ffi.request_device_sign(device_id, session_id, SymmetricKey([3; 32]));
+        assert_takes_coordinator_first(&ffi, move |_| {
+            let _ = handle.request_device_sign(device_id, SymmetricKey([3; 32]));
         });
     }
 
