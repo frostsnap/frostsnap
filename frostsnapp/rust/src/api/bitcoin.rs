@@ -397,6 +397,14 @@ pub struct _OutPoint {
     pub vout: u32,
 }
 
+#[frb(external)]
+impl OutPoint {
+    /// `txid:vout` — what the app keys a coin by, since the bridge gives each decoded outpoint its
+    /// own identity and `==` cannot tell two of the same coin apart.
+    #[frb(sync)]
+    pub fn to_string(&self) -> String {}
+}
+
 #[frb(mirror(ConfirmationTime, unignore))]
 pub struct _ConfirmationTime {
     pub height: u32,

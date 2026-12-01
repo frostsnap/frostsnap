@@ -8,7 +8,9 @@ import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/sign_message.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet_coins.dart';
 import 'package:frostsnap/wallet_stranded_coins.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
 
@@ -56,13 +58,30 @@ class _WalletMoreState extends State<WalletMore> {
       physics: ClampingScrollPhysics(),
       slivers: [
         if (walletCtx != null)
-          SliverToBoxAdapter(child: buildColumn(context, walletCtx)),
+          SliverToBoxAdapter(
+            child: StreamBuilder(
+              stream: walletCtx.txStream,
+              // One scan of the coins per rebuild, shared by every row that counts them: a scan
+              // walks every unspent coin under the wallet lock, on this thread.
+              builder: (context, _) => buildColumn(
+                context,
+                walletCtx,
+                walletCtx.superWallet.listCoins(
+                  masterAppkey: walletCtx.masterAppkey,
+                ),
+              ),
+            ),
+          ),
         SliverToBoxAdapter(child: SizedBox(height: 12)),
       ],
     );
   }
 
-  Widget buildColumn(BuildContext context, WalletContext walletCtx) {
+  Widget buildColumn(
+    BuildContext context,
+    WalletContext walletCtx,
+    List<Coin> coins,
+  ) {
     final theme = Theme.of(context);
     final tileColor = theme.colorScheme.surfaceContainer;
 
@@ -73,73 +92,69 @@ class _WalletMoreState extends State<WalletMore> {
     final isDeveloperMode =
         SettingsContext.of(context)?.settings.isInDeveloperMode() ?? false;
 
-    final signColumn = StreamBuilder(
-      stream: walletCtx.txStream,
-      builder: (context, _) {
-        final utxos = walletCtx.superWallet.utxoCount(
-          masterAppkey: walletCtx.masterAppkey,
-        );
-        // One coin into one coin is a pure fee burn, so the action only exists past that.
-        final showConsolidate = utxos > 1;
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16.0),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            spacing: 2,
-            children: [
-              ListTile(
-                contentPadding: contentPadding,
-                tileColor: tileColor,
-                shape: showConsolidate || isDeveloperMode
-                    ? tileShapeTop
-                    : tileShapeSingle,
-                title: Text('PSBT'),
-                subtitle: Text('Sign a partially signed bitcoin transaction'),
-                leading: Icon(Icons.edit_document),
-                onTap: () async {
-                  await MaybeFullscreenDialog.show(
-                    context: context,
-                    child: walletCtx.wrap(
-                      LoadPsbtPage(wallet: walletCtx.wallet),
-                    ),
-                  );
-                },
-              ),
-              if (showConsolidate)
-                ListTile(
-                  contentPadding: contentPadding,
-                  tileColor: tileColor,
-                  shape: isDeveloperMode ? tileShape : tileShapeEnd,
-                  title: Text('Consolidate ($utxos)'),
-                  subtitle: Text(
-                    'Merge coins into one — this links them together on-chain',
-                  ),
-                  leading: Icon(Icons.merge_rounded),
-                  onTap: () => ConsolidatePage.showWholeWallet(context),
-                ),
-              if (isDeveloperMode)
-                ListTile(
-                  contentPadding: contentPadding,
-                  tileColor: tileColor,
-                  shape: tileShapeEnd,
-                  title: Text('Message'),
-                  subtitle: Text('Sign an arbitrary message'),
-                  leading: Icon(Icons.edit_note),
-                  onTap: frostKey == null
-                      ? null
-                      : () async {
-                          await MaybeFullscreenDialog.show(
-                            context: context,
-                            child: walletCtx.wrap(
-                              SignMessagePage(frostKey: frostKey),
-                            ),
-                          );
-                        },
-                ),
-            ],
+    // Frozen coins are not the wallet's to merge, so consolidation counts only the others.
+    final utxos = coins.where((coin) => !coin.frozen).length;
+    // One coin into one coin is a pure fee burn, so the action only exists past that.
+    final showConsolidate = utxos > 1;
+    final anyFrozen = utxos < coins.length;
+    final signColumn = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16.0),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 2,
+        children: [
+          ListTile(
+            contentPadding: contentPadding,
+            tileColor: tileColor,
+            shape: showConsolidate || isDeveloperMode
+                ? tileShapeTop
+                : tileShapeSingle,
+            title: Text('PSBT'),
+            subtitle: Text('Sign a partially signed bitcoin transaction'),
+            leading: Icon(Icons.edit_document),
+            onTap: () async {
+              await MaybeFullscreenDialog.show(
+                context: context,
+                child: walletCtx.wrap(LoadPsbtPage(wallet: walletCtx.wallet)),
+              );
+            },
           ),
-        );
-      },
+          if (showConsolidate)
+            ListTile(
+              contentPadding: contentPadding,
+              tileColor: tileColor,
+              shape: isDeveloperMode ? tileShape : tileShapeEnd,
+              title: Text('Consolidate ($utxos)'),
+              subtitle: Text(
+                'Merge coins into one — this links them together on-chain',
+              ),
+              leading: Icon(Icons.merge_rounded),
+              onTap: () => ConsolidatePage.showWholeWallet(
+                context,
+                anyFrozen: anyFrozen,
+              ),
+            ),
+          if (isDeveloperMode)
+            ListTile(
+              contentPadding: contentPadding,
+              tileColor: tileColor,
+              shape: tileShapeEnd,
+              title: Text('Message'),
+              subtitle: Text('Sign an arbitrary message'),
+              leading: Icon(Icons.edit_note),
+              onTap: frostKey == null
+                  ? null
+                  : () async {
+                      await MaybeFullscreenDialog.show(
+                        context: context,
+                        child: walletCtx.wrap(
+                          SignMessagePage(frostKey: frostKey),
+                        ),
+                      );
+                    },
+            ),
+        ],
+      ),
     );
 
     final manageColumn = Padding(
@@ -186,6 +201,26 @@ class _WalletMoreState extends State<WalletMore> {
                       ),
                     );
                   },
+          ),
+          ListTile(
+            contentPadding: contentPadding,
+            tileColor: tileColor,
+            shape: tileShape,
+            title: Text('Coins (${coins.length})'),
+            subtitle: Text('View coins and freeze any you want kept apart'),
+            leading: Icon(Icons.toll_rounded),
+            onTap: () {
+              // The coin list takes this menu's place rather than opening on top of it, so only
+              // one sheet shows at a time.
+              Navigator.pop(context);
+              showBottomSheetOrDialog(
+                context,
+                title: Text('Coins'),
+                builder: (context, scrollController) => walletCtx.wrap(
+                  CoinsPage(scrollController: scrollController),
+                ),
+              );
+            },
           ),
           ListTile(
             contentPadding: contentPadding,
