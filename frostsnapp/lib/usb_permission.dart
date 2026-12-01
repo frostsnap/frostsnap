@@ -36,7 +36,12 @@ class UsbPermissionPrompt extends StatelessWidget {
                   actionLabel: 'Retry',
                   onAction: handler.retryPermission,
                 ),
-                _ => const SizedBox.shrink(),
+                UsbPermissionStatus.asking => const _UsbPermissionCard(
+                  key: ValueKey(UsbPermissionStatus.asking),
+                  message:
+                      'Your phone will ask if Frostsnap can use this device. Tap Allow.',
+                ),
+                UsbPermissionStatus.none => const SizedBox.shrink(),
               },
             ),
           ),
