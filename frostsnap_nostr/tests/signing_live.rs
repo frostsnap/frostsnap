@@ -623,8 +623,8 @@ async fn spawn_sides(
     event_tx: mpsc::Sender<(usize, ChannelEvent)>,
 ) -> Vec<NostrSide> {
     let mut sides = Vec::with_capacity(n);
-    for i in 0..n {
-        let secret_bytes = run.participants[i].keypair.secret_key().to_bytes();
+    for (i, participant) in run.participants.iter().enumerate().take(n) {
+        let secret_bytes = participant.keypair.secret_key().to_bytes();
         let keys = Keys::new(nostr_sdk::SecretKey::from_slice(&secret_bytes).unwrap());
         let client = Client::builder().build();
         client.add_relay(relay_url).await.unwrap();

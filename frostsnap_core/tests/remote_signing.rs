@@ -94,9 +94,9 @@ fn two_coordinator_remote_signing() {
 
     let randomness = RemoteSignRandomness::random(&mut rng);
     let mut all_binonces = vec![];
-    for i in 0..2 {
-        let device_id = *run.participants[i].devices.keys().next().unwrap();
-        let offer = run.participants[i]
+    for participant in run.participants.iter_mut().take(2) {
+        let device_id = *participant.devices.keys().next().unwrap();
+        let offer = participant
             .coordinator
             .offer_to_sign(
                 nonce_reservation_id,
