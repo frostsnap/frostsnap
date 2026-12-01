@@ -15,6 +15,14 @@ void closeOwnRoute<T>(BuildContext context, [T? result]) {
   }
 }
 
+/// Leaves [route], closing anything still stacked on top of it, such as the
+/// warning a back gesture brings up over an action dialog.
+void leaveRoute(NavigatorState navigator, Route<dynamic> route) {
+  if (!route.isActive) return;
+  navigator.popUntil((current) => current == route);
+  navigator.pop();
+}
+
 Future<T?> showDeviceActionDialog<T>({
   required BuildContext context,
   required Widget Function(BuildContext) builder,
