@@ -8,7 +8,7 @@ use crate::{FramedSerialPort, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
 use frostsnap_comms::DeviceName;
-use frostsnap_comms::{CommsMisc, ReceiveSerial};
+use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
 use frostsnap_comms::{
     CoordinatorSendBody, CoordinatorUpgradeMessage, Destination, DeviceSendBody, Sha256Digest,
     FIRMWARE_NEXT_CHUNK_READY_SIGNAL, FIRMWARE_UPGRADE_CHUNK_LEN,
@@ -306,149 +306,9 @@ impl UsbSerialManager {
             }
         }
 
-        // Read all messages from ready devices
+        // Read one frame from each ready port
         for port_name in self.ready.keys().cloned().collect::<Vec<_>>() {
-            let frame = {
-                let device_port = self.ready.get_mut(&port_name).expect("must exist");
-                match device_port.try_read_message() {
-                    Err(e) => {
-                        event!(
-                            Level::ERROR,
-                            port = port_name,
-                            error = e.to_string(),
-                            "failed to read message from port"
-                        );
-                        self.disconnect(&port_name, &mut device_changes);
-                        continue;
-                    }
-                    Ok(None) => continue,
-                    Ok(Some(message)) => message,
-                }
-            };
-
-            match frame {
-                ReceiveSerial::MagicBytes(_) => {
-                    event!(Level::ERROR, port = port_name, "Unexpected magic bytes");
-                    self.disconnect(&port_name, &mut device_changes);
-                }
-                ReceiveSerial::Message(message) => {
-                    match message.body.decode() {
-                        Err(e) => {
-                            event!(
-                                Level::WARN,
-                                from = message.from.to_string(),
-                                error = e.to_string(),
-                                "failed to decode encapsulated message - ignoring"
-                            );
-                        }
-                        Ok(decoded) => {
-                            event!(
-                                Level::DEBUG,
-                                from = message.from.to_string(),
-                                port = port_name,
-                                gist = decoded.gist(),
-                                "decoded message"
-                            );
-
-                            match decoded {
-                                DeviceSendBody::NeedName => device_changes
-                                    .push(DeviceChange::NeedsName { id: message.from }),
-                                DeviceSendBody::DisconnectDownstream => {
-                                    if let Some(device_list) =
-                                        self.reverse_device_ports.get_mut(&port_name)
-                                    {
-                                        if let Some((i, _)) = device_list
-                                            .iter()
-                                            .enumerate()
-                                            .find(|(_, device_id)| **device_id == message.from)
-                                        {
-                                            let index_of_disconnection = i + 1;
-                                            while device_list.len() > index_of_disconnection {
-                                                let device_id = device_list.pop().unwrap();
-                                                self.device_ports.remove(&device_id);
-                                                self.registered_devices.remove(&device_id);
-                                                device_changes.push(DeviceChange::Disconnected {
-                                                    id: device_id,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                                DeviceSendBody::SetName { name } => {
-                                    let name_string = name.to_string();
-                                    let existing_name = self.device_names.get(&message.from);
-                                    if existing_name != Some(&name_string) {
-                                        device_changes.push(DeviceChange::NameChange {
-                                            id: message.from,
-                                            name: name_string,
-                                        });
-                                    }
-                                }
-                                DeviceSendBody::Announce { firmware_digest } => {
-                                    self.handle_announce(
-                                        &port_name,
-                                        message.from,
-                                        firmware_digest,
-                                        &mut device_changes,
-                                    );
-                                }
-                                DeviceSendBody::Debug { message: _ } => {
-                                    // XXX: We don't need to debug log this because we already debug log the gist of every message
-                                    // event!(
-                                    //     Level::DEBUG,
-                                    //     port = port_name,
-                                    //     from = message.from.to_string(),
-                                    //     name = self
-                                    //         .device_names
-                                    //         .get(&message.from)
-                                    //         .cloned()
-                                    //         .unwrap_or("<unknown>".into()),
-                                    //     dbg_message
-                                    // );
-                                }
-                                DeviceSendBody::Core(core_msg) => {
-                                    device_changes.push(DeviceChange::AppMessage(AppMessage {
-                                        from: message.from,
-                                        body: AppMessageBody::Core(Box::new(core_msg)),
-                                    }));
-                                }
-                                DeviceSendBody::_LegacyAckUpgradeMode => {
-                                    device_changes.push(DeviceChange::AppMessage(AppMessage {
-                                        from: message.from,
-                                        body: AppMessageBody::Misc(CommsMisc::AckUpgradeMode),
-                                    }))
-                                }
-                                DeviceSendBody::Misc(inner) => {
-                                    device_changes.push(DeviceChange::AppMessage(AppMessage {
-                                        from: message.from,
-                                        body: AppMessageBody::Misc(inner),
-                                    }))
-                                }
-                                DeviceSendBody::_LegacySignedChallenge { .. } => {}
-                                DeviceSendBody::GenuineCheck(genuine) => {
-                                    device_changes.push(DeviceChange::GenuineCheck {
-                                        from: message.from,
-                                        message: genuine,
-                                    })
-                                }
-                                DeviceSendBody::AnnounceSigner(_) => {
-                                    // Not acked, so the signer stays out, as with an older app.
-                                    event!(
-                                        Level::WARN,
-                                        from = message.from.to_string(),
-                                        "ignoring a third-party signer: not supported yet"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                ReceiveSerial::Reset => {
-                    event!(Level::DEBUG, port = port_name, "Read reset downstream!");
-                    self.disconnect(&port_name, &mut device_changes);
-                }
-                _ => { /* unused */ }
-            }
+            self.read_frame(&port_name, &mut device_changes);
         }
 
         for device_id in self.device_ports.keys() {
@@ -559,6 +419,159 @@ impl UsbSerialManager {
         }
 
         device_changes
+    }
+
+    /// Reads and handles one frame from `port_name`, if one is waiting.
+    fn read_frame(&mut self, port_name: &str, device_changes: &mut Vec<DeviceChange>) {
+        let Some(device_port) = self.ready.get_mut(port_name) else {
+            return;
+        };
+        let frame = match device_port.try_read_message() {
+            Err(e) => {
+                event!(
+                    Level::ERROR,
+                    port = port_name,
+                    error = e.to_string(),
+                    "failed to read message from port"
+                );
+                self.disconnect(port_name, device_changes);
+                return;
+            }
+            Ok(None) => return,
+            Ok(Some(frame)) => frame,
+        };
+        self.handle_frame(port_name, frame, device_changes);
+    }
+
+    fn handle_frame(
+        &mut self,
+        port_name: &str,
+        frame: ReceiveSerial<Downstream>,
+        device_changes: &mut Vec<DeviceChange>,
+    ) {
+        match frame {
+            ReceiveSerial::MagicBytes(_) => {
+                event!(Level::ERROR, port = port_name, "Unexpected magic bytes");
+                self.disconnect(port_name, device_changes);
+            }
+            ReceiveSerial::Message(message) => {
+                match message.body.decode() {
+                    Err(e) => {
+                        event!(
+                            Level::WARN,
+                            from = message.from.to_string(),
+                            error = e.to_string(),
+                            "failed to decode encapsulated message - ignoring"
+                        );
+                    }
+                    Ok(decoded) => {
+                        event!(
+                            Level::DEBUG,
+                            from = message.from.to_string(),
+                            port = port_name,
+                            gist = decoded.gist(),
+                            "decoded message"
+                        );
+
+                        match decoded {
+                            DeviceSendBody::NeedName => {
+                                device_changes.push(DeviceChange::NeedsName { id: message.from })
+                            }
+                            DeviceSendBody::DisconnectDownstream => {
+                                if let Some(device_list) =
+                                    self.reverse_device_ports.get_mut(port_name)
+                                {
+                                    if let Some((i, _)) = device_list
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, device_id)| **device_id == message.from)
+                                    {
+                                        let index_of_disconnection = i + 1;
+                                        while device_list.len() > index_of_disconnection {
+                                            let device_id = device_list.pop().unwrap();
+                                            self.device_ports.remove(&device_id);
+                                            self.registered_devices.remove(&device_id);
+                                            device_changes
+                                                .push(DeviceChange::Disconnected { id: device_id });
+                                        }
+                                    }
+                                }
+                            }
+                            DeviceSendBody::SetName { name } => {
+                                let name_string = name.to_string();
+                                let existing_name = self.device_names.get(&message.from);
+                                if existing_name != Some(&name_string) {
+                                    device_changes.push(DeviceChange::NameChange {
+                                        id: message.from,
+                                        name: name_string,
+                                    });
+                                }
+                            }
+                            DeviceSendBody::Announce { firmware_digest } => {
+                                self.handle_announce(
+                                    port_name,
+                                    message.from,
+                                    firmware_digest,
+                                    device_changes,
+                                );
+                            }
+                            DeviceSendBody::Debug { message: _ } => {
+                                // XXX: We don't need to debug log this because we already debug log the gist of every message
+                                // event!(
+                                //     Level::DEBUG,
+                                //     port = port_name,
+                                //     from = message.from.to_string(),
+                                //     name = self
+                                //         .device_names
+                                //         .get(&message.from)
+                                //         .cloned()
+                                //         .unwrap_or("<unknown>".into()),
+                                //     dbg_message
+                                // );
+                            }
+                            DeviceSendBody::Core(core_msg) => {
+                                device_changes.push(DeviceChange::AppMessage(AppMessage {
+                                    from: message.from,
+                                    body: AppMessageBody::Core(Box::new(core_msg)),
+                                }));
+                            }
+                            DeviceSendBody::_LegacyAckUpgradeMode => {
+                                device_changes.push(DeviceChange::AppMessage(AppMessage {
+                                    from: message.from,
+                                    body: AppMessageBody::Misc(CommsMisc::AckUpgradeMode),
+                                }))
+                            }
+                            DeviceSendBody::Misc(inner) => {
+                                device_changes.push(DeviceChange::AppMessage(AppMessage {
+                                    from: message.from,
+                                    body: AppMessageBody::Misc(inner),
+                                }))
+                            }
+                            DeviceSendBody::_LegacySignedChallenge { .. } => {}
+                            DeviceSendBody::GenuineCheck(genuine) => {
+                                device_changes.push(DeviceChange::GenuineCheck {
+                                    from: message.from,
+                                    message: genuine,
+                                })
+                            }
+                            DeviceSendBody::AnnounceSigner(_) => {
+                                // Not acked, so the signer stays out, as with an older app.
+                                event!(
+                                    Level::WARN,
+                                    from = message.from.to_string(),
+                                    "ignoring a third-party signer: not supported yet"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ReceiveSerial::Reset => {
+                event!(Level::DEBUG, port = port_name, "Read reset downstream!");
+                self.disconnect(port_name, device_changes);
+            }
+            _ => { /* unused */ }
+        }
     }
 
     fn handle_announce(
