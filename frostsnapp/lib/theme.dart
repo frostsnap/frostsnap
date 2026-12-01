@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:sliver_tools/sliver_tools.dart';
 
@@ -12,6 +13,13 @@ final blurFilter = ImageFilter.blur(sigmaX: 21, sigmaY: 21);
 const seedColor = Color(0xFF1595B2);
 const cautionColor = Colors.amber;
 const double iconSize = 20.0;
+
+/// The appearance to use when the user has not picked one.
+///
+/// Phones keep the dark look they have always had; desktops follow the system,
+/// as desktop apps are expected to.
+Appearance resolveAppearance(Appearance? chosen, {required bool isDesktop}) =>
+    chosen ?? (isDesktop ? Appearance.system : Appearance.dark);
 
 /// M3 standard dialog constraints
 const dialogConstraints = BoxConstraints(minWidth: 280, maxWidth: 560);

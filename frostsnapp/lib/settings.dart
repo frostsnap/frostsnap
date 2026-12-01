@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:io' show Platform;
+import 'dart:math' show max;
 
 import 'package:collection/collection.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/address.dart';
 import 'package:frostsnap/access_structures.dart';
@@ -9,6 +11,7 @@ import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/bullet_list.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
@@ -58,6 +61,20 @@ class SettingsContext extends InheritedWidget {
     displaySettings = settings.subDisplaySettings().toBehaviorSubject();
     chainStatuses = [];
   }
+
+  /// The appearance the user picked, or `null` if they never have. Made
+  /// once, so a rebuild hands its listeners the same stream.
+  late final Stream<Appearance?> appearance = displaySettings
+      .map((s) => s.appearance)
+      .distinct();
+
+  final _appearanceWrites = _InOrder();
+
+  /// Stores [value] once every earlier pick is stored. The bridge runs each
+  /// call on a worker thread, so two quick picks could otherwise land in
+  /// either order and leave the earlier one saved.
+  Future<void> setAppearance(Appearance value) =>
+      _appearanceWrites.run(() => settings.setAppearance(value: value));
 
   static SettingsContext? of(BuildContext context) {
     //
@@ -189,6 +206,41 @@ class SettingsPage extends StatelessWidget {
                   icon: Icons.info_outline,
                   bodyBuilder: (context) {
                     return AboutPage();
+                  },
+                ),
+                SettingsItem(
+                  title: Text('Appearance'),
+                  icon: Icons.brightness_6_outlined,
+                  builder: (context, title, icon) {
+                    final settingsCtx = SettingsContext.of(context)!;
+                    return StreamBuilder(
+                      stream: settingsCtx.appearance,
+                      initialData: settingsCtx.settings.appearance(),
+                      builder: (context, snap) => ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                        ),
+                        leading: Icon(icon),
+                        title: title,
+                        // Below the title rather than trailing it: three
+                        // segments do not fit beside it on a phone.
+                        subtitle: Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: AppearancePicker(
+                              value: resolveAppearance(
+                                snap.data,
+                                isDesktop: isDesktopPlatform(
+                                  defaultTargetPlatform,
+                                ),
+                              ),
+                              onChanged: settingsCtx.setAppearance,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
                   },
                 ),
                 SettingsItem(
@@ -461,6 +513,123 @@ class SettingsCategory extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+class AppearancePicker extends StatefulWidget {
+  final Appearance value;
+  final ValueChanged<Appearance> onChanged;
+
+  const AppearancePicker({
+    super.key,
+    required this.value,
+    required this.onChanged,
+  });
+
+  static String label(Appearance appearance) => switch (appearance) {
+    Appearance.system => 'System',
+    Appearance.light => 'Light',
+    Appearance.dark => 'Dark',
+  };
+
+  /// What a segment adds around its label: padding on both sides and the
+  /// outline between segments.
+  static const _segmentChrome = 2 * 12.0 + 2;
+
+  static const _stackedCornerRadius = Radius.circular(12);
+
+  @override
+  State<AppearancePicker> createState() => _AppearancePickerState();
+}
+
+class _AppearancePickerState extends State<AppearancePicker> {
+  /// The latest pick, shown until [AppearancePicker.value] catches up. The
+  /// stored value lags while it is written, and a segment that still looks
+  /// selected would ignore a second quick pick.
+  Appearance? _picked;
+
+  @override
+  void didUpdateWidget(AppearancePicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.value == _picked) _picked = null;
+  }
+
+  void _pick(Appearance appearance) {
+    setState(() => _picked = appearance);
+    widget.onChanged(appearance);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const values = Appearance.values;
+    final label = AppearancePicker.label;
+    return Semantics(
+      container: true,
+      label: 'Appearance',
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // Side by side while every label fits on one line; stacked when
+          // large text or a narrow screen would wrap them.
+          final widest = values
+              .map((appearance) => _labelWidth(context, label(appearance)))
+              .reduce(max);
+          final fits =
+              values.length * (widest + AppearancePicker._segmentChrome) <=
+              constraints.maxWidth;
+          return SegmentedButton<Appearance>(
+            direction: fits ? Axis.horizontal : Axis.vertical,
+            // Stacked, a pill this narrow rounds its ends past the first and
+            // last labels, so the outline gets plain rounded corners.
+            style: fits
+                ? null
+                : SegmentedButton.styleFrom(
+                    shape: const RoundedRectangleBorder(
+                      borderRadius: BorderRadius.all(
+                        AppearancePicker._stackedCornerRadius,
+                      ),
+                    ),
+                  ),
+            showSelectedIcon: false,
+            segments: [
+              for (final appearance in values)
+                ButtonSegment(
+                  value: appearance,
+                  label: Text(label(appearance)),
+                ),
+            ],
+            selected: {_picked ?? widget.value},
+            onSelectionChanged: (selection) => _pick(selection.single),
+          );
+        },
+      ),
+    );
+  }
+
+  static double _labelWidth(BuildContext context, String label) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: Theme.of(context).textTheme.labelLarge,
+      ),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+      maxLines: 1,
+    )..layout();
+    final width = painter.width;
+    painter.dispose();
+    return width;
+  }
+}
+
+/// Runs async calls one after another, each once the one before it is done,
+/// whether that one worked or not.
+class _InOrder {
+  Future<void> _last = Future.value();
+
+  Future<void> run(Future<void> Function() call) {
+    final next = _last.catchError((_) {}).then((_) => call());
+    _last = next;
+    return next;
   }
 }
 
