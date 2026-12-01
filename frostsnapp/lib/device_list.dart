@@ -89,6 +89,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
         children: [
           upgradeEligibility.when(
             upToDate: () => SizedBox.shrink(),
+            notApplicable: () => SizedBox.shrink(),
             canUpgrade: () =>
                 Icon(Icons.system_update_alt, color: theme.colorScheme.primary),
             cannotUpgrade: (reason) => Tooltip(

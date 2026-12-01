@@ -2,11 +2,15 @@
 const USB_VID: u16 = 12346;
 const USB_PID: u16 = 4097;
 
-use crate::firmware::ValidatedFirmwareBin;
+use crate::firmware::{FirmwareVersion, ValidatedFirmwareBin};
+use crate::signer_identity::SignerIdentity;
 use crate::PortOpenError;
 use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
+use frostsnap_comms::signer_protocol::{
+    validate_signer_name, SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS,
+};
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
 use frostsnap_comms::{
@@ -55,18 +59,38 @@ pub struct UsbSerialManager {
     /// The firmware binary provided to devices who are doing an upgrade
     firmware_bin: Option<ValidatedFirmwareBin>,
     usb_enabled: Arc<AtomicBool>,
+    /// Connected ports with Frostsnap's USB ids. Only these can carry Frostsnap firmware; the
+    /// others were opened for their product string.
+    frostsnap_id_ports: HashSet<String>,
 }
 
 pub struct DevicePort {
     port: String,
-    firmware_digest: Sha256Digest,
+    identity: SignerIdentity,
+    /// The name the device gave with `SetName` on this connection, if it has.
+    given_name: Option<String>,
 }
 
 /// Whether a port might carry a signer: Frostsnap's USB ids, or a product string that names the
 /// signer protocol exactly. Nothing else is ever opened.
 pub fn is_signer_port(desc: &PortDesc) -> bool {
-    (desc.vid, desc.pid) == (USB_VID, USB_PID)
+    has_frostsnap_usb_id(desc)
         || desc.product.as_deref() == Some(frostsnap_comms::signer_protocol::SIGNER_USB_PRODUCT)
+}
+
+fn has_frostsnap_usb_id(desc: &PortDesc) -> bool {
+    (desc.vid, desc.pid) == (USB_VID, USB_PID)
+}
+
+/// Why a signer's announcement is left unacked, if it is: it breaks the field rules, or it names a
+/// protocol version this app doesn't speak. An unsupported signer must never reach Ready or be sent
+/// requests it might misread.
+fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
+    if let Err(e) = announcement.validate() {
+        return Some(e.to_string());
+    }
+    (!SUPPORTED_SIGNER_PROTOCOLS.contains(&announcement.protocol))
+        .then(|| format!("protocol {} is not supported", announcement.protocol))
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -101,6 +125,7 @@ impl UsbSerialManager {
             outbox_sender: sender,
             firmware_bin: None,
             usb_enabled: Arc::new(AtomicBool::new(true)),
+            frostsnap_id_ports: Default::default(),
         }
     }
 
@@ -159,16 +184,21 @@ impl UsbSerialManager {
 
         // Disabled USB looks like every port was unplugged so the ports get closed and another
         // process on this host can open them.
-        let connected_now: HashSet<String> = if self.usb_enabled.load(Ordering::Relaxed) {
+        let ports_now: Vec<PortDesc> = if self.usb_enabled.load(Ordering::Relaxed) {
             self.serial_impl
                 .available_ports()
                 .into_iter()
                 .filter(is_signer_port)
-                .map(|desc| desc.id)
                 .collect()
         } else {
-            HashSet::new()
+            vec![]
         };
+        self.frostsnap_id_ports = ports_now
+            .iter()
+            .filter(|desc| has_frostsnap_usb_id(desc))
+            .map(|desc| desc.id.clone())
+            .collect();
+        let connected_now: HashSet<String> = ports_now.into_iter().map(|desc| desc.id).collect();
 
         let newly_connected_ports = connected_now
             .difference(&self.connected)
@@ -318,12 +348,22 @@ impl UsbSerialManager {
             self.read_frame(&port_name, &mut device_changes);
         }
 
-        for device_id in self.device_ports.keys() {
+        for (device_id, device_port) in &self.device_ports {
             if self.registered_devices.contains(device_id) {
                 continue;
             }
+            let accepted_name = self.device_names.get(device_id);
+            // A third-party signer is registered only once the app has accepted the name it gave
+            // on this connection. One kept from an earlier connection may be stale: the signer
+            // could have been erased and reset under the same id, or renamed.
+            if device_port.identity.is_third_party()
+                && (device_port.given_name.is_none()
+                    || device_port.given_name.as_ref() != accepted_name)
+            {
+                continue;
+            }
 
-            if let Some(device_label) = self.device_names.get(device_id) {
+            if let Some(device_label) = accepted_name {
                 event!(
                     Level::INFO,
                     device_id = device_id.to_string(),
@@ -481,10 +521,28 @@ impl UsbSerialManager {
                         );
 
                         match decoded {
-                            // Only an announced device can be named: a name request from a device
-                            // that never announced would be for a device nobody registered.
                             DeviceSendBody::NeedName => {
-                                if self.device_ports.contains_key(&message.from) {
+                                if let Some(device_port) = self.device_ports.get(&message.from) {
+                                    if device_port.identity.is_third_party() {
+                                        // A signer asks for a name only at the start of a
+                                        // connection. Once it has given one, the manager, the
+                                        // app's device list and its protocols all hold it, so a
+                                        // NeedName now is ignored rather than undoing it in one
+                                        // place.
+                                        if device_port.given_name.is_some()
+                                            || self.registered_devices.contains(&message.from)
+                                        {
+                                            event!(
+                                                Level::WARN,
+                                                from = message.from.to_string(),
+                                                "ignoring NeedName from a signer that has a name"
+                                            );
+                                            return;
+                                        }
+                                        // Whatever it was called on an earlier connection, it has
+                                        // no name now.
+                                        self.device_names.remove(&message.from);
+                                    }
                                     device_changes
                                         .push(DeviceChange::NeedsName { id: message.from })
                                 }
@@ -512,6 +570,24 @@ impl UsbSerialManager {
                             DeviceSendBody::SetName { name } => {
                                 let name_string = name.to_string();
                                 let existing_name = self.device_names.get(&message.from);
+                                let Some(device_port) = self.device_ports.get_mut(&message.from)
+                                else {
+                                    return;
+                                };
+                                // A third-party signer's name is shown beside what it announced
+                                // and in messages to the user, so it follows the same rule.
+                                if device_port.identity.is_third_party() {
+                                    if let Err(e) = validate_signer_name(&name_string) {
+                                        event!(
+                                            Level::WARN,
+                                            from = message.from.to_string(),
+                                            error = e.to_string(),
+                                            "ignoring a signer's name that can't be shown"
+                                        );
+                                        return;
+                                    }
+                                }
+                                device_port.given_name = Some(name_string.clone());
                                 if existing_name != Some(&name_string) {
                                     device_changes.push(DeviceChange::NameChange {
                                         id: message.from,
@@ -520,10 +596,23 @@ impl UsbSerialManager {
                                 }
                             }
                             DeviceSendBody::Announce { firmware_digest } => {
+                                if !self.frostsnap_id_ports.contains(port_name) {
+                                    event!(
+                                        Level::WARN,
+                                        port = port_name,
+                                        from = message.from.to_string(),
+                                        "ignoring a Frostsnap announcement on a port without \
+                                         Frostsnap's USB ids"
+                                    );
+                                    self.forget_device_on(port_name, message.from, device_changes);
+                                    return;
+                                }
                                 self.handle_announce(
                                     port_name,
                                     message.from,
-                                    firmware_digest,
+                                    SignerIdentity::Frostsnap(FirmwareVersion::new(
+                                        firmware_digest,
+                                    )),
                                     device_changes,
                                 );
                             }
@@ -566,13 +655,33 @@ impl UsbSerialManager {
                                     message: genuine,
                                 })
                             }
-                            DeviceSendBody::AnnounceSigner(_) => {
-                                // Not acked, so the signer stays out, as with an older app.
-                                event!(
-                                    Level::WARN,
-                                    from = message.from.to_string(),
-                                    "ignoring a third-party signer: not supported yet"
-                                );
+                            DeviceSendBody::AnnounceSigner(announcement) => {
+                                match announcement_rejection(&announcement) {
+                                    None => self.handle_announce(
+                                        port_name,
+                                        message.from,
+                                        SignerIdentity::ThirdParty(announcement),
+                                        device_changes,
+                                    ),
+                                    // Not acked, so the signer stays out and its own timeout
+                                    // tells its user to update the app. An announcement
+                                    // starts a new connection, so whatever this id had
+                                    // registered before goes.
+                                    Some(reason) => {
+                                        event!(
+                                            Level::WARN,
+                                            port = port_name,
+                                            from = message.from.to_string(),
+                                            reason,
+                                            "ignoring a signer announcement"
+                                        );
+                                        self.forget_device_on(
+                                            port_name,
+                                            message.from,
+                                            device_changes,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -590,7 +699,7 @@ impl UsbSerialManager {
         &mut self,
         port_name: &str,
         from: DeviceId,
-        firmware_digest: Sha256Digest,
+        identity: SignerIdentity,
         device_changes: &mut Vec<DeviceChange>,
     ) {
         // A device announces once per handshake, so this is a new connection even under a known
@@ -599,9 +708,13 @@ impl UsbSerialManager {
             from,
             DevicePort {
                 port: port_name.to_string(),
-                firmware_digest,
+                identity: identity.clone(),
+                given_name: None,
             },
         ) {
+            if let Some(port) = self.ready.get_mut(&old_port.port) {
+                port.unqueue_for(from);
+            }
             self.reverse_device_ports
                 .entry(old_port.port)
                 .or_default()
@@ -611,7 +724,7 @@ impl UsbSerialManager {
         }
         device_changes.push(DeviceChange::Connected {
             id: from,
-            firmware_digest,
+            identity,
             latest_firmware_digest: self.firmware_bin.map(|firmware_bin| firmware_bin.digest()),
         });
 
@@ -635,6 +748,27 @@ impl UsbSerialManager {
         );
     }
 
+    /// Drops `id`'s registration on `port`, as a disconnect of the port would. A registration on
+    /// another port is left alone: anything can claim an id.
+    fn forget_device_on(&mut self, port: &str, id: DeviceId, changes: &mut Vec<DeviceChange>) {
+        if self
+            .device_ports
+            .get(&id)
+            .is_none_or(|device_port| device_port.port != port)
+        {
+            return;
+        }
+        self.device_ports.remove(&id);
+        if let Some(ready) = self.ready.get_mut(port) {
+            ready.unqueue_for(id);
+        }
+        if let Some(ids) = self.reverse_device_ports.get_mut(port) {
+            ids.retain(|device_id| *device_id != id);
+        }
+        self.registered_devices.remove(&id);
+        changes.push(DeviceChange::Disconnected { id });
+    }
+
     pub fn registered_devices(&self) -> &BTreeSet<DeviceId> {
         &self.registered_devices
     }
@@ -655,11 +789,11 @@ impl UsbSerialManager {
         &self.reverse_device_ports
     }
 
-    /// The firmware digest the device has declared it has
-    pub fn firmware_digest_for_device(&self, device_id: DeviceId) -> Option<Sha256Digest> {
+    /// What the device announced itself as.
+    pub fn identity_for_device(&self, device_id: DeviceId) -> Option<SignerIdentity> {
         self.device_ports
             .get(&device_id)
-            .map(|device_port| device_port.firmware_digest)
+            .map(|device_port| device_port.identity.clone())
     }
 
     pub fn upgrade_bin(&self) -> Option<ValidatedFirmwareBin> {
@@ -845,7 +979,7 @@ impl UsbSender {
 pub enum DeviceChange {
     Connected {
         id: DeviceId,
-        firmware_digest: Sha256Digest,
+        identity: SignerIdentity,
         latest_firmware_digest: Option<Sha256Digest>,
     },
     NeedsName {
@@ -884,7 +1018,6 @@ pub enum AppMessageBody {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::firmware::FirmwareVersion;
     use crate::genuine_check::test::{self as genuine_test, TestDevice, FACTORY};
     use crate::genuine_check::GenuineCheck;
     use rand::{rngs::StdRng, SeedableRng};
@@ -981,10 +1114,10 @@ mod test {
             match change {
                 DeviceChange::Connected {
                     id,
-                    firmware_digest,
+                    identity: SignerIdentity::Frostsnap(firmware),
                     ..
                 } => {
-                    let mut next = check.connected(id, FirmwareVersion::new(firmware_digest), rng);
+                    let mut next = check.connected(id, firmware, rng);
                     while let (Some(request), Some(device)) = (next, device) {
                         next = check
                             .recv(id, device.answer(&request), &mut VecDeque::new(), rng)
@@ -1003,15 +1136,15 @@ mod test {
         let mut manager = UsbSerialManager::new(Box::new(NoPorts));
         let mut check = GenuineCheck::new(FACTORY.public_key());
         let mut rng = StdRng::seed_from_u64(0);
-        let digest = genuine_test::supported().digest;
+        let identity = SignerIdentity::Frostsnap(genuine_test::supported());
 
         let mut changes = vec![];
-        manager.handle_announce("port-1", device.id, digest, &mut changes);
+        manager.handle_announce("port-1", device.id, identity.clone(), &mut changes);
         apply(&mut check, changes, Some(&device), &mut rng);
         assert!(genuine_test::is_genuine(&check, device.id));
 
         let mut changes = vec![];
-        manager.handle_announce("port-2", device.id, digest, &mut changes);
+        manager.handle_announce("port-2", device.id, identity, &mut changes);
         assert!(matches!(
             changes.as_slice(),
             [

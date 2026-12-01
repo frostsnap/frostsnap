@@ -260,78 +260,79 @@ class _DeviceDetailsState extends State<DeviceDetails> {
       ),
     ];
 
+    Widget latestBadge() => Card.outlined(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4.0, horizontal: 8.0),
+        child: Text('Latest'),
+      ),
+    );
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         ...(isEmpty ? emptyRows : nonEmptyRows),
         ...authenticityRows,
-        CopyListTile(
-          data: device.firmware.digest.toString(),
-          contentPadding: EdgeInsets.symmetric(horizontal: 16),
-          leading: Icon(Icons.system_update_rounded),
-          title: Row(
-            children: [
-              Text('Firmware'),
-              SizedBox(width: 8),
-              Card.filled(
-                color: theme.colorScheme.primaryContainer.withAlpha(80),
-                margin: EdgeInsets.zero,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
+        if (device.firmware case final firmware?)
+          CopyListTile(
+            data: firmware.digest.toString(),
+            contentPadding: EdgeInsets.symmetric(horizontal: 16),
+            leading: Icon(Icons.system_update_rounded),
+            title: Row(
+              children: [
+                Text('Firmware'),
+                SizedBox(width: 8),
+                Card.filled(
+                  color: theme.colorScheme.primaryContainer.withAlpha(80),
+                  margin: EdgeInsets.zero,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Text(
+                      firmware.versionName(),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: theme.colorScheme.onPrimaryContainer,
+                      ),
+                    ),
                   ),
-                  child: Text(
-                    device.firmware.versionName(),
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: theme.colorScheme.onPrimaryContainer,
+                ),
+              ],
+            ),
+            subtitle: Text(
+              firmware.digest.toString(),
+              style: monospaceTextStyle,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: upgradeEligibility.when(
+              canUpgrade: () => TextButton.icon(
+                onPressed: () async => await widget.firmwareUpgrade(context),
+                label: Text('Upgrade'),
+              ),
+              upToDate: latestBadge,
+              notApplicable: latestBadge,
+              cannotUpgrade: (reason) => Tooltip(
+                message: reason,
+                child: Card.outlined(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 4.0,
+                      horizontal: 8.0,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.warning_rounded, size: 16),
+                        SizedBox(width: 4),
+                        Text('Incompatible'),
+                      ],
                     ),
                   ),
                 ),
               ),
-            ],
-          ),
-          subtitle: Text(
-            device.firmware.digest.toString(),
-            style: monospaceTextStyle,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: upgradeEligibility.when(
-            canUpgrade: () => TextButton.icon(
-              onPressed: () async => await widget.firmwareUpgrade(context),
-              label: Text('Upgrade'),
-            ),
-            upToDate: () => Card.outlined(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: 4.0,
-                  horizontal: 8.0,
-                ),
-                child: Text('Latest'),
-              ),
-            ),
-            cannotUpgrade: (reason) => Tooltip(
-              message: reason,
-              child: Card.outlined(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 4.0,
-                    horizontal: 8.0,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.warning_rounded, size: 16),
-                      SizedBox(width: 4),
-                      Text('Incompatible'),
-                    ],
-                  ),
-                ),
-              ),
             ),
           ),
-        ),
         ...advancedRows,
       ],
     );

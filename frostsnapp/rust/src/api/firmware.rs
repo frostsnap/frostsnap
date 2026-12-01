@@ -60,7 +60,11 @@ pub struct _FirmwareVersion {
 pub enum _FirmwareUpgradeEligibility {
     UpToDate,
     CanUpgrade,
-    CannotUpgrade { reason: String },
+    CannotUpgrade {
+        reason: String,
+    },
+    /// A third-party signer: never upgraded, and as good as up to date.
+    NotApplicable,
 }
 
 #[frb(external)]

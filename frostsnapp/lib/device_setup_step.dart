@@ -335,7 +335,8 @@ class AddDeviceRow extends StatelessWidget {
     }
 
     return switch (eligibility) {
-      FirmwareUpgradeEligibility_UpToDate() => DeviceArtCard(
+      FirmwareUpgradeEligibility_UpToDate() ||
+      FirmwareUpgradeEligibility_NotApplicable() => DeviceArtCard(
         focusable: false,
         art: art,
         main: nameEditor(context),

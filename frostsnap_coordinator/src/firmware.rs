@@ -73,7 +73,11 @@ impl FirmwareVersion {
 pub enum FirmwareUpgradeEligibility {
     UpToDate,
     CanUpgrade,
-    CannotUpgrade { reason: String },
+    CannotUpgrade {
+        reason: String,
+    },
+    /// A signer that doesn't run Frostsnap firmware. Never upgraded, and as good as up to date.
+    NotApplicable,
 }
 
 #[derive(Clone, Copy)]

@@ -1,6 +1,8 @@
 use frostsnap_comms::{
-    DeviceSupportedFeatures, Direction, Downstream, MagicBytes, ReceiveSerial, BINCODE_CONFIG,
+    Destination, DeviceSupportedFeatures, Direction, Downstream, MagicBytes, ReceiveSerial,
+    BINCODE_CONFIG,
 };
+use frostsnap_core::DeviceId;
 pub use serialport;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -45,6 +47,19 @@ pub struct PortDesc {
     pub pid: u16,
     /// The USB product string, where the platform reports it.
     pub product: Option<String>,
+}
+
+impl FramedSerialPort<Downstream> {
+    /// Takes `id` off every message still queued, dropping those that were for it alone. Used when
+    /// `id`'s connection ends: what was queued for it isn't for whatever announces under the id
+    /// next.
+    pub fn unqueue_for(&mut self, id: DeviceId) {
+        self.send_queue
+            .retain_mut(|message| match &mut message.target_destinations {
+                Destination::All => true,
+                Destination::Particular(ids) => !ids.remove(&id) || !ids.is_empty(),
+            });
+    }
 }
 
 pub struct FramedSerialPort<D: Direction = Downstream> {

@@ -20,6 +20,7 @@ use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
 use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
 use frostsnap_coordinator::persist::{Persist, Persisted, TakeStaged};
+use frostsnap_coordinator::signer_identity::SignerIdentity;
 use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::verify_address::{VerifyAddressProtocol, VerifyAddressProtocolState};
 use frostsnap_coordinator::wait_for_single_device::{
@@ -243,13 +244,13 @@ impl FfiCoordinator {
                         match change {
                             DeviceChange::Connected {
                                 id,
-                                firmware_digest,
+                                identity: SignerIdentity::Frostsnap(firmware),
                                 ..
                             } => {
                                 if let Some(g) = &mut genuine {
                                     if let Some(request) = g.MUTATE_NO_PERSIST().connected(
                                         id,
-                                        FirmwareVersion::new(firmware_digest),
+                                        firmware,
                                         &mut rand::thread_rng(),
                                     ) {
                                         usb_sender
@@ -257,6 +258,8 @@ impl FfiCoordinator {
                                     }
                                 }
                             }
+                            // A third-party signer can never be genuine, so it is never challenged.
+                            DeviceChange::Connected { .. } => {}
                             DeviceChange::Registered { id, .. } => {
                                 let pending = coordinator.pending_physical_consolidations(id);
                                 if !pending.is_empty() {
@@ -608,10 +611,11 @@ impl FfiCoordinator {
         let ui_protocol = {
             let device_list = self.device_list.lock().unwrap();
 
+            // Only Frostsnap devices have firmware to upgrade.
             let devices: HashMap<DeviceId, FirmwareVersion> = device_list
                 .devices()
                 .into_iter()
-                .map(|device| (device.id, device.firmware))
+                .filter_map(|device| Some((device.id, device.firmware?)))
                 .collect();
 
             let need_upgrade = device_list
@@ -1169,14 +1173,14 @@ impl FfiCoordinator {
         encryption_key: SymmetricKey,
         sink: impl Sink<CheckBackupState>,
     ) -> Result<()> {
-        let firmware = self
+        let features = self
             .device_list
             .lock()
             .unwrap()
             .devices()
             .into_iter()
             .find(|d| d.id == device_id)
-            .map(|d| d.firmware)
+            .map(|d| d.features())
             .ok_or_else(|| anyhow!("device not connected"))?;
 
         let proto = CheckBackupProtocol::new(
@@ -1185,7 +1189,7 @@ impl FfiCoordinator {
             access_structure_ref,
             share_index,
             encryption_key,
-            firmware,
+            features,
             sink,
         )?;
         self.start_protocol(proto);

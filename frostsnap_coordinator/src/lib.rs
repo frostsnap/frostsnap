@@ -9,6 +9,7 @@ pub mod genuine_check;
 pub mod keygen;
 pub mod nonce_replenish;
 mod serial_port;
+pub mod signer_identity;
 pub mod signing;
 mod ui_protocol;
 mod usb_serial_manager;

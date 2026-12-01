@@ -92,24 +92,15 @@ impl DeviceList {
         match change {
             DeviceChange::Connected {
                 id,
-                firmware_digest,
+                identity,
                 latest_firmware_digest,
             } => {
                 use frostsnap_coordinator::FirmwareVersion;
 
-                let firmware = FirmwareVersion::new(firmware_digest);
+                let latest_firmware = latest_firmware_digest.map(FirmwareVersion::new);
                 self.connected.insert(
                     id,
-                    api::ConnectedDevice {
-                        genuine: api::GenuineStatus::Unverified {
-                            firmware_supports_check: firmware.features().genuine_check,
-                        },
-                        firmware,
-                        latest_firmware: latest_firmware_digest.map(FirmwareVersion::new),
-                        name: None,
-                        id,
-                        recovery_mode: api::RecoveryMode::Off,
-                    },
+                    api::ConnectedDevice::connected(id, identity, latest_firmware),
                 );
                 self.unlisted_changed = true;
             }
@@ -238,8 +229,24 @@ mod test {
     use super::*;
     use frostsnap_coordinator::frostsnap_comms::{
         genuine_certificate::{CaseColor, CertificateBody, DsPublicKeyDer},
+        signer_protocol::{SignerAnnouncement, SignerProtocolVersion, SIGNER_PROTOCOL_V1},
         Sha256Digest,
     };
+    use frostsnap_coordinator::signer_identity::SignerIdentity;
+    use frostsnap_coordinator::{FirmwareUpgradeEligibility, FirmwareVersion};
+
+    fn frostsnap() -> SignerIdentity {
+        SignerIdentity::Frostsnap(FirmwareVersion::new(Sha256Digest([0xab; 32])))
+    }
+
+    fn acme(protocol: SignerProtocolVersion) -> SignerAnnouncement {
+        SignerAnnouncement {
+            protocol,
+            maker: "Acme".into(),
+            model: "S1".into(),
+            software_version: "0.1.0".into(),
+        }
+    }
 
     const A: DeviceId = DeviceId([2; 33]);
 
@@ -258,7 +265,7 @@ mod test {
     fn connect(list: &mut DeviceList, name: &str) {
         list.consume_manager_event(DeviceChange::Connected {
             id: A,
-            firmware_digest: Sha256Digest([0xab; 32]),
+            identity: frostsnap(),
             latest_firmware_digest: None,
         });
         list.consume_manager_event(DeviceChange::Registered {
@@ -326,7 +333,7 @@ mod test {
         let mut list = DeviceList::default();
         list.consume_manager_event(DeviceChange::Connected {
             id: A,
-            firmware_digest: Sha256Digest([0xab; 32]),
+            identity: frostsnap(),
             latest_firmware_digest: None,
         });
         assert!(list.update_ready());
@@ -359,5 +366,67 @@ mod test {
         list.set_genuine(A, genuine());
         connect(&mut list, "A");
         assert_eq!(changes(&list.take_update()), vec![row("Added", "A", false)]);
+    }
+
+    /// Connects `identity` under `A` to an app that carries firmware, and names it if `name`.
+    fn signer(identity: SignerIdentity, name: Option<&str>) -> api::ConnectedDevice {
+        let mut list = DeviceList::default();
+        list.consume_manager_event(DeviceChange::Connected {
+            id: A,
+            identity,
+            latest_firmware_digest: Some(Sha256Digest([0xcd; 32])),
+        });
+        if let Some(name) = name {
+            list.consume_manager_event(DeviceChange::Registered {
+                id: A,
+                name: name.to_string(),
+            });
+        }
+        list.state().get_connected(A).unwrap()
+    }
+
+    #[test]
+    fn a_third_party_signer_is_ready_once_named() {
+        let identity = SignerIdentity::ThirdParty(acme(SIGNER_PROTOCOL_V1));
+        let unnamed = signer(identity.clone(), None);
+        assert!(!unnamed.ready());
+
+        let device = signer(identity, Some("Bob"));
+        assert_eq!(device.firmware, None);
+        assert_eq!(device.third_party, Some(acme(SIGNER_PROTOCOL_V1)));
+        assert_eq!(
+            device.firmware_upgrade_eligibility(),
+            FirmwareUpgradeEligibility::NotApplicable
+        );
+        assert!(!device.needs_firmware_upgrade());
+        assert!(device.firmware_is_up_to_date());
+        assert!(device.ready());
+    }
+
+    #[test]
+    fn a_third_party_signer_needs_no_firmware_in_the_app() {
+        let mut list = DeviceList::default();
+        list.consume_manager_event(DeviceChange::Connected {
+            id: A,
+            identity: SignerIdentity::ThirdParty(acme(SIGNER_PROTOCOL_V1)),
+            latest_firmware_digest: None,
+        });
+        list.consume_manager_event(DeviceChange::Registered {
+            id: A,
+            name: "Bob".to_string(),
+        });
+        assert!(list.state().get_device(A).unwrap().ready());
+    }
+
+    #[test]
+    fn a_frostsnap_device_keeps_its_firmware_and_upgrades() {
+        let device = signer(frostsnap(), Some("Alice"));
+        assert_eq!(device.third_party, None);
+        assert_eq!(
+            device.firmware,
+            Some(FirmwareVersion::new(Sha256Digest([0xab; 32])))
+        );
+        assert!(device.needs_firmware_upgrade());
+        assert!(!device.ready());
     }
 }
