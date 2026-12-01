@@ -523,7 +523,14 @@ impl<'a> DeviceLoop<'a> {
             }
         }
 
-        self.ui_events.extend(self.ui.poll());
+        match self.ui.poll() {
+            // Latch a confirmed erase the moment the UI reports it. The rest of this iteration can
+            // run a `Cancel`, which clears `ui_events`, and the user's confirmation must outlive it.
+            Some(UiEvent::EraseDataConfirm) => {
+                self.erase_state = Some(erase::Erase::new(&self.full_nvs));
+            }
+            ui_event => self.ui_events.extend(ui_event),
+        }
 
         if let AttestPoll::Done(outcome) = self.crypto.poll() {
             self.send_factory_attestation(outcome);
@@ -829,9 +836,8 @@ impl<'a> DeviceLoop<'a> {
                     );
                     self.ui.go_to_default();
                 }
-                UiEvent::EraseDataConfirm => {
-                    self.erase_state = Some(erase::Erase::new(&self.full_nvs));
-                }
+                // Latched where the UI is polled, so it never reaches this queue.
+                UiEvent::EraseDataConfirm => {}
             }
         }
 
