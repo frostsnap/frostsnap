@@ -26,7 +26,7 @@ use frostsnap_nostr::recovery::{
     RecoveryChannelMetadata, RecoveryLobbyMessage, SharePost, KIND_FROSTSNAP_RECOVERY_LOBBY,
 };
 use frostsnap_nostr::{EventId, PublicKey};
-use nostr_sdk::{EventBuilder, Keys, Kind};
+use nostr_sdk::{Keys, Kind};
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use sha2::Sha256;
 
@@ -90,7 +90,7 @@ impl VectorChecker {
         );
     }
 
-    fn check_inner_event<T>(&mut self, name: &str, kind: Kind, value: &T, expected_hex: &str)
+    async fn check_inner_event<T>(&mut self, name: &str, kind: Kind, value: &T, expected_hex: &str)
     where
         T: bincode::Encode + bincode::Decode<()>,
     {
@@ -104,15 +104,14 @@ impl VectorChecker {
         let expected_bytes = hex::decode(expected_hex).unwrap();
         let expected_b64 = BASE64.encode(&expected_bytes);
         let keys = Keys::generate();
-        let event = EventBuilder::new(kind, expected_b64.clone())
-            .build(keys.public_key())
-            .sign_with_keys(&keys)
-            .unwrap();
-        let decoded: T = decode_bincode(&event).unwrap();
+        let draft = ChannelMessageDraft::app(kind, value, vec![]).unwrap();
+        let prepared = draft.prepare(&keys).await.unwrap();
+        assert_eq!(prepared.kind, kind);
+        assert_eq!(prepared.content, expected_b64);
+
+        let decoded: T = decode_bincode(&prepared).unwrap();
         let reencoded = bincode::encode_to_vec(&decoded, WIRE_BINCODE_CONFIG).unwrap();
         assert_eq!(BASE64.encode(reencoded), expected_b64);
-
-        let _draft = ChannelMessageDraft::app(kind, value, vec![]).unwrap();
     }
 
     fn finish(self) {
@@ -125,7 +124,7 @@ impl VectorChecker {
 }
 
 #[test]
-fn public_key_and_event_id_wire_vectors() {
+fn public_key_and_event_id_wire_encodings_are_pinned() {
     let mut checker = VectorChecker::default();
     let pubkey = PublicKey([0x11; 32]);
     checker.check_bincode(
@@ -154,7 +153,7 @@ fn public_key_and_event_id_wire_vectors() {
 }
 
 #[test]
-fn channel_init_data_and_participant_shares_wire_vectors() {
+fn channel_init_data_and_participant_shares_wire_encodings_are_pinned() {
     let mut checker = VectorChecker::default();
     let participants = vec![
         ParticipantShares {
@@ -193,8 +192,8 @@ fn channel_init_data_and_participant_shares_wire_vectors() {
     assert_eq!(decoded.participants, init_data.participants);
 }
 
-#[test]
-fn keygen_lobby_wire_vectors() {
+#[tokio::test]
+async fn keygen_lobby_wire_encodings_are_pinned() {
     let mut checker = VectorChecker::default();
     let meta_test = LobbyChannelMetadata {
         key_name: "test-wallet".to_string(),
@@ -211,10 +210,11 @@ fn keygen_lobby_wire_vectors() {
         key_name: "nostr-key".to_string(),
         purpose: KeyPurpose::Nostr,
     };
+    let expected_meta_nostr_hex = "096e6f7374722d6b657902";
     checker.check_bincode(
         "LobbyChannelMetadata(Nostr)",
         &meta_nostr,
-        "096e6f7374722d6b657902",
+        expected_meta_nostr_hex,
     );
 
     checker.check_bincode("DeviceKind::Frostsnap", &DeviceKind::Frostsnap, "00");
@@ -254,59 +254,76 @@ fn keygen_lobby_wire_vectors() {
         "04040404040404040404040404040404040404040404040404040404040404040404deadbeef",
     );
 
-    checker.check_inner_event(
-        "KeygenLobbyMessage::Presence",
-        KIND_FROSTSNAP_KEYGEN_LOBBY,
-        &KeygenLobbyMessage::Presence,
-        "00",
-    );
-    checker.check_inner_event(
-        "KeygenLobbyMessage::Register",
-        KIND_FROSTSNAP_KEYGEN_LOBBY,
-        &KeygenLobbyMessage::Register { devices },
-        "010202020202020202020202020202020202020202020202020202020202020202020205616c70686100030303030303030303030303030303030303030303030303030303030303030303046265746101",
-    );
-    checker.check_inner_event(
-        "KeygenLobbyMessage::StartKeygen",
-        KIND_FROSTSNAP_KEYGEN_LOBBY,
-        &KeygenLobbyMessage::StartKeygen {
-            invites,
-            threshold: 2,
-        },
-        "020204040404040404040404040404040404040404040404040404040404040404040404deadbeef05050505050505050505050505050505050505050505050505050505050505050502cafe02",
-    );
-    checker.check_inner_event(
-        "KeygenLobbyMessage::Leave",
-        KIND_FROSTSNAP_KEYGEN_LOBBY,
-        &KeygenLobbyMessage::Leave,
-        "03",
-    );
-    checker.check_inner_event(
-        "KeygenLobbyMessage::CancelLobby",
-        KIND_FROSTSNAP_KEYGEN_LOBBY,
-        &KeygenLobbyMessage::CancelLobby,
-        "04",
-    );
-    checker.check_inner_event(
-        "KeygenLobbyMessage::AckKeygen",
-        KIND_FROSTSNAP_KEYGEN_LOBBY,
-        &KeygenLobbyMessage::AckKeygen,
-        "05",
-    );
+    checker
+        .check_inner_event(
+            "KeygenLobbyMessage::Presence",
+            KIND_FROSTSNAP_KEYGEN_LOBBY,
+            &KeygenLobbyMessage::Presence,
+            "00",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "KeygenLobbyMessage::Register",
+            KIND_FROSTSNAP_KEYGEN_LOBBY,
+            &KeygenLobbyMessage::Register { devices },
+            "010202020202020202020202020202020202020202020202020202020202020202020205616c70686100030303030303030303030303030303030303030303030303030303030303030303046265746101",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "KeygenLobbyMessage::StartKeygen",
+            KIND_FROSTSNAP_KEYGEN_LOBBY,
+            &KeygenLobbyMessage::StartKeygen {
+                invites,
+                threshold: 2,
+            },
+            "020204040404040404040404040404040404040404040404040404040404040404040404deadbeef05050505050505050505050505050505050505050505050505050505050505050502cafe02",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "KeygenLobbyMessage::Leave",
+            KIND_FROSTSNAP_KEYGEN_LOBBY,
+            &KeygenLobbyMessage::Leave,
+            "03",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "KeygenLobbyMessage::CancelLobby",
+            KIND_FROSTSNAP_KEYGEN_LOBBY,
+            &KeygenLobbyMessage::CancelLobby,
+            "04",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "KeygenLobbyMessage::AckKeygen",
+            KIND_FROSTSNAP_KEYGEN_LOBBY,
+            &KeygenLobbyMessage::AckKeygen,
+            "05",
+        )
+        .await;
     checker.finish();
 
-    let encoded_meta_test = meta_test.encode_content().unwrap();
-    assert_eq!(
-        hex::encode(BASE64.decode(&encoded_meta_test).unwrap()),
-        expected_meta_test_hex
-    );
-    let decoded_meta_test = LobbyChannelMetadata::decode_content(&encoded_meta_test).unwrap();
-    assert_eq!(decoded_meta_test.key_name, meta_test.key_name);
-    assert_eq!(decoded_meta_test.purpose, meta_test.purpose);
+    for (meta, expected_hex) in [
+        (&meta_test, expected_meta_test_hex),
+        (&meta_nostr, expected_meta_nostr_hex),
+    ] {
+        let encoded_meta = meta.encode_content().unwrap();
+        assert_eq!(
+            hex::encode(BASE64.decode(&encoded_meta).unwrap()),
+            expected_hex
+        );
+        let decoded_meta = LobbyChannelMetadata::decode_content(&encoded_meta).unwrap();
+        assert_eq!(decoded_meta.key_name, meta.key_name);
+        assert_eq!(decoded_meta.purpose, meta.purpose);
+    }
 }
 
-#[test]
-fn keygen_protocol_wire_vectors() {
+#[tokio::test]
+async fn keygen_protocol_wire_encodings_are_pinned() {
     let mut checker = VectorChecker::default();
     let mut rng = ChaCha20Rng::from_seed([0xA5; 32]);
     let schnorr = frostsnap_core::schnorr_fun::new_with_deterministic_nonces::<Sha256>();
@@ -367,29 +384,35 @@ fn keygen_protocol_wire_vectors() {
         payload: RemoteKeygenPayload::Ack(SessionHash([0xCC; 32])),
     };
 
-    checker.check_inner_event(
-        "KeygenProtocolMessage(Input)",
-        KIND_FROSTSNAP_KEYGEN_PROTOCOL,
-        &input_msg,
-        "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb000102acb26e3731c3d2c76393fc4c0c91465c34481c9d2d30eaaffaedaba4641d31af4097f152c5b1b566f919c02b4ed2a77243475b73234cc2530032803eaf96122ca990a2f1059731de5ba74043c3a35293ee5d16ebae6e44b3ba210037800868910140c449bcf70b2061d7257113059450cbd8d7fc363aa1e0b36846ecebf3b52c0202f8ed6924dd0500fff550b1c09834fbdea549e01dda23e4ed8ed59d26824eef24",
-    );
-    checker.check_inner_event(
-        "KeygenProtocolMessage(Certification)",
-        KIND_FROSTSNAP_KEYGEN_PROTOCOL,
-        &cert_msg,
-        "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb0102b0aa8b1fd95b6d2297a15c93ced6931b0892928a217e8ef8ec403d338fcb319bc558e1914a2a362e7c1c46980c369866312e0726426fce2ac6faae28346fef82a0d84a45917f0ccadd16a15c29da05f0ed90529897c670f56cc45988b3cee7c2",
-    );
-    checker.check_inner_event(
-        "KeygenProtocolMessage(Ack)",
-        KIND_FROSTSNAP_KEYGEN_PROTOCOL,
-        &ack_msg,
-        "03421f5fc9a21065445c96fdb91c0c1e2f2431741c72713b4b99ddcb316f31e9fc02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-    );
+    checker
+        .check_inner_event(
+            "KeygenProtocolMessage(Input)",
+            KIND_FROSTSNAP_KEYGEN_PROTOCOL,
+            &input_msg,
+            "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb000102acb26e3731c3d2c76393fc4c0c91465c34481c9d2d30eaaffaedaba4641d31af4097f152c5b1b566f919c02b4ed2a77243475b73234cc2530032803eaf96122ca990a2f1059731de5ba74043c3a35293ee5d16ebae6e44b3ba210037800868910140c449bcf70b2061d7257113059450cbd8d7fc363aa1e0b36846ecebf3b52c0202f8ed6924dd0500fff550b1c09834fbdea549e01dda23e4ed8ed59d26824eef24",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "KeygenProtocolMessage(Certification)",
+            KIND_FROSTSNAP_KEYGEN_PROTOCOL,
+            &cert_msg,
+            "03774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb0102b0aa8b1fd95b6d2297a15c93ced6931b0892928a217e8ef8ec403d338fcb319bc558e1914a2a362e7c1c46980c369866312e0726426fce2ac6faae28346fef82a0d84a45917f0ccadd16a15c29da05f0ed90529897c670f56cc45988b3cee7c2",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "KeygenProtocolMessage(Ack)",
+            KIND_FROSTSNAP_KEYGEN_PROTOCOL,
+            &ack_msg,
+            "03421f5fc9a21065445c96fdb91c0c1e2f2431741c72713b4b99ddcb316f31e9fc02cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        )
+        .await;
     checker.finish();
 }
 
-#[test]
-fn recovery_lobby_wire_vectors() {
+#[tokio::test]
+async fn recovery_lobby_wire_encodings_are_pinned() {
     let mut checker = VectorChecker::default();
     let meta_none = RecoveryChannelMetadata {
         key_name: "recover-me".to_string(),
@@ -408,10 +431,11 @@ fn recovery_lobby_wire_vectors() {
         purpose: KeyPurpose::Bitcoin(bitcoin::Network::Signet),
         threshold_hint: Some(2),
     };
+    let expected_meta_some_hex = "057661756c7401030102";
     checker.check_bincode(
         "RecoveryChannelMetadata(Some)",
         &meta_some,
-        "057661756c7401030102",
+        expected_meta_some_hex,
     );
 
     let share_post = SharePost {
@@ -430,53 +454,68 @@ fn recovery_lobby_wire_vectors() {
         "0606060606060606060606060606060606060606060606060606060606060606060a6261636b75702d6f6e6500000000000000000000000000000000000000000000000000000000000000000102fe8d1eb1bcb3432b1db5833ff5f2226d9cb5e65cee430558c18ed3a3c86ce1af01",
     );
 
-    checker.check_inner_event(
-        "RecoveryLobbyMessage::Presence",
-        KIND_FROSTSNAP_RECOVERY_LOBBY,
-        &RecoveryLobbyMessage::Presence,
-        "00",
-    );
-    checker.check_inner_event(
-        "RecoveryLobbyMessage::Share",
-        KIND_FROSTSNAP_RECOVERY_LOBBY,
-        &RecoveryLobbyMessage::Share(share_post),
-        "010606060606060606060606060606060606060606060606060606060606060606060a6261636b75702d6f6e6500000000000000000000000000000000000000000000000000000000000000000102fe8d1eb1bcb3432b1db5833ff5f2226d9cb5e65cee430558c18ed3a3c86ce1af01",
-    );
-    checker.check_inner_event(
-        "RecoveryLobbyMessage::Finish",
-        KIND_FROSTSNAP_RECOVERY_LOBBY,
-        &RecoveryLobbyMessage::Finish {
-            share_refs: vec![EventId([0x31; 32]), EventId([0x32; 32])],
-        },
-        "020231313131313131313131313131313131313131313131313131313131313131313232323232323232323232323232323232323232323232323232323232323232",
-    );
-    checker.check_inner_event(
-        "RecoveryLobbyMessage::Leave",
-        KIND_FROSTSNAP_RECOVERY_LOBBY,
-        &RecoveryLobbyMessage::Leave,
-        "03",
-    );
-    checker.check_inner_event(
-        "RecoveryLobbyMessage::CancelLobby",
-        KIND_FROSTSNAP_RECOVERY_LOBBY,
-        &RecoveryLobbyMessage::CancelLobby,
-        "04",
-    );
+    checker
+        .check_inner_event(
+            "RecoveryLobbyMessage::Presence",
+            KIND_FROSTSNAP_RECOVERY_LOBBY,
+            &RecoveryLobbyMessage::Presence,
+            "00",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "RecoveryLobbyMessage::Share",
+            KIND_FROSTSNAP_RECOVERY_LOBBY,
+            &RecoveryLobbyMessage::Share(share_post),
+            "010606060606060606060606060606060606060606060606060606060606060606060a6261636b75702d6f6e6500000000000000000000000000000000000000000000000000000000000000000102fe8d1eb1bcb3432b1db5833ff5f2226d9cb5e65cee430558c18ed3a3c86ce1af01",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "RecoveryLobbyMessage::Finish",
+            KIND_FROSTSNAP_RECOVERY_LOBBY,
+            &RecoveryLobbyMessage::Finish {
+                share_refs: vec![EventId([0x31; 32]), EventId([0x32; 32])],
+            },
+            "020231313131313131313131313131313131313131313131313131313131313131313232323232323232323232323232323232323232323232323232323232323232",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "RecoveryLobbyMessage::Leave",
+            KIND_FROSTSNAP_RECOVERY_LOBBY,
+            &RecoveryLobbyMessage::Leave,
+            "03",
+        )
+        .await;
+    checker
+        .check_inner_event(
+            "RecoveryLobbyMessage::CancelLobby",
+            KIND_FROSTSNAP_RECOVERY_LOBBY,
+            &RecoveryLobbyMessage::CancelLobby,
+            "04",
+        )
+        .await;
     checker.finish();
 
-    let encoded_meta_none = meta_none.encode_content().unwrap();
-    assert_eq!(
-        hex::encode(BASE64.decode(&encoded_meta_none).unwrap()),
-        expected_meta_none_hex
-    );
-    let decoded_meta_none = RecoveryChannelMetadata::decode_content(&encoded_meta_none).unwrap();
-    assert_eq!(decoded_meta_none.key_name, meta_none.key_name);
-    assert_eq!(decoded_meta_none.purpose, meta_none.purpose);
-    assert_eq!(decoded_meta_none.threshold_hint, None);
+    for (meta, expected_hex) in [
+        (&meta_none, expected_meta_none_hex),
+        (&meta_some, expected_meta_some_hex),
+    ] {
+        let encoded_meta = meta.encode_content().unwrap();
+        assert_eq!(
+            hex::encode(BASE64.decode(&encoded_meta).unwrap()),
+            expected_hex
+        );
+        let decoded_meta = RecoveryChannelMetadata::decode_content(&encoded_meta).unwrap();
+        assert_eq!(decoded_meta.key_name, meta.key_name);
+        assert_eq!(decoded_meta.purpose, meta.purpose);
+        assert_eq!(decoded_meta.threshold_hint, meta.threshold_hint);
+    }
 }
 
 #[test]
-fn nostr_profile_json_wire_vectors() {
+fn nostr_profile_json_wire_encodings_are_pinned() {
     let minimal = NostrProfile {
         name: Some("alice".to_string()),
         ..Default::default()

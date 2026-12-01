@@ -370,7 +370,7 @@ mod tests {
     /// string with an empty string, run `cargo test -p frostsnap_nostr --lib signing::events::tests`,
     /// and copy the `actual` line from the assertion failure output back into this test.
     #[test]
-    fn signing_wire_vectors() {
+    fn signing_message_and_receive_address_wire_encodings_are_pinned() {
         let mut failures = Vec::new();
 
         check_wire_vector(
