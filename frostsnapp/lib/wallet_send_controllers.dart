@@ -234,9 +234,10 @@ class AmountInputController with ChangeNotifier {
   /// stale and the owner's copy may now hold something else.
   void reportAmount() => onAmountChanged(error == null ? _amount : null);
 
-  // Error that can be set externally.
+  // Error that can be set externally, and cleared with `null`. Any edit clears
+  // it too, before `onAmountChanged` runs, so that callback can set it again.
   String? _customError;
-  set customError(String value) {
+  set customError(String? value) {
     if (value == _customError) return;
     _customError = value;
     notifyListeners();
@@ -308,14 +309,14 @@ class AmountInputController with ChangeNotifier {
       };
     }
 
+    var isChanged = newError != _textError || _customError != null;
     // The field keeps the last good amount through a parse error, so a unit
     // switch can still show it, but the owner hears "no amount".
     _amount = newAmount;
-    onAmountChanged(newError == null ? newAmount : null);
-
-    var isChanged = newError != _textError;
     _textError = newError;
     _customError = null;
+    // Last, so the callback sees this edit's state and may set customError.
+    onAmountChanged(newError == null ? newAmount : null);
     if (isChanged) notifyListeners();
   }
 }
