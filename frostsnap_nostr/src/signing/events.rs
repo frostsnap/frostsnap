@@ -99,6 +99,8 @@ pub enum ChannelEvent {
     /// mapping from the creation event. Emitted when the creation event
     /// is received (either fetched from relay or just published).
     ChannelState {
+        /// The inner id of the accepted creation event, which a wallet invite link pins.
+        creation_event_id: EventId,
         participants: Vec<ChannelParticipant>,
     },
 }

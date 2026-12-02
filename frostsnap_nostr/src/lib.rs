@@ -8,6 +8,7 @@ pub mod signing;
 
 pub use channel::{
     ChannelInitData, ChannelKeys, ChannelSecret, InviteLinkError, LobbyInvite, ParticipantShares,
+    WalletInvite,
 };
 pub use channel_runner::{ChannelRunner, GroupMember, NostrProfile};
 pub use identity::{NostrIdentity, Nsec};

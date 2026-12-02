@@ -38,12 +38,9 @@ impl ChannelSecret {
         secret.copy_from_slice(&hash[..16]);
         ChannelSecret(secret)
     }
-
-    pub fn invite_link(&self) -> String {
-        format!("frostsnap://channel/{}", hex::encode(self.0))
-    }
 }
 
+const CHANNEL_LINK_PREFIX: &str = "frostsnap://channel/";
 const KEYGEN_LINK_PREFIX: &str = "frostsnap://keygen/";
 const RECOVERY_LINK_PREFIX: &str = "frostsnap://recovery/";
 
@@ -253,9 +250,10 @@ impl ChannelInitData {
         }
     }
 
-    /// Build the inner channel creation event for this init payload.
-    /// This uses an ephemeral key because channel init doesn't need author
-    /// attribution; the channel runner wraps and encrypts it.
+    /// Builds the inner creation event for this init payload, signed by a throwaway key. No
+    /// author vouches for it, so members check it against the owners they saved, and an
+    /// invitee accepts only the event whose id its [`WalletInvite`] link pins. The channel
+    /// runner wraps and encrypts it.
     pub fn to_channel_creation_event(&self) -> Result<Event> {
         let encoded = bincode::encode_to_vec(self, crate::channel_runner::BINCODE_CONFIG)?;
         let content = BASE64.encode(&encoded);
@@ -269,10 +267,32 @@ impl ChannelInitData {
     }
 }
 
-/// Parse a `frostsnap://channel/<channel_secret_hex>` link into a ChannelSecret.
-/// Used for post-keygen wallet channel invites.
-pub fn parse_frostsnap_link(url: &str) -> Result<ChannelSecret, String> {
-    parse_with_prefix(url, "frostsnap://channel/")
+/// An invite to a wallet's signing channel. The link pins the inner id of the creation event
+/// that the inviter's client accepted, so an invitee accepts only that event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalletInvite {
+    pub secret: ChannelSecret,
+    pub creation_event_id: crate::EventId,
+}
+
+impl WalletInvite {
+    /// `frostsnap://channel/<secret hex>/<creation event id hex>`.
+    pub fn link(&self) -> String {
+        format!(
+            "{CHANNEL_LINK_PREFIX}{}/{}",
+            hex::encode(self.secret.0),
+            hex::encode(self.creation_event_id.0)
+        )
+    }
+}
+
+/// Parses a `frostsnap://channel/<secret hex>/<creation event id hex>` link.
+pub fn parse_frostsnap_link(url: &str) -> Result<WalletInvite, InviteLinkError> {
+    let (secret, creation_event_id) = parse_two_segments(url, CHANNEL_LINK_PREFIX)?;
+    Ok(WalletInvite {
+        secret,
+        creation_event_id: crate::EventId(creation_event_id),
+    })
 }
 
 /// Parses a `frostsnap://keygen/<secret hex>/<host pubkey hex>` link.
@@ -319,22 +339,6 @@ fn decode_fixed<const N: usize>(hex_str: &str) -> Result<[u8; N], InviteLinkErro
     bytes.try_into().map_err(|_| InviteLinkError::BadLength)
 }
 
-fn parse_with_prefix(url: &str, prefix: &str) -> Result<ChannelSecret, String> {
-    let hex_str = url
-        .strip_prefix(prefix)
-        .ok_or_else(|| format!("invalid frostsnap link: expected {prefix}<secret_hex>"))?;
-    let bytes = hex::decode(hex_str).map_err(|e| format!("invalid hex in frostsnap link: {e}"))?;
-    if bytes.len() != 16 {
-        return Err(format!(
-            "invalid channel secret length: expected 16 bytes, got {}",
-            bytes.len()
-        ));
-    }
-    let mut arr = [0u8; 16];
-    arr.copy_from_slice(&bytes);
-    Ok(ChannelSecret(arr))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,10 +359,39 @@ mod tests {
     #[test]
     fn channel_secret_roundtrip_via_link() {
         let as_id = AccessStructureId([0x42; 32]);
-        let secret = ChannelSecret::from_access_structure_id(&as_id);
-        let link = secret.invite_link();
-        let parsed = parse_frostsnap_link(&link).unwrap();
-        assert_eq!(secret.0, parsed.0);
+        let invite = WalletInvite {
+            secret: ChannelSecret::from_access_structure_id(&as_id),
+            creation_event_id: crate::EventId([0x31; 32]),
+        };
+        assert_eq!(parse_frostsnap_link(&invite.link()).unwrap(), invite);
+    }
+
+    #[test]
+    fn wallet_link_round_trips_the_creation_event_id() {
+        let invite = WalletInvite {
+            secret: ChannelSecret([0x5c; 16]),
+            creation_event_id: crate::EventId([0x31; 32]),
+        };
+        let link = invite.link();
+        assert_eq!(
+            link,
+            format!(
+                "frostsnap://channel/{}/{}",
+                "5c".repeat(16),
+                "31".repeat(32)
+            )
+        );
+        assert_eq!(link.len(), 117);
+        assert_eq!(parse_frostsnap_link(&link).unwrap(), invite);
+        let secret_only = format!("frostsnap://channel/{}", "5c".repeat(16));
+        assert_eq!(
+            parse_frostsnap_link(&secret_only),
+            Err(InviteLinkError::Legacy)
+        );
+        assert_eq!(
+            parse_frostsnap_link(&invite.link().replace("channel", "keygen")),
+            Err(InviteLinkError::WrongPrefix)
+        );
     }
 
     /// The x-only key of 1·G.

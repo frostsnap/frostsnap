@@ -47,21 +47,10 @@ pub const DEFAULT_SETTLING_WINDOW: Duration = Duration::from_millis(4000);
 
 /// The participants of a signing channel's creation event, when its init data belongs to
 /// `key_context`. The access structure id commits to the root key, so a creation event for
-/// another key, or with a share index past 32 bits, gives nothing.
+/// another key, with a share index past 32 bits, or naming a share index or a pubkey twice,
+/// gives nothing.
 fn init_participants(event: &Event, key_context: &KeyContext) -> Option<Vec<ChannelParticipant>> {
-    let init_data = match decode_bincode::<crate::ChannelInitData>(event) {
-        Ok(init_data) => init_data,
-        Err(e) => {
-            tracing::warn!(event_id = %event.id, error = %e, "failed to decode channel init data");
-            return None;
-        }
-    };
-    if init_data.access_structure_id() != key_context.access_structure_id()
-        || init_data.purpose != key_context.purpose
-    {
-        tracing::warn!(event_id = %event.id, "channel init data belongs to another key");
-        return None;
-    }
+    let init_data = valid_init_data(event, key_context)?;
     match init_data
         .participants
         .iter()
@@ -76,13 +65,91 @@ fn init_participants(event: &Event, key_context: &KeyContext) -> Option<Vec<Chan
     }
 }
 
+/// Whether a creation event agrees with the share owners this member saved. The event must
+/// pass [`init_participants`] and give every saved share index to the same pubkey. It may name
+/// shares the saved list lacks.
+fn owners_agree(
+    event: &Event,
+    key_context: &KeyContext,
+    owners: &[crate::channel::ParticipantShares],
+) -> bool {
+    let Some(participants) = init_participants(event, key_context) else {
+        return false;
+    };
+    let assigned: std::collections::HashMap<u32, crate::PublicKey> = participants
+        .iter()
+        .flat_map(|p| p.share_indices.iter().map(move |index| (*index, p.pubkey)))
+        .collect();
+    let agrees = owners.iter().all(|owner| {
+        owner.share_indices.iter().all(|index| {
+            u32::try_from(*index)
+                .ok()
+                .and_then(|index| assigned.get(&index))
+                == Some(&owner.pubkey)
+        })
+    });
+    if !agrees {
+        tracing::warn!(event_id = %event.id, "creation event gives a saved share to someone else");
+    }
+    agrees
+}
+
+/// Who owns which share, in an order that doesn't depend on how a list was written.
+fn roster(
+    participants: &[crate::channel::ParticipantShares],
+) -> std::collections::BTreeMap<frostsnap_core::schnorr_fun::frost::ShareIndex, crate::PublicKey> {
+    participants
+        .iter()
+        .flat_map(|p| p.share_indices.iter().map(move |index| (*index, p.pubkey)))
+        .collect()
+}
+
+/// The init data of a creation event for `key_context` that names each share index and each
+/// pubkey once.
+fn valid_init_data(event: &Event, key_context: &KeyContext) -> Option<crate::ChannelInitData> {
+    let init_data = match decode_bincode::<crate::ChannelInitData>(event) {
+        Ok(init_data) => init_data,
+        Err(e) => {
+            tracing::warn!(event_id = %event.id, error = %e, "failed to decode channel init data");
+            return None;
+        }
+    };
+    if init_data.access_structure_id() != key_context.access_structure_id()
+        || init_data.purpose != key_context.purpose
+    {
+        tracing::warn!(event_id = %event.id, "channel init data belongs to another key");
+        return None;
+    }
+    let mut indices = std::collections::HashSet::new();
+    let mut pubkeys = std::collections::HashSet::new();
+    for participant in &init_data.participants {
+        if !pubkeys.insert(participant.pubkey) {
+            tracing::warn!(event_id = %event.id, "channel init data names a pubkey twice");
+            return None;
+        }
+        if !participant
+            .share_indices
+            .iter()
+            .all(|index| indices.insert(*index))
+        {
+            tracing::warn!(event_id = %event.id, "channel init data names a share index twice");
+            return None;
+        }
+    }
+    Some(init_data)
+}
+
 pub struct ChannelClient {
     channel_keys: ChannelKeys,
     key_context: KeyContext,
     init_data: Option<crate::ChannelInitData>,
     settling_window: Duration,
     share_owners: Vec<crate::channel::ParticipantShares>,
+    creation_event_id: Option<EventId>,
 }
+
+/// Signing events the client holds until the creation event arrives.
+const MAX_PRE_CREATION_EVENTS: usize = 256;
 
 impl ChannelClient {
     pub fn new(key_context: KeyContext, init_data: Option<crate::ChannelInitData>) -> Self {
@@ -94,6 +161,7 @@ impl ChannelClient {
             init_data,
             settling_window: DEFAULT_SETTLING_WINDOW,
             share_owners: Vec::new(),
+            creation_event_id: None,
         }
     }
 
@@ -103,6 +171,13 @@ impl ChannelClient {
     /// leaves out.
     pub fn with_share_owners(mut self, owners: Vec<crate::channel::ParticipantShares>) -> Self {
         self.share_owners = owners;
+        self
+    }
+
+    /// The inner id of the creation event this member accepts, from a wallet invite link or a
+    /// channel state the app saved. Every other creation event is ignored.
+    pub fn with_creation_event_id(mut self, creation_event_id: EventId) -> Self {
+        self.creation_event_id = Some(creation_event_id);
         self
     }
 
@@ -126,17 +201,37 @@ impl ChannelClient {
         let mut runner = ChannelRunner::new(self.channel_keys.clone()).signing_channel();
         if let Some(init_data) = &self.init_data {
             let init_inner = init_data.to_channel_creation_event()?;
-            // The creator knows the real init data, so it accepts only its own. A member who
-            // posts an older creation event for the same key then can't stop the creator from
-            // publishing the real init data.
-            let own_content = init_inner.content.clone();
+            // Every member refuses init data that names a share or a pubkey twice, so it would
+            // never give the channel a state.
+            if init_participants(&init_inner, &self.key_context).is_none() {
+                return Err(anyhow::anyhow!(
+                    "the wallet's init data names a share or a member twice"
+                ));
+            }
+            // The creator knows the real roster, so it accepts only a creation event with exactly
+            // that roster. Another creator's event for the same roster passes even when its
+            // display fields differ, so every member keeps the oldest one. A member who posts an
+            // event with another roster can't stop the creator from publishing the real one.
+            let key_context = self.key_context.clone();
+            let own_roster = roster(&init_data.participants);
+            let pinned = self.creation_event_id.map(nostr_sdk::EventId::from);
             runner = runner
                 .with_init_event(init_inner)
-                .with_creation_check(move |event| event.content == own_content);
+                .with_creation_check(move |event| {
+                    pinned.is_none_or(|pinned| event.id == pinned)
+                        && valid_init_data(event, &key_context)
+                            .is_some_and(|init_data| roster(&init_data.participants) == own_roster)
+                });
         } else {
+            // Any other member checks the event against the owners it saved. With none saved,
+            // that's the checks in `init_participants`.
             let key_context = self.key_context.clone();
-            runner = runner
-                .with_creation_check(move |event| init_participants(event, &key_context).is_some());
+            let owners = self.share_owners.clone();
+            let pinned = self.creation_event_id.map(nostr_sdk::EventId::from);
+            runner = runner.with_creation_check(move |event| {
+                pinned.is_none_or(|pinned| event.id == pinned)
+                    && owners_agree(event, &key_context, &owners)
+            });
         }
         runner = runner.with_identity(identity)?;
 
@@ -221,6 +316,11 @@ impl ChannelClient {
             let mut timers: HashMap<EventId, Instant> = HashMap::new();
             let mut activity = ActivityState::default();
             let mut publish_done_closed = false;
+            // Signing events wait for the creation event, whose share owners the tree checks
+            // them against. Without it an offer could take a share the creation event gives
+            // someone else, and nothing would take that back.
+            let mut creation_seen = false;
+            let mut held: std::collections::VecDeque<Event> = Default::default();
 
             loop {
                 tokio::select! {
@@ -286,23 +386,20 @@ impl ChannelClient {
                                 });
                             }
                             Some(ChannelRunnerEvent::AppEvent { inner_event, ack }) => {
-                                if inner_event.kind == KIND_FROSTSNAP_SIGNING {
-                                    match process_signing_inner_event(
+                                if inner_event.kind == KIND_FROSTSNAP_SIGNING && !creation_seen {
+                                    if held.len() == MAX_PRE_CREATION_EVENTS {
+                                        tracing::warn!("too many signing events before the creation event, dropping the oldest");
+                                        held.pop_front();
+                                    }
+                                    held.push_back(inner_event);
+                                } else if inner_event.kind == KIND_FROSTSNAP_SIGNING {
+                                    ingest_signing_event(
                                         &inner_event,
                                         &mut tree,
-                                    ) {
-                                        Ok((signing_evts, timer_acts)) => {
-                                            dispatch_signing_output(
-                                                signing_evts,
-                                                timer_acts,
-                                                false,
-                                                &sink,
-                                                &mut timers,
-                                                &mut activity,
-                                            );
-                                        }
-                                        Err(err_event) => sink.send(err_event),
-                                    }
+                                        &sink,
+                                        &mut timers,
+                                        &mut activity,
+                                    );
                                 } else if inner_event.kind == KIND_FROSTSNAP_RECEIVE_ADDRESS {
                                     match crate::channel_runner::decode_bincode::<ReceiveAddressPayload>(&inner_event) {
                                         Ok(payload) => {
@@ -364,7 +461,22 @@ impl ChannelClient {
                                     if let Ok(init_data) = decode_bincode::<crate::ChannelInitData>(&event) {
                                         tree.add_share_owners(&init_data.participants);
                                     }
-                                    sink.send(ChannelEvent::ChannelState { participants });
+                                    sink.send(ChannelEvent::ChannelState {
+                                        creation_event_id: event.id.into(),
+                                        participants,
+                                    });
+                                    if !creation_seen {
+                                        creation_seen = true;
+                                        for held_event in held.drain(..) {
+                                            ingest_signing_event(
+                                                &held_event,
+                                                &mut tree,
+                                                &sink,
+                                                &mut timers,
+                                                &mut activity,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             None => break,
@@ -584,6 +696,22 @@ impl ChannelHandle {
 // ============================================================================
 // Timer helpers
 // ============================================================================
+
+/// Feeds one signing event to the tree and passes on what comes out.
+fn ingest_signing_event(
+    inner_event: &Event,
+    tree: &mut SigningEventTree,
+    sink: &impl Sink<ChannelEvent>,
+    timers: &mut HashMap<EventId, Instant>,
+    activity: &mut ActivityState,
+) {
+    match process_signing_inner_event(inner_event, tree) {
+        Ok((signing_evts, timer_acts)) => {
+            dispatch_signing_output(signing_evts, timer_acts, false, sink, timers, activity);
+        }
+        Err(err_event) => sink.send(err_event),
+    }
+}
 
 fn apply_timer_actions(timers: &mut HashMap<EventId, Instant>, actions: Vec<TimerAction>) {
     for action in actions {
@@ -1384,7 +1512,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match rx.recv().await {
-                    Some(ChannelEvent::ChannelState { participants }) => break participants,
+                    Some(ChannelEvent::ChannelState { participants, .. }) => break participants,
                     Some(_) => {}
                     None => panic!("{who} channel closed"),
                 }
@@ -1506,5 +1634,353 @@ mod tests {
             .await;
         let state = wait_for_channel_state(&mut rx, "creator").await;
         channel.assert_real(&creator, &state);
+    }
+
+    fn index(i: u32) -> ShareIndex {
+        ShareIndex::from(core::num::NonZeroU32::new(i).unwrap())
+    }
+
+    fn owners(one: &Keys, two: &Keys) -> Vec<ParticipantShares> {
+        vec![
+            ParticipantShares {
+                pubkey: one.public_key().into(),
+                share_indices: vec![index(1)],
+            },
+            ParticipantShares {
+                pubkey: two.public_key().into(),
+                share_indices: vec![index(2)],
+            },
+        ]
+    }
+
+    #[test]
+    fn creation_event_with_a_duplicate_index_or_pubkey_is_refused() {
+        let real_key = test_shared_key(0x58, 2);
+        let key_context = key_context_from(&real_key, KeyPurpose::Test);
+        let (alice, bob) = (Keys::generate(), Keys::generate());
+        let event = |participants: Vec<ParticipantShares>| {
+            ChannelInitData {
+                key_name: "wallet".into(),
+                purpose: KeyPurpose::Test,
+                root_shared_key: real_key.clone(),
+                participants,
+            }
+            .to_channel_creation_event()
+            .unwrap()
+        };
+        assert!(init_participants(&event(owners(&alice, &bob)), &key_context).is_some());
+
+        let mut shared_index = owners(&alice, &bob);
+        shared_index[1].share_indices = vec![index(1)];
+        assert!(init_participants(&event(shared_index), &key_context).is_none());
+
+        let mut shared_pubkey = owners(&alice, &bob);
+        shared_pubkey[1].pubkey = alice.public_key().into();
+        assert!(init_participants(&event(shared_pubkey), &key_context).is_none());
+
+        let mut index_twice = owners(&alice, &bob);
+        index_twice[0].share_indices = vec![index(3), index(3)];
+        assert!(init_participants(&event(index_twice), &key_context).is_none());
+    }
+
+    #[tokio::test]
+    async fn member_ignores_creation_event_that_reassigns_a_known_share() {
+        let relay = MockRelay::run().await.unwrap();
+        let real_key = test_shared_key(0x59, 2);
+        let key_context = key_context_from(&real_key, KeyPurpose::Test);
+        let channel_keys =
+            ChannelKeys::from_access_structure_id(&key_context.access_structure_id());
+        let (alice, bob, mallory) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let init = |name: &str, two: &Keys| ChannelInitData {
+            key_name: name.into(),
+            purpose: KeyPurpose::Test,
+            root_shared_key: real_key.clone(),
+            participants: owners(&alice, two),
+        };
+        // Mallory's backdated creation event gives index 2 to Mallory.
+        let attacker = ForgedChannel::connect(&relay).await;
+        let forged_outer = send_backdated(
+            &attacker,
+            &channel_keys,
+            &init("forged", &mallory)
+                .to_channel_creation_event()
+                .unwrap(),
+        )
+        .await;
+
+        // The member saved {1: alice, 2: bob} from the keygen it took part in.
+        let (tx, mut rx) = mpsc::channel(64);
+        let client = ForgedChannel::connect(&relay).await;
+        let mut notifications = client.notifications();
+        let member = ChannelClient::new(key_context.clone(), None)
+            .with_share_owners(owners(&alice, &bob))
+            .run(
+                client,
+                MpscSink(tx),
+                test_identity(&Keys::generate(), "member"),
+            )
+            .await
+            .unwrap();
+        wait_for_outer(&mut notifications, forged_outer).await;
+
+        let (creator_tx, _creator_rx) = mpsc::channel(64);
+        let _creator = ChannelClient::new(key_context, Some(init("real", &bob)))
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(creator_tx),
+                test_identity(&alice, "alice"),
+            )
+            .await
+            .unwrap();
+        let state = wait_for_channel_state(&mut rx, "member").await;
+        let bob_pk: crate::PublicKey = bob.public_key().into();
+        assert!(state
+            .iter()
+            .any(|p| p.pubkey == bob_pk && p.share_indices == [2]));
+        assert_eq!(kept_init_data(&member).key_name, "real");
+    }
+
+    #[tokio::test]
+    async fn channel_state_carries_the_accepted_creation_event_id() {
+        let channel = ForgedChannel::new(0x5a, |_| test_shared_key(0x5b, 2)).await;
+        let (creator, mut rx) = channel
+            .start("creator", Some(channel.real_init.clone()))
+            .await;
+        let creation_event_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ChannelEvent::ChannelState {
+                    creation_event_id, ..
+                }) = rx.recv().await
+                {
+                    break creation_event_id;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let kept = creator.runner_handle.creation_event().unwrap();
+        assert_eq!(creation_event_id, EventId::from(kept.id));
+    }
+
+    async fn wait_for_state(
+        rx: &mut mpsc::Receiver<ChannelEvent>,
+    ) -> (EventId, Vec<ChannelParticipant>) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ChannelEvent::ChannelState {
+                    creation_event_id,
+                    participants,
+                }) = rx.recv().await
+                {
+                    break (creation_event_id, participants);
+                }
+            }
+        })
+        .await
+        .expect("a channel state arrives")
+    }
+
+    #[tokio::test]
+    async fn an_offer_before_the_creation_event_waits_for_its_owners() {
+        let relay = MockRelay::run().await.unwrap();
+        let real_key = test_shared_key(0x5c, 2);
+        let key_context = key_context_from(&real_key, KeyPurpose::Test);
+        let (alice, bob, mallory) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let init = ChannelInitData {
+            key_name: "wallet".into(),
+            purpose: KeyPurpose::Test,
+            root_shared_key: real_key,
+            participants: owners(&alice, &bob),
+        };
+
+        // Mallory asks to sign and offers Bob's share before the channel has a creation event.
+        let (mallory_tx, _mallory_rx) = mpsc::channel(64);
+        let mallory_handle = ChannelClient::new(key_context.clone(), None)
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(mallory_tx),
+                test_identity(&mallory, "mallory"),
+            )
+            .await
+            .unwrap();
+        let request = mallory_handle
+            .send_sign_request(
+                &mallory,
+                WireSignTask::Test {
+                    message: "early".into(),
+                },
+                "early".into(),
+            )
+            .await
+            .unwrap();
+        let offer = mallory_handle
+            .send_sign_offer(
+                &mallory,
+                request,
+                vec![ParticipantBinonces {
+                    share_index: index(2),
+                    binonces: vec![frostsnap_core::schnorr_fun::binonce::Nonce([
+                        Point::generator(),
+                        Point::generator(),
+                    ])],
+                }],
+            )
+            .await
+            .unwrap();
+        // The creation event comes a second later, so a replay takes Mallory's events first.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let (alice_tx, mut alice_rx) = mpsc::channel(64);
+        let _alice = ChannelClient::new(key_context.clone(), Some(init))
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(alice_tx),
+                test_identity(&alice, "alice"),
+            )
+            .await
+            .unwrap();
+        wait_for_state(&mut alice_rx).await;
+
+        // Bob opens the channel and replays everything.
+        let (bob_tx, mut bob_rx) = mpsc::channel(256);
+        let _bob = ChannelClient::new(key_context, None)
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(bob_tx),
+                test_identity(&bob, "bob"),
+            )
+            .await
+            .unwrap();
+        let verdict = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match bob_rx.recv().await {
+                    Some(ChannelEvent::Signing {
+                        event: SigningEvent::Offer { event_id, .. },
+                        ..
+                    }) if event_id == offer => break "accepted",
+                    Some(ChannelEvent::Signing {
+                        event: SigningEvent::Rejected { event_id, .. },
+                        ..
+                    }) if event_id == offer => break "rejected",
+                    Some(_) => {}
+                    None => panic!("bob's channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("bob handles Mallory's offer");
+        assert_eq!(verdict, "rejected");
+    }
+
+    #[tokio::test]
+    async fn a_member_with_a_pinned_creation_event_ignores_a_forgery_that_adds_a_share() {
+        let relay = MockRelay::run().await.unwrap();
+        let real_key = test_shared_key(0x5d, 2);
+        let key_context = key_context_from(&real_key, KeyPurpose::Test);
+        let channel_keys =
+            ChannelKeys::from_access_structure_id(&key_context.access_structure_id());
+        let (alice, bob, mallory) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let init = ChannelInitData {
+            key_name: "wallet".into(),
+            purpose: KeyPurpose::Test,
+            root_shared_key: real_key,
+            participants: owners(&alice, &bob),
+        };
+        let (alice_tx, mut alice_rx) = mpsc::channel(64);
+        let _alice = ChannelClient::new(key_context.clone(), Some(init.clone()))
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(alice_tx),
+                test_identity(&alice, "alice"),
+            )
+            .await
+            .unwrap();
+        let (real_id, _) = wait_for_state(&mut alice_rx).await;
+
+        // Mallory's older creation event agrees with every saved owner and adds a share.
+        let mut forged = init;
+        forged.participants.push(ParticipantShares {
+            pubkey: mallory.public_key().into(),
+            share_indices: vec![index(3)],
+        });
+        let forged_outer = send_backdated(
+            &ForgedChannel::connect(&relay).await,
+            &channel_keys,
+            &forged.to_channel_creation_event().unwrap(),
+        )
+        .await;
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let client = ForgedChannel::connect(&relay).await;
+        let mut notifications = client.notifications();
+        let _bob = ChannelClient::new(key_context, None)
+            .with_share_owners(owners(&alice, &bob))
+            .with_creation_event_id(real_id)
+            .run(client, MpscSink(tx), test_identity(&bob, "bob"))
+            .await
+            .unwrap();
+        wait_for_outer(&mut notifications, forged_outer).await;
+        let (seen_id, participants) = wait_for_state(&mut rx).await;
+        assert_eq!(seen_id, real_id);
+        assert_eq!(participants.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn init_data_naming_a_share_twice_is_refused_before_publishing() {
+        let relay = MockRelay::run().await.unwrap();
+        let real_key = test_shared_key(0x5e, 2);
+        let key_context = key_context_from(&real_key, KeyPurpose::Test);
+        let (alice, bob) = (Keys::generate(), Keys::generate());
+        let mut participants = owners(&alice, &bob);
+        participants[1].share_indices = vec![index(1)];
+        let init = ChannelInitData {
+            key_name: "wallet".into(),
+            purpose: KeyPurpose::Test,
+            root_shared_key: real_key,
+            participants,
+        };
+        let (tx, _rx) = mpsc::channel(64);
+        let result = ChannelClient::new(key_context, Some(init))
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(tx),
+                test_identity(&alice, "alice"),
+            )
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn two_creators_whose_names_differ_keep_one_creation_event() {
+        let relay = MockRelay::run().await.unwrap();
+        let real_key = test_shared_key(0x5f, 2);
+        let key_context = key_context_from(&real_key, KeyPurpose::Test);
+        let (alice, bob) = (Keys::generate(), Keys::generate());
+        let init = |name: &str| ChannelInitData {
+            key_name: name.into(),
+            purpose: KeyPurpose::Test,
+            root_shared_key: real_key.clone(),
+            participants: owners(&alice, &bob),
+        };
+        let (alice_tx, mut alice_rx) = mpsc::channel(64);
+        let _alice = ChannelClient::new(key_context.clone(), Some(init("Alice's name")))
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(alice_tx),
+                test_identity(&alice, "alice"),
+            )
+            .await
+            .unwrap();
+        let (alice_id, _) = wait_for_state(&mut alice_rx).await;
+        let (bob_tx, mut bob_rx) = mpsc::channel(64);
+        let _bob = ChannelClient::new(key_context, Some(init("Bob's name")))
+            .run(
+                ForgedChannel::connect(&relay).await,
+                MpscSink(bob_tx),
+                test_identity(&bob, "bob"),
+            )
+            .await
+            .unwrap();
+        let (bob_id, _) = wait_for_state(&mut bob_rx).await;
+        assert_eq!(bob_id, alice_id, "Bob takes Alice's creation event");
     }
 }
