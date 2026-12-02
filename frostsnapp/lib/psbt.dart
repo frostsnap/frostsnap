@@ -10,6 +10,7 @@ import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -38,6 +39,18 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     accessStructure: accessStructure,
   );
   SignedTx? signedTx;
+
+  /// The send's label. A PSBT signed here is a send, so signing waits for a label, and the label
+  /// goes on the transaction before signing starts.
+  final labelController = TextEditingController();
+  bool get hasLabel => hasVisibleText(labelController.text);
+
+  @override
+  void dispose() {
+    labelController.dispose();
+    super.dispose();
+  }
+
   // Loading awaits the scanner or picker and the PSBT's validation before the signing sheet
   // covers these buttons, and a second load in that gap would open a second signing session.
   bool _loading = false;
@@ -126,6 +139,19 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     Psbt psbt,
     UnsignedTx unsignedTx,
   ) async {
+    try {
+      widget.wallet.superWallet.labelUnsignedTx(
+        masterAppkey: widget.wallet.masterAppkey,
+        unsignedTx: unsignedTx,
+        label: labelController.text.trim(),
+      );
+    } catch (e) {
+      showErrorSnackbar(
+        context,
+        'Saving the label failed. ${displayExceptionMessage(e)}',
+      );
+      return;
+    }
     final fsCtx = FrostsnapContext.of(context)!;
     final psbtMan = fsCtx.psbtManager;
     final walletCtx = WalletContext.of(context)!;
@@ -203,6 +229,13 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
           ),
         ),
         DeviceSelectorList(selection: selection),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: LabelField(
+            controller: labelController,
+            onChanged: (_) => setState(() {}),
+          ),
+        ),
       ],
     );
 
@@ -227,16 +260,19 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          // A phone fills the screen. A desktop dialog sizes to the page, and the page scrolls
+          // when the window is too short for it.
           WindowSizeContext.of(context) == WindowSizeClass.compact
               ? Expanded(child: scrollView)
-              : scrollView,
+              : Flexible(child: scrollView),
           Divider(height: 1),
           Padding(
             padding: const EdgeInsets.all(16.0),
             child: SignerSelectionBuilder(
               selection: selection,
               builder: (context) {
-                final enoughSelected = !_loading && selection.remaining() == 0;
+                final enoughSelected =
+                    !_loading && selection.remaining() == 0 && hasLabel;
                 return Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   spacing: 8,

@@ -31,6 +31,12 @@ pub(crate) struct TestSigner {
 
 impl TestSigner {
     pub(crate) fn new(network: bitcoin::Network) -> Self {
+        Self::with_streams(network, NONCE_STREAMS)
+    }
+
+    /// A signer whose device holds `streams` nonce streams, one for each signing session it can
+    /// have open at once.
+    pub(crate) fn with_streams(network: bitcoin::Network, streams: usize) -> Self {
         let ffi = FfiCoordinator::new(
             Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
             UsbSerialManager::new(Box::new(DesktopSerial)),
@@ -39,7 +45,7 @@ impl TestSigner {
         .unwrap();
         let rng = &mut rand::thread_rng();
         let mut device =
-            FrostSigner::new_random_with_nonce_batch_size(rng, NONCE_STREAMS, NONCE_BATCH_SIZE);
+            FrostSigner::new_random_with_nonce_batch_size(rng, streams, NONCE_BATCH_SIZE);
         let device_id = device.device_id();
         ffi.coordinator
             .lock()
@@ -51,7 +57,7 @@ impl TestSigner {
                 deliver(coordinator, &mut device, sends);
                 let sends = coordinator.maybe_request_nonce_replenishment(
                     &[device_id].into(),
-                    NONCE_STREAMS,
+                    streams,
                     rng,
                 );
                 deliver(coordinator, &mut device, sends);

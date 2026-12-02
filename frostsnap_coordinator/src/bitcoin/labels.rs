@@ -18,7 +18,7 @@ use bdk_chain::{
     bitcoin::{self, OutPoint, Txid},
     rusqlite_impl::migrate_schema,
 };
-use frostsnap_core::{tweak::Keychain, MasterAppkey};
+use frostsnap_core::{bitcoin_transaction::TransactionTemplate, tweak::Keychain, MasterAppkey};
 use rusqlite::params;
 use std::{collections::BTreeMap, str::FromStr};
 use tracing::{event, Level};
@@ -349,6 +349,52 @@ impl CoordSuperWallet {
             })
     }
 
+    /// Label a send as its plan commits: the label goes on the transaction and on its change, the
+    /// two records the send adds to the wallet. The coins it spends keep their own labels. Change
+    /// gets a label of its own instead of inheriting the transaction's, so relabelling the send
+    /// later leaves the change as it was.
+    ///
+    /// The label is mandatory, so one with nothing visible in it is refused, the same as one
+    /// past the limit.
+    pub fn label_send(
+        &mut self,
+        master_appkey: MasterAppkey,
+        template: &TransactionTemplate,
+        label: &str,
+    ) -> Result<()> {
+        let Some(label) = stored_label(label)? else {
+            return Err(anyhow!("A label needs at least one visible character."));
+        };
+        let mutations = send_records(master_appkey, template)
+            .map(|r| LabelsMutation::Set {
+                key: master_appkey,
+                r,
+                label: label.clone(),
+            })
+            .collect();
+        self.apply_label_mutations(mutations)
+    }
+
+    /// Forget the labels [`Self::label_send`] gave a send that never reached the network,
+    /// cancelled or forgotten unbroadcast: its transaction and change never existed. A send the
+    /// wallet has seen on the network keeps its labels.
+    pub fn unlabel_send(
+        &mut self,
+        master_appkey: MasterAppkey,
+        template: &TransactionTemplate,
+    ) -> Result<()> {
+        if self.get_tx(template.txid()).is_some() {
+            return Ok(());
+        }
+        let mutations = send_records(master_appkey, template)
+            .map(|r| LabelsMutation::Clear {
+                key: master_appkey,
+                r,
+            })
+            .collect();
+        self.apply_label_mutations(mutations)
+    }
+
     /// The label the wallet `master_appkey` keeps on `r` itself, if any.
     pub fn label(&self, master_appkey: MasterAppkey, r: &LabelRef) -> Option<&str> {
         self.labels.get(master_appkey, r)
@@ -396,12 +442,35 @@ impl CoordSuperWallet {
     }
 }
 
+/// The records a send adds to the wallet `master_appkey`: its transaction, and its change.
+fn send_records(
+    master_appkey: MasterAppkey,
+    template: &TransactionTemplate,
+) -> impl Iterator<Item = LabelRef> + '_ {
+    let txid = template.txid();
+    let change = template
+        .outputs()
+        .iter()
+        .enumerate()
+        .filter(move |(_, output)| {
+            output.local_owner().is_some_and(|owner| {
+                owner.master_appkey == master_appkey
+                    && owner.bip32_path.account_keychain.keychain == Keychain::Internal
+            })
+        })
+        .map(move |(vout, _)| LabelRef::Output(OutPoint::new(txid, vout as u32)));
+    std::iter::once(LabelRef::Tx(txid)).chain(change)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
     use crate::bitcoin::send::test::Fixture;
     use bdk_chain::bitcoin::{hashes::Hash, Txid};
-    use frostsnap_core::{schnorr_fun::fun::Point, tweak::BitcoinAccountKeychain};
+    use frostsnap_core::{
+        bitcoin_transaction::TransactionTemplate, schnorr_fun::fun::Point,
+        tweak::BitcoinAccountKeychain,
+    };
 
     fn tx_ref(byte: u8) -> LabelRef {
         LabelRef::Tx(Txid::from_byte_array([byte; 32]))
@@ -730,5 +799,140 @@ mod test {
         let paid_from = address_of(&f, coin);
         set(&mut f, &paid_from, "Acme payroll");
         assert_eq!(f.wallet.tx_label(f.master_appkey, send.txid), None);
+    }
+
+    /// The change a committed send pays back, found the way a reader of the template finds it.
+    fn change_of(f: &Fixture, template: &TransactionTemplate) -> OutPoint {
+        let txid = template.txid();
+        let vout = template
+            .outputs()
+            .iter()
+            .position(|output| {
+                output.local_owner().is_some_and(|owner| {
+                    owner.master_appkey == f.master_appkey
+                        && owner.bip32_path.account_keychain == BitcoinAccountKeychain::internal()
+                })
+            })
+            .expect("the send pays change");
+        OutPoint::new(txid, vout as u32)
+    }
+
+    /// A send's label goes on its transaction and its change as the plan commits, before any
+    /// signing, so a send closed before signing and reopened later already carries the label. The
+    /// coins it spends keep their own labels.
+    #[test]
+    fn a_committed_send_labels_its_transaction_and_change() {
+        let mut f = Fixture::new();
+        let coin = f.fund(0, 100_000, 100);
+        set(&mut f, &LabelRef::Output(coin), "Kept apart");
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+
+        f.wallet
+            .label_send(f.master_appkey, &template, "  Rent ")
+            .unwrap();
+        let change = change_of(&f, &template);
+        assert_eq!(
+            get(&f, &LabelRef::Tx(template.txid())).as_deref(),
+            Some("Rent")
+        );
+        assert_eq!(get(&f, &LabelRef::Output(change)).as_deref(), Some("Rent"));
+        assert_eq!(
+            f.wallet.output_label(f.master_appkey, change).as_deref(),
+            Some("Rent")
+        );
+        assert_eq!(
+            get(&f, &LabelRef::Output(coin)).as_deref(),
+            Some("Kept apart")
+        );
+    }
+
+    /// Change keeps the label it was given when the send's label changes afterwards: change
+    /// stays editable on its own.
+    #[test]
+    fn change_keeps_its_label_when_the_send_is_relabelled() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        f.wallet
+            .label_send(f.master_appkey, &template, "Rent")
+            .unwrap();
+        set(&mut f, &LabelRef::Tx(template.txid()), "Rent for March");
+
+        let change = change_of(&f, &template);
+        assert_eq!(get(&f, &LabelRef::Output(change)).as_deref(), Some("Rent"));
+    }
+
+    #[test]
+    fn a_send_label_past_the_limit_labels_nothing() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        f.wallet
+            .label_send(f.master_appkey, &template, &"a".repeat(MAX_LABEL_CHARS + 1))
+            .expect_err("too long");
+        assert_eq!(get(&f, &LabelRef::Tx(template.txid())), None);
+        assert_eq!(get(&f, &LabelRef::Output(change_of(&f, &template))), None);
+    }
+
+    /// A send's label is mandatory, so one of nothing visible is refused and the send is left
+    /// unlabelled for the caller to refuse, rather than taken as no label at all.
+    #[test]
+    fn a_send_label_of_nothing_visible_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        for invisible in ["\u{1}", "\u{200b}", "\t", "  "] {
+            f.wallet
+                .label_send(f.master_appkey, &template, invisible)
+                .expect_err("nothing visible");
+        }
+        assert_eq!(get(&f, &LabelRef::Tx(template.txid())), None);
+    }
+
+    /// A send cancelled or forgotten before it reached the network leaves no labels behind:
+    /// the transaction and its change never existed.
+    #[test]
+    fn a_send_that_never_went_out_loses_its_labels() {
+        let mut f = Fixture::new();
+        let coin = f.fund(0, 100_000, 100);
+        set(&mut f, &LabelRef::Output(coin), "Kept apart");
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        f.wallet
+            .label_send(f.master_appkey, &template, "Rent")
+            .unwrap();
+
+        f.wallet.unlabel_send(f.master_appkey, &template).unwrap();
+        assert_eq!(get(&f, &LabelRef::Tx(template.txid())), None);
+        assert_eq!(get(&f, &LabelRef::Output(change_of(&f, &template))), None);
+        assert_eq!(
+            get(&f, &LabelRef::Output(coin)).as_deref(),
+            Some("Kept apart"),
+            "the coins it would have spent keep their labels"
+        );
+    }
+
+    /// A send that reached the network keeps its labels, whatever happens to its signing session
+    /// afterwards.
+    #[test]
+    fn a_send_on_the_network_keeps_its_labels() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let plan = f.plan(30_000);
+        let template = f.wallet.commit_send(&plan, []).unwrap();
+        f.wallet
+            .label_send(f.master_appkey, &template, "Rent")
+            .unwrap();
+        f.wallet.broadcast_success(template.to_rust_bitcoin_tx());
+
+        f.wallet.unlabel_send(f.master_appkey, &template).unwrap();
+        assert_eq!(
+            get(&f, &LabelRef::Tx(template.txid())).as_deref(),
+            Some("Rent")
+        );
     }
 }

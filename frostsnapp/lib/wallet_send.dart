@@ -6,6 +6,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/snackbar.dart';
@@ -184,6 +185,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   late final AmountInputController amountController;
 
+  /// The send's label. Signing waits for one, so every send is labelled from the moment it
+  /// commits.
+  final labelController = TextEditingController();
+  bool get hasLabel => hasVisibleText(labelController.text);
+
   var pageIndex = SendPageIndex.recipient;
   bool estimateRunning = false;
 
@@ -255,6 +261,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void dispose() {
     amountController.dispose();
     addrController.dispose();
+    labelController.dispose();
     _changesSub.cancel();
     _txSub.cancel();
     state.dispose();
@@ -748,11 +755,18 @@ class _WalletSendPageState extends State<WalletSendPage> {
             trailing: '${selection.threshold()} required',
           ),
           Padding(
+            padding: const EdgeInsets.fromLTRB(12.0, 12.0, 12.0, 0.0),
+            child: LabelField(
+              controller: labelController,
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.all(12.0),
             child: SignerSelectionBuilder(
               selection: selection,
               builder: (context) => FilledButton(
-                onPressed: selection.remaining() == 0
+                onPressed: selection.remaining() == 0 && hasLabel
                     ? () => signersDone(context)
                     : null,
                 child: Text(
@@ -845,6 +859,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
       unsignedTx = widget.superWallet.commitSend(
         coord: coord,
         plan: currentPlan,
+        label: labelController.text.trim(),
       );
     } catch (e) {
       // The one real failure: a planned input was spent, or frozen, while this page was open.

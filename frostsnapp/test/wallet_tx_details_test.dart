@@ -126,6 +126,13 @@ class _FakeFinishedSigning implements FinishedSigning {
 }
 
 class _FakeCoordinator implements Coordinator {
+  /// The signed sessions forgotten.
+  final forgotten = <SignSessionId>[];
+
+  @override
+  Future<void> forgetFinishedSignSession({required SignSessionId ssid}) async =>
+      forgotten.add(ssid);
+
   @override
   FinishedSigning? finishedSigningForSession({
     required SignSessionId sessionId,
@@ -231,10 +238,13 @@ class _FakeSuperWallet implements SuperWallet {
 }
 
 void main() {
+  late _FakeCoordinator coordinator;
+
   setUpAll(() {
     RustLib.initMock(api: _FakeApi());
-    coord = _FakeCoordinator();
   });
+
+  setUp(() => coord = coordinator = _FakeCoordinator());
 
   testWidgets(
     'a reopened broadcastable transaction confirmed elsewhere offers no cancel or broadcast',
@@ -358,5 +368,51 @@ void main() {
     expect(superWallet.handedOut, [
       'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
     ]);
+  });
+
+  /// A signed send may still go out from an exported PSBT, so cancelling it here only forgets
+  /// the session. Nothing touches the send's labels, which wait for the send to arrive.
+  testWidgets('cancelling a signed send only forgets the session', (
+    tester,
+  ) async {
+    final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SettingsContext(
+            settings: _FakeSettings(),
+            child: WalletContext(
+              wallet: Wallet(
+                superWallet: _FakeSuperWallet(),
+                masterAppkey: masterAppkey,
+              ),
+              txStream: const Stream.empty(),
+              backupStream: const Stream.empty(),
+              signingSessionSignals: const Stream.empty(),
+              child: TxDetailsPage.needsBroadcast(
+                txStates: const Stream.empty(),
+                txDetails: TxDetailsModel(
+                  tx: _FakeTx(confirmations: 0),
+                  now: DateTime.now(),
+                ),
+                psbtMan: _FakePsbtManager(),
+                signingParams: SigningFinished.of(
+                  sessionId: _session,
+                  masterAppkey: masterAppkey,
+                )!,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Cancel').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('I\'m Sure!'));
+    await tester.pumpAndSettle();
+
+    expect(coordinator.forgotten, [_session]);
   });
 }

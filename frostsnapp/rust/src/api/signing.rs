@@ -114,6 +114,12 @@ impl UnsignedTx {
     /// key has no part in. `TransactionTemplate::from_psbt` rejects a PSBT owned by none of
     /// the keys it was given, which is a weaker statement as soon as it is given more
     /// than one.
+    /// The transaction as it goes on the wire.
+    #[frb(ignore)]
+    pub(crate) fn template(&self) -> &TransactionTemplate {
+        &self.template_tx
+    }
+
     #[frb(ignore)]
     pub(crate) fn new(
         template_tx: TransactionTemplate,
@@ -408,6 +414,9 @@ impl Coordinator {
     /// else stands between the freeze and a signature. A session already started is not stopped
     /// by a later freeze. Also refuses a `super_wallet` that does not track the transaction's key,
     /// since its frozen coins say nothing about this transaction's.
+    ///
+    /// A send whose signing does not start never existed, so the labels its commit gave it go,
+    /// unless another session still signs the same send (see [`Self::drop_send_labels`]).
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
@@ -415,12 +424,20 @@ impl Coordinator {
         super_wallet: &SuperWallet,
         devices: Vec<DeviceId>,
     ) -> Result<SigningSessionHandle> {
-        self.start_signing_unfrozen(
+        let started = self.start_signing_unfrozen(
             access_structure_ref,
             devices.into_iter().collect(),
             WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
             || refuse_frozen_inputs(super_wallet.inner.lock().unwrap(), unsigned_tx),
-        )
+        );
+        if started.is_err() {
+            self.drop_send_labels(
+                super_wallet,
+                unsigned_tx.master_appkey,
+                &unsigned_tx.template_tx,
+            );
+        }
+        started
     }
 
     /// [`Self::start_signing_task`] for a transaction that must not spend a frozen coin.
@@ -680,6 +697,80 @@ impl Coordinator {
         self.0.forget_finished_sign_session(ssid)
     }
 
+    /// Cancel a send's signing, and forget the labels its commit gave it: no bitcoin goes out, so
+    /// its transaction and change never exist. Another session still signing the same send keeps
+    /// them (see [`Self::drop_send_labels`]).
+    pub fn cancel_send(
+        &self,
+        ssid: SignSessionId,
+        super_wallet: &SuperWallet,
+        master_appkey: MasterAppkey,
+    ) -> Result<()> {
+        let template = self.send_template(ssid);
+        self.0.cancel_sign_session(ssid)?;
+        if let Some(template) = template {
+            self.drop_send_labels(super_wallet, master_appkey, &template);
+        }
+        Ok(())
+    }
+
+    /// Forget the labels a send's commit gave it, for an unsigned send that will never reach the
+    /// network: cancelled, or failed to start. Labels belong to the transaction, so while
+    /// another session of the coordinator signs the same transaction for the wallet, or holds
+    /// its signatures, the send can still go out and keeps them.
+    ///
+    /// The coordinator stays held until the labels are gone, so no session for the same send can
+    /// start between the check and the write. Takes `coordinator`, then the wallet, as every
+    /// signing start does.
+    ///
+    /// A failure here leaves labels nobody sees, which export leaves out, so it is logged and
+    /// not raised over the cancel the user asked for.
+    #[frb(ignore)]
+    fn drop_send_labels(
+        &self,
+        super_wallet: &SuperWallet,
+        master_appkey: MasterAppkey,
+        template: &TransactionTemplate,
+    ) {
+        let coord = self.0.inner();
+        if signs_tx(&coord, master_appkey.key_id(), template.txid()) {
+            return;
+        }
+        if let Err(err) = super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .unlabel_send(master_appkey, template)
+        {
+            event!(
+                Level::ERROR,
+                error = err.to_string(),
+                "failed to forget a dropped send's labels"
+            );
+        }
+        drop(coord);
+    }
+
+    /// The transaction the session `ssid` signs, if it signs one.
+    #[frb(ignore)]
+    fn send_template(&self, ssid: SignSessionId) -> Option<TransactionTemplate> {
+        let coord = self.0.inner();
+        let task = coord
+            .active_signing_sessions_by_ssid()
+            .get(&ssid)
+            .map(|session| session.init.group_request.sign_task.clone())
+            .or_else(|| {
+                coord
+                    .finished_signing_sessions()
+                    .get(&ssid)
+                    .map(|session| session.init.group_request.sign_task.clone())
+            })?;
+        match task {
+            WireSignTask::BitcoinTransaction(template) => Some(template),
+            _ => None,
+        }
+    }
+
     pub fn sub_signing_session_signals(&self, key_id: KeyId, sink: StreamSink<()>) {
         self.0.sub_signing_session_signals(key_id, SinkWrap(sink))
     }
@@ -695,6 +786,19 @@ pub struct EffectOfTx {
     /// `Option`, so a script with no address form is a row the caller renders rather than a
     /// panic — and one entry per output means two payments to one address stay two rows.
     pub foreign_outputs: Vec<TxOutInfo>,
+}
+
+/// Whether a session `coord` holds, being signed or signed and not yet broadcast, signs `txid`
+/// for the key `key_id`.
+fn signs_tx(coord: &FrostCoordinator, key_id: KeyId, txid: bitcoin::Txid) -> bool {
+    let signs = |task: &WireSignTask| matches!(task, WireSignTask::BitcoinTransaction(template) if template.txid() == txid);
+    coord
+        .active_signing_sessions()
+        .any(|session| session.key_id == key_id && signs(&session.init.group_request.sign_task))
+        || coord
+            .finished_signing_sessions()
+            .values()
+            .any(|session| session.key_id == key_id && signs(&session.init.group_request.sign_task))
 }
 
 /// Proof that a transaction spends no frozen coin, holding the wallet lock that keeps it true.
