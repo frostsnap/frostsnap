@@ -27,6 +27,11 @@ bip21 = {version = "0.5.0", default-features = false}
 futures.workspace = true
 frostsnapp_macros.workspace = true
 
+[dev-dependencies]
+tempfile = "3.8"
+# A test watches what a signing start writes to the coordinator's database as it writes it.
+rusqlite = { version = "0.31.0", features = ["hooks"] }
+
 [build-dependencies]
 frostsnap_secure_boot.workspace = true
 

@@ -6,10 +6,12 @@ import 'package:frostsnap/contexts.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -17,21 +19,132 @@ import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_coins.dart';
 import 'package:frostsnap/wallet_send_controllers.dart';
 import 'package:frostsnap/wallet_send_feerate_picker.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 
 enum SendPageIndex { recipient, amount, signers }
 
+const _selectedCoinsGone =
+    'A selected coin was spent or frozen. Choose coins again.';
+
+/// The line under the Coins row. Send max hides the amount field, and with it the error the
+/// field shows, so under send max this line says why ✓ is disabled, whatever the cause, in the
+/// field's error style. Without send max the field says it, and there is no line to say it twice.
+Widget? sendMaxErrorLine(
+  BuildContext context, {
+  required bool isSendMax,
+  required Widget? amountErr,
+}) {
+  if (!isSendMax || amountErr == null) return null;
+  final theme = Theme.of(context);
+  return DefaultTextStyle.merge(
+    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+    child: amountErr,
+  );
+}
+
+/// Whether the signers step must send the user back to the amount step, because the plan it
+/// shows has died: the amount is no longer valid, or a coin the user chose was spent or frozen.
+/// The amount alone misses the second — it counts only the chosen coins still there, so with
+/// one of two gone it stays valid, while the plan still spends the coin that went.
+bool signersStepMustGoBack({
+  required bool amountValid,
+  required bool selectedCoinsGone,
+}) => !amountValid || selectedCoinsGone;
+
+/// The amount step's row for choosing which coins pay. It lives beside the amount because the
+/// choice sets the balance Send Max offers and the limit the amount is checked against.
+class CoinsRow extends StatelessWidget {
+  /// How many coins the user chose, or null while the wallet chooses.
+  final int? selectedCount;
+  final VoidCallback onTap;
+
+  const CoinsRow({super.key, required this.selectedCount, required this.onTap});
+
+  /// The amount card's corner radius less its padding, so the row's corners follow the card's.
+  static const _shape = RoundedRectangleBorder(
+    borderRadius: BorderRadius.all(Radius.circular(16)),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final (value, explanation) = switch (selectedCount) {
+      null => ('Automatic', 'The wallet chooses which coins to spend.'),
+      final count => (
+        '$count selected',
+        'This payment spends exactly the selected coins.',
+      ),
+    };
+    // One node, so a screen reader says "Coins, Automatic, button" and then the explanation,
+    // rather than reading the row's texts as unrelated pieces. Only the texts are replaced. The
+    // tile still makes the node a button with a tap action, and reports keyboard focus.
+    return MergeSemantics(
+      child: Semantics(
+        label: 'Coins',
+        value: value,
+        hint: explanation,
+        child: ListTile(
+          onTap: onTap,
+          shape: _shape,
+          tileColor: Theme.of(context).colorScheme.surfaceContainerHighest,
+          contentPadding: const EdgeInsetsDirectional.only(start: 12, end: 8),
+          leading: const Icon(Icons.toll_rounded),
+          title: ExcludeSemantics(child: _titleLine(context, value)),
+          subtitle: ExcludeSemantics(child: Text(explanation)),
+        ),
+      ),
+    );
+  }
+
+  /// "Coins", with the value and its chevron at the end of the same line rather than in a column
+  /// of their own, so on a phone the explanation below gets the row's full width. At large text
+  /// sizes the value drops under the title, and wraps when even a line of its own is too narrow.
+  Widget _titleLine(BuildContext context, String value) {
+    final theme = Theme.of(context);
+    return SizedBox(
+      width: double.infinity,
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          const Text('Coins'),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Flexible(
+                child: Text(
+                  value,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+              ),
+              const Icon(Icons.chevron_right_rounded),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class WalletSendPage extends StatefulWidget {
   final SuperWallet superWallet;
   final MasterAppkey masterAppkey;
+
+  /// The transaction stream of the wallet [superWallet] and [masterAppkey] name. Passed in beside
+  /// them rather than looked up, so the page cannot follow one wallet while building for another.
+  final Stream<TxState> txStream;
   final double initialFeerate;
   final ScrollController? scrollController;
   const WalletSendPage({
     super.key,
     required this.superWallet,
     required this.masterAppkey,
+    required this.txStream,
     this.initialFeerate = 3.0,
     this.scrollController,
   });
@@ -52,6 +165,13 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   late final StreamSubscription<void> _changesSub;
 
+  /// A sync can spend a chosen coin while the form is open, which only the wallet's stream
+  /// reports; rebuilding on it is what surfaces the "selected coin was spent" error then.
+  late final StreamSubscription<TxState> _txSub;
+
+  /// Whether a return to the amount step is already waiting for the frame to end.
+  bool _amountReturnPending = false;
+
   late final ScrollController scrollController;
   late final BuildTxState state;
   late final SignerSelection selection;
@@ -64,6 +184,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
   String? addrError;
 
   late final AmountInputController amountController;
+
+  /// The send's label. Signing waits for one, so every send is labelled from the moment it
+  /// commits.
+  final labelController = TextEditingController();
+  bool get hasLabel => hasVisibleText(labelController.text);
 
   var pageIndex = SendPageIndex.recipient;
   bool estimateRunning = false;
@@ -86,6 +211,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     _changesSub = state.changes().watch().listen(
       (_) => mounted ? setState(() {}) : null,
     );
+    _txSub = widget.txStream.listen((_) => mounted ? setState(() {}) : null);
 
     addrController = AddressInputController(state);
     addrController.controller.addListener(_onRecipientTextChanged);
@@ -135,7 +261,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
   void dispose() {
     amountController.dispose();
     addrController.dispose();
+    labelController.dispose();
     _changesSub.cancel();
+    _txSub.cancel();
     state.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
@@ -180,7 +308,14 @@ class _WalletSendPageState extends State<WalletSendPage> {
         print('Must have valid amount at this point: $e');
         return true;
       }());
-      prevPageOrPop(null);
+    }
+    final selectedCoins = state.selectedCoins()?.length;
+    if (signersStepMustGoBack(
+      amountValid: liveAmount != null,
+      selectedCoinsGone:
+          selectedCoins != null && state.selectedCoinsUnavailable(),
+    )) {
+      _returnToAmountAfterBuild();
     }
     final amount = plan?.recipientValue(index: 0) ?? liveAmount;
 
@@ -188,6 +323,21 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     return Column(
       children: [
+        if (selectedCoins != null)
+          ListTile(
+            onTap: () => setState(() => pageIndex = SendPageIndex.amount),
+            leading: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              spacing: 4.0,
+              children: [
+                completedCardLabel(context, 'Coins'),
+                Flexible(child: leadingCard('$selectedCoins selected')),
+              ],
+            ),
+            title: SatoshiText(value: plan?.inputTotal()),
+          ),
         ListTile(
           onTap: () => setState(() => pageIndex = SendPageIndex.amount),
           leading: Row(
@@ -225,6 +375,20 @@ class _WalletSendPageState extends State<WalletSendPage> {
         ),
       ],
     );
+  }
+
+  /// Back to the amount step, which has become invalid while a later step was showing. Called
+  /// from build, where setState throws, so the move waits for the frame to end — and is made
+  /// once, however many rebuilds see the same invalid amount before then.
+  void _returnToAmountAfterBuild() {
+    if (_amountReturnPending) return;
+    _amountReturnPending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _amountReturnPending = false;
+      if (mounted && pageIndex.index > SendPageIndex.amount.index) {
+        setState(() => pageIndex = SendPageIndex.amount);
+      }
+    });
   }
 
   Widget _buildCompletedList(BuildContext context) {
@@ -398,11 +562,24 @@ class _WalletSendPageState extends State<WalletSendPage> {
       maxInputs: maxInputs,
     );
     final balance = state.availableAmountIgnoringNonces(recipient: 0) ?? 0;
+    // Under a manual choice the ceiling is the chosen coins, not the wallet, and the errors say so.
+    final selectedCoins = state.selectedCoins()?.length;
+    // A chosen coin that went away makes any amount look wrong, so it is named instead, and the
+    // limit is not explained for a choice that has to be made again anyway.
+    final selectedCoinsGone =
+        selectedCoins != null && state.selectedCoinsUnavailable();
+    final showNonceLimit =
+        !selectedCoinsGone && (availableAmount ?? 0) < balance;
     final nonceLimitWarning = NonceLimitWarning(
       action: NonceLimitedAction.send,
       maxInputs: maxInputs,
       spendable: availableAmount ?? 0,
       total: balance,
+      // Only asked when the warning shows, since it is another pass over the wallet's coins.
+      frozen: showNonceLimit && selectedCoins == null
+          ? (state.availableAmountIfUnfrozen(recipient: 0) ?? balance) - balance
+          : null,
+      chosenCoins: selectedCoins,
     );
 
     int? amount;
@@ -423,15 +600,41 @@ class _WalletSendPageState extends State<WalletSendPage> {
       amountErr = switch (e) {
         AmountError_UnspecifiedFeerate() => Text('No feerate set.'),
         AmountError_UnspecifiedAmount() => null,
-        AmountError_NoAmountAvailable() => Text('No balance available.'),
+        AmountError_NoAmountAvailable() => Text(
+          selectedCoins == null
+              ? 'No balance available.'
+              : 'The selected coins can\'t cover the fee.',
+        ),
+        // Wraps, because on a narrow phone the selected-coins wording and a shortfall in
+        // bitcoin are wider than the field.
         AmountError_TargetExceedsAvailable(:final target, :final available) =>
-          Row(
-            mainAxisSize: MainAxisSize.min,
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text('Exceeds max by '),
-              amountDisplay(target - available),
+              Text(
+                selectedCoins == null
+                    ? 'Exceeds max by '
+                    : 'Exceeds the selected coins by ',
+              ),
+              // In bitcoin at a large text size the shortfall is wider than the field, and it
+              // shrinks rather than fade its last digits.
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: amountDisplay(target - available),
+              ),
             ],
           ),
+        AmountError_TooManyCoinsChosen(:final chosen, :final maxInputs) => Text(
+          tooManyCoinsChosen(chosen: chosen, maxInputs: maxInputs),
+        ),
+        AmountError_OnlyFrozenCoins() => Text(
+          'Your spendable coins are all frozen. Unfreeze one on the Coins page '
+          'to send.',
+        ),
+        AmountError_NeedsFrozenCoins() => Text(
+          'This amount needs your frozen coins. To send it, unfreeze them on '
+          'the Coins page.',
+        ),
         AmountError_UnspecifiedAddress() => Text('No recipient address.'),
         AmountError_AmountBelowDust(:final minNonDust) => Row(
           mainAxisSize: MainAxisSize.min,
@@ -442,6 +645,14 @@ class _WalletSendPageState extends State<WalletSendPage> {
         ),
       };
     }
+    if (selectedCoinsGone) amountErr = Text(_selectedCoinsGone);
+    // Enter and the done button advance on the same terms.
+    final canFinishAmount = amount != null && !selectedCoinsGone;
+    final sendMaxError = sendMaxErrorLine(
+      context,
+      isSendMax: state.isSendMax(recipient: 0),
+      amountErr: amountErr,
+    );
 
     final amountInputCard = Card.outlined(
       color: cardColor,
@@ -456,7 +667,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
             if (!state.isSendMax(recipient: 0))
               AmountInput(
                 model: amountController,
-                onSubmitted: (_) => amountDone(context),
+                onSubmitted: (_) {
+                  if (canFinishAmount) amountDone(context);
+                },
                 decoration: InputDecoration(
                   filled: false,
                   errorMaxLines: 2,
@@ -464,27 +677,43 @@ class _WalletSendPageState extends State<WalletSendPage> {
                   error: amountErr,
                 ),
               ),
+            CoinsRow(
+              selectedCount: selectedCoins,
+              onTap: () => pickCoins(context),
+            ),
+            if (sendMaxError != null) sendMaxError,
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
+                // Flexible, so on a narrow phone the button gets the width left beside ✓ and the
+                // balance moves under "Send Max" instead of past the card's edge.
                 Flexible(
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Flexible(
                         child: TextButton.icon(
-                          onPressed: (availableAmount ?? 0) == 0
+                          // Turning it off stays possible even when the chosen coins leave
+                          // nothing to send, or the amount field would stay hidden behind it.
+                          onPressed:
+                              (availableAmount ?? 0) == 0 &&
+                                  !state.isSendMax(recipient: 0)
                               ? null
                               : () => state.toggleSendMax(
                                   recipient: 0,
                                   fallbackAmount: amountController.amount,
                                 ),
-                          label: Row(
+                          label: Wrap(
                             spacing: 4.0,
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Text('Send Max'),
-                              SatoshiText(value: availableAmount),
+                              // A balance wider than its line at a large text size shrinks to
+                              // fit, so every digit still shows.
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: SatoshiText(value: availableAmount),
+                              ),
                             ],
                           ),
                           icon: Icon(
@@ -498,12 +727,12 @@ class _WalletSendPageState extends State<WalletSendPage> {
                           ),
                         ),
                       ),
-                      if ((availableAmount ?? 0) < balance) nonceLimitWarning,
+                      if (showNonceLimit) nonceLimitWarning,
                     ],
                   ),
                 ),
                 IconButton.filled(
-                  onPressed: amount == null ? null : () => amountDone(context),
+                  onPressed: canFinishAmount ? () => amountDone(context) : null,
                   icon: Icon(Icons.done),
                 ),
               ],
@@ -526,11 +755,18 @@ class _WalletSendPageState extends State<WalletSendPage> {
             trailing: '${selection.threshold()} required',
           ),
           Padding(
+            padding: const EdgeInsets.fromLTRB(12.0, 12.0, 12.0, 0.0),
+            child: LabelField(
+              controller: labelController,
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.all(12.0),
             child: SignerSelectionBuilder(
               selection: selection,
               builder: (context) => FilledButton(
-                onPressed: selection.remaining() == 0
+                onPressed: selection.remaining() == 0 && hasLabel
                     ? () => signersDone(context)
                     : null,
                 child: Text(
@@ -623,11 +859,20 @@ class _WalletSendPageState extends State<WalletSendPage> {
       unsignedTx = widget.superWallet.commitSend(
         coord: coord,
         plan: currentPlan,
+        label: labelController.text.trim(),
       );
     } catch (e) {
-      // The one real failure: a planned input was spent while this page was open. The plan is
-      // dead; send the user back to re-confirm the amount, which builds a fresh one.
-      showErrorSnackbar(context, 'Wallet changed while building: $e');
+      // The one real failure: a planned input was spent, or frozen, while this page was open.
+      // The plan is dead; send the user back to re-confirm the amount, which builds a fresh one.
+      // Under a manual choice that coin was one the user picked, and the fix is to pick again.
+      final selectedCoinsGone =
+          state.selectedCoins() != null && state.selectedCoinsUnavailable();
+      showErrorSnackbar(
+        context,
+        selectedCoinsGone
+            ? _selectedCoinsGone
+            : 'Wallet changed while building: $e',
+      );
       setState(() => pageIndex = SendPageIndex.amount);
       return;
     }
@@ -651,10 +896,36 @@ class _WalletSendPageState extends State<WalletSendPage> {
             accessStructureRef: access.accessStructureRef(),
             unsignedTx: unsignedTx,
             devices: selection.selected(),
+            superWallet: widget.superWallet,
           ),
         ),
       ),
     );
+  }
+
+  /// Opens the coin picker on the current choice and applies what comes back. The held plan
+  /// priced the old coins, so any change drops it.
+  Future<void> pickCoins(BuildContext context) async {
+    final current = state.selectedCoins()?.map((op) => op.toString()).toSet();
+    final chosen = await showBottomSheetOrDialog<List<Coin>>(
+      context,
+      title: Text('Choose coins'),
+      builder: (context, scrollController) => CoinPicker(
+        coins: widget.superWallet.listCoins(masterAppkey: widget.masterAppkey),
+        initiallySelected: current ?? {},
+        tipHeight: widget.superWallet.height(),
+        scrollController: scrollController,
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    setState(() => plan = null);
+    if (chosen.isEmpty) {
+      state.useAutomaticCoins();
+    } else {
+      state.setSelectedCoins(
+        outpoints: chosen.map((coin) => coin.outpoint).toList(),
+      );
+    }
   }
 
   void amountDone(BuildContext context) {
@@ -667,9 +938,16 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.missingFeerate => 'No feerate',
         TryFinishTxError.incompleteRecipientValues => 'No recipient amount',
         TryFinishTxError.insufficientBalance => 'Insufficient Balance',
-        TryFinishTxError.nonceLimitExceeded =>
-          'This amount needs more coins than your devices can sign at once. '
-              'Lower it, or consolidate your coins from the More menu',
+        TryFinishTxError.nonceLimitExceeded => switch (state.selectedCoins()) {
+          final chosen? => tooManyCoinsChosen(
+            chosen: chosen.length,
+            maxInputs: selection.maxSignableInputs(),
+          ),
+          null =>
+            'This amount needs more coins than your devices can sign at once. '
+                'Lower it, or consolidate your coins from the More menu',
+        },
+        TryFinishTxError.selectedCoinsUnavailable => _selectedCoinsGone,
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;

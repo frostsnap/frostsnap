@@ -56,12 +56,13 @@ class Wallet {
     return superWallet.addressesState(masterAppkey: masterAppkey);
   }
 
-  markAddressShared(int index) async {
-    return superWallet.markAddressShared(
-      masterAppkey: masterAppkey,
-      derivationIndex: index,
-    );
-  }
+  /// Reveal `address`, which the user is handing out, receive or change.
+  Future<bool> markAddressShared(AddressInfo address) =>
+      superWallet.markAddressShared(
+        masterAppkey: masterAppkey,
+        derivationIndex: address.index,
+        receive: address.external,
+      );
 }
 
 class WalletHome extends StatelessWidget {
@@ -400,6 +401,7 @@ class _TxListState extends State<TxList> {
                     tx: unbroadcastedTx.tx,
                     now: now,
                   );
+                  final label = txLabel(walletCtx, unbroadcastedTx.tx);
                   final session = unbroadcastedTx.activeSession;
                   if (session != null) {
                     final signingState = session.state();
@@ -422,6 +424,7 @@ class _TxListState extends State<TxList> {
                       ),
                       txDetails: txDetails,
                       signingState: signingState,
+                      label: label,
                     );
                   } else {
                     return TxSentOrReceivedTile(
@@ -455,6 +458,7 @@ class _TxListState extends State<TxList> {
                         },
                       ),
                       txDetails: txDetails,
+                      label: label,
                     );
                   }
                 });
@@ -487,6 +491,7 @@ class _TxListState extends State<TxList> {
                   );
                   return TxSentOrReceivedTile(
                     txDetails: txDetails,
+                    label: txLabel(walletCtx, transactions[index]),
                     onTap: () => showBottomSheetOrDialog(
                       context,
                       title: Text('Transaction Details'),
@@ -509,6 +514,12 @@ class _TxListState extends State<TxList> {
     );
   }
 }
+
+/// What `tx` is called in the wallet `walletCtx` names: its own label, else, for a received
+/// payment, the label of the address it pays.
+String? txLabel(WalletContext walletCtx, Transaction tx) => walletCtx
+    .superWallet
+    .txLabel(masterAppkey: walletCtx.masterAppkey, txid: tx.txid);
 
 class WalletDrawer extends StatelessWidget {
   final GlobalKey<ScaffoldState> scaffoldKey;
@@ -927,6 +938,7 @@ class WalletBottomBar extends StatelessWidget {
             scrollController: scrollController,
             superWallet: walletCtx.superWallet,
             masterAppkey: walletCtx.masterAppkey,
+            txStream: walletCtx.txStream,
           ),
         ),
       );
@@ -959,6 +971,7 @@ class WalletBottomBar extends StatelessWidget {
                   return TxSentOrReceivedTile(
                     txDetails: txDetails,
                     signingState: uncanonicalTx.activeSession?.state(),
+                    label: txLabel(walletCtx, uncanonicalTx.tx),
                     onTap: () {
                       Navigator.popUntil(context, (r) => r.isFirst);
                       showTxDetailsDialog(parentCtx, uncanonicalTx);

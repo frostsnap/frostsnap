@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
@@ -24,9 +25,9 @@ const nudgeFeerate = 10.0;
 /// Nudges the user to consolidate coins sitting past the recovery gap.
 ///
 /// A standard restore crawls addresses and stalls at the first unused stretch wider than its
-/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction
-/// consolidates those coins automatically (`plan_send` force-selects them); this banner exists
-/// so the user knows one is worth making.
+/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction whose coins
+/// the wallet chooses consolidates those coins automatically (`plan_send` force-selects them);
+/// this banner exists so the user knows one is worth making.
 class StrandedCoinsBanner extends StatefulWidget {
   const StrandedCoinsBanner({super.key});
 
@@ -103,7 +104,7 @@ class _StrandedCoinsBannerState extends State<StrandedCoinsBanner> {
                     children: [
                       Expanded(
                         child: Text(
-                          'Consolidate now, or let your next payment do it automatically',
+                          'Consolidate now, or your next payment consolidates automatically unless you choose its coins',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -155,7 +156,11 @@ class ConsolidatePage extends StatefulWidget {
     this.description,
   });
 
-  static Future<void> showWholeWallet(BuildContext context) {
+  /// [anyFrozen] is whether the wallet holds frozen coins, which the merge leaves where they are.
+  static Future<void> showWholeWallet(
+    BuildContext context, {
+    bool anyFrozen = false,
+  }) {
     final walletCtx = WalletContext.of(context)!;
     return showBottomSheetOrDialog(
       context,
@@ -165,7 +170,8 @@ class ConsolidatePage extends StatefulWidget {
           scrollController: scrollController,
           description:
               'Merges this wallet\'s coins into one. This links them together '
-              'on-chain; what is merged returns to this wallet, minus the fee.',
+              'on-chain; what is merged returns to this wallet, minus the fee.'
+              '${anyFrozen ? ' Frozen coins stay out of the merge.' : ''}',
           planner: (feerate, maxInputs) =>
               walletCtx.superWallet.planConsolidateWallet(
                 masterAppkey: walletCtx.masterAppkey,
@@ -193,6 +199,11 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
   bool estimateRunning = false;
   late final ScrollController scrollController;
   late final SignerSelection selection;
+
+  /// The consolidation's label. A consolidation is a send, and signing waits for a label the
+  /// same as for any other send.
+  final labelController = TextEditingController();
+  bool get hasLabel => hasVisibleText(labelController.text);
 
   @override
   void initState() {
@@ -226,6 +237,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
   void dispose() {
     stateSub?.cancel();
     state?.dispose();
+    labelController.dispose();
     if (widget.scrollController == null) scrollController.dispose();
     super.dispose();
   }
@@ -295,7 +307,11 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
     final fsCtx = FrostsnapContext.of(context)!;
     final UnsignedTx unsignedTx;
     try {
-      unsignedTx = walletCtx.superWallet.commitSend(coord: coord, plan: plan!);
+      unsignedTx = walletCtx.superWallet.commitSend(
+        coord: coord,
+        plan: plan!,
+        label: labelController.text.trim(),
+      );
     } catch (e) {
       // A planned input was spent while this page was open: the plan is dead. Replan — the
       // input set is recomputed, not chosen.
@@ -322,6 +338,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
             accessStructureRef: access.accessStructureRef(),
             unsignedTx: unsignedTx,
             devices: selection.selected(),
+            superWallet: walletCtx.superWallet,
           ),
         ),
       ),
@@ -438,11 +455,19 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
               trailing: '${selection.threshold()} required',
             ),
             Padding(
+              padding: const EdgeInsets.fromLTRB(12.0, 12.0, 12.0, 0.0),
+              child: LabelField(
+                controller: labelController,
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            Padding(
               padding: const EdgeInsets.all(12.0),
               child: SignerSelectionBuilder(
                 selection: selection,
                 builder: (context) => FilledButton(
-                  onPressed: plan != null && selection.remaining() == 0
+                  onPressed:
+                      plan != null && selection.remaining() == 0 && hasLabel
                       ? () => _sign(context)
                       : null,
                   child: Text(
@@ -532,35 +557,41 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
       ],
     );
 
-    return CustomScrollView(
-      controller: scrollController,
-      reverse: true,
-      shrinkWrap: true,
-      slivers: [
-        SliverSafeArea(
-          sliver: SliverToBoxAdapter(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                summary,
-                Padding(
-                  padding: EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0),
-                  child: Column(
-                    children: [
-                      if (feerateMatters)
-                        Padding(
-                          padding: EdgeInsets.symmetric(vertical: 12.0),
-                          child: etaInputCard,
-                        ),
-                      body,
-                    ],
+    // On a phone the page is a bottom sheet, which the keyboard would cover. The padding keeps
+    // the Label field and Sign above the keyboard. A dialog takes the keyboard out of the insets
+    // itself, so there the padding is zero.
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: CustomScrollView(
+        controller: scrollController,
+        reverse: true,
+        shrinkWrap: true,
+        slivers: [
+          SliverSafeArea(
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  summary,
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0),
+                    child: Column(
+                      children: [
+                        if (feerateMatters)
+                          Padding(
+                            padding: EdgeInsets.symmetric(vertical: 12.0),
+                            child: etaInputCard,
+                          ),
+                        body,
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

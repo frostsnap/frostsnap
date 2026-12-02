@@ -311,6 +311,17 @@ impl Transaction {
         self.sum_outputs(|s| s == spk.as_script())
     }
 
+    /// Whether the transaction spends one of the wallet's coins, which makes it a send of the
+    /// wallet whatever it pays the wallet back, and whatever other inputs it has.
+    #[frb(sync)]
+    pub fn spends_ours(&self) -> bool {
+        self.inner.input.iter().any(|txin| {
+            self.prevouts
+                .get(&txin.previous_output)
+                .is_some_and(|prevout| self.is_mine(&prevout.script_pubkey))
+        })
+    }
+
     /// Computes the net change in our owned balance: owned outputs minus owned inputs.
     ///
     /// Returns `None` if any owned input is missing a previous output.
@@ -395,6 +406,14 @@ pub struct _OutPoint {
     pub txid: Txid,
     /// The index of the referenced output in its transaction's vout.
     pub vout: u32,
+}
+
+#[frb(external)]
+impl OutPoint {
+    /// `txid:vout` — what the app keys a coin by, since the bridge gives each decoded outpoint its
+    /// own identity and `==` cannot tell two of the same coin apart.
+    #[frb(sync)]
+    pub fn to_string(&self) -> String {}
 }
 
 #[frb(mirror(ConfirmationTime, unignore))]
@@ -778,11 +797,27 @@ mod test {
             }],
         });
         selection.select(device).unwrap();
+        // A PSBT is read through the key's wallet, which refuses one spending a frozen coin. None
+        // is here.
+        let w = crate::test_wallet::TestWallet::with_key(key());
+        let mut wallet = w.super_wallet.inner.lock().unwrap();
 
-        UnsignedTx::from_psbt(&psbt_with_owned_inputs(2), key(), &mut selection).unwrap();
+        UnsignedTx::from_psbt(
+            &psbt_with_owned_inputs(2),
+            key(),
+            &mut wallet,
+            &mut selection,
+        )
+        .unwrap();
         assert_eq!(selection.selected(), vec![device]);
 
-        UnsignedTx::from_psbt(&psbt_with_owned_inputs(3), key(), &mut selection).unwrap();
+        UnsignedTx::from_psbt(
+            &psbt_with_owned_inputs(3),
+            key(),
+            &mut wallet,
+            &mut selection,
+        )
+        .unwrap();
         assert!(selection.selected().is_empty());
         assert_eq!(
             selection.rows()[0].refusal,
