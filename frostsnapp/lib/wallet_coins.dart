@@ -2,8 +2,10 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
+import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 
@@ -45,6 +47,9 @@ class CoinTile extends StatelessWidget {
   /// A line under the tags saying why the row is the way it is.
   final String? note;
 
+  /// What a screen reader says a tap on the row does.
+  final String? onTapHint;
+
   const CoinTile({
     super.key,
     required this.coin,
@@ -54,6 +59,7 @@ class CoinTile extends StatelessWidget {
     this.onTap,
     this.enabled = true,
     this.note,
+    this.onTapHint,
   });
 
   @override
@@ -62,7 +68,7 @@ class CoinTile extends StatelessWidget {
     final keychain = coin.isChange
         ? 'Change #${coin.derivationIndex}'
         : 'Receive #${coin.derivationIndex}';
-    return ListTile(
+    final tile = ListTile(
       enabled: enabled,
       onTap: onTap,
       leading: leading,
@@ -76,6 +82,17 @@ class CoinTile extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         spacing: 4,
         children: [
+          // One line, under the amount rather than beside it, so a long label never takes
+          // width from the amount.
+          if (coin.label case final label?)
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurface,
+              ),
+            ),
           Text(
             shortAddress(coin.address),
             style: monospaceTextStyle.copyWith(
@@ -100,6 +117,8 @@ class CoinTile extends StatelessWidget {
         ],
       ),
     );
+    final hint = onTapHint;
+    return hint == null ? tile : Semantics(onTapHint: hint, child: tile);
   }
 }
 
@@ -179,6 +198,8 @@ class CoinsPage extends StatelessWidget {
                         coin: coins[index],
                         tipHeight: tipHeight,
                         trailing: _FreezeButton(coin: coins[index]),
+                        onTap: () => _editLabel(context, coins[index]),
+                        onTapHint: 'Edit label',
                       ),
                     ),
             ),
@@ -187,6 +208,29 @@ class CoinsPage extends StatelessWidget {
       },
     );
   }
+}
+
+/// Label a coin, or change its label. The editor starts from the coin's own label, with the
+/// label it inherits as the hint when it has none, and what the user saves becomes the coin's
+/// own label.
+void _editLabel(BuildContext context, Coin coin) {
+  final walletCtx = WalletContext.of(context)!;
+  final ref = LabelRefFfi.output(coinKey(coin));
+  final own = walletCtx.superWallet.label(
+    masterAppkey: walletCtx.masterAppkey,
+    r: ref,
+  );
+  editLabel(
+    context,
+    title: 'Coin',
+    current: own,
+    inherited: coin.label,
+    save: (label) => walletCtx.superWallet.setLabel(
+      masterAppkey: walletCtx.masterAppkey,
+      r: ref,
+      label: label,
+    ),
+  );
 }
 
 class _CoinsSummary extends StatelessWidget {

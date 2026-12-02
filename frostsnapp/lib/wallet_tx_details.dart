@@ -12,6 +12,7 @@ import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/id_ext.dart';
+import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/signing_driver.dart';
 import 'package:frostsnap/snackbar.dart';
@@ -21,6 +22,7 @@ import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
+import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
@@ -217,12 +219,17 @@ class TxSentOrReceivedTile extends StatelessWidget {
   final bool hideSubtitle;
   final void Function()? onTap;
 
+  /// The user's label for the transaction. A labelled row leads with the label and moves the
+  /// type down beside the time.
+  final String? label;
+
   const TxSentOrReceivedTile({
     super.key,
     required this.txDetails,
     this.signingState,
     this.hideSubtitle = false,
     this.onTap,
+    this.label,
   });
 
   bool get signingDone => signingState == null || isSigningDone(signingState!);
@@ -238,6 +245,18 @@ class TxSentOrReceivedTile extends StatelessWidget {
         ? Colors.redAccent.harmonizeWith(theme.colorScheme.primary)
         : Colors.green.harmonizeWith(theme.colorScheme.primary);
 
+    final kind = signingDone
+        ? needsBroadcast
+              ? 'Signed'
+              : txDetails.isSend
+              ? (txDetails.isConfirmed ? 'Sent' : 'Sending...')
+              : (txDetails.isConfirmed ? 'Received' : 'Receiving...')
+        : 'Signing...';
+    final when = signingDone
+        ? txDetails.lastUpdateString
+        : '${signingState!.neededFrom.length - signingState!.gotShares.length} signatures left';
+    final label = this.label;
+
     return ListTile(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12.0)),
       contentPadding: EdgeInsets.symmetric(horizontal: 16),
@@ -246,17 +265,9 @@ class TxSentOrReceivedTile extends StatelessWidget {
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
           Flexible(
-            child: Text(
-              signingDone
-                  ? needsBroadcast
-                        ? 'Signed'
-                        : txDetails.isSend
-                        ? (txDetails.isConfirmed ? 'Sent' : 'Sending...')
-                        : (txDetails.isConfirmed ? 'Received' : 'Receiving...')
-                  : 'Signing...',
-              overflow: TextOverflow.fade,
-              softWrap: false,
-            ),
+            child: label == null
+                ? Text(kind, overflow: TextOverflow.fade, softWrap: false)
+                : Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           Expanded(
             flex: 2,
@@ -268,17 +279,16 @@ class TxSentOrReceivedTile extends StatelessWidget {
           ),
         ],
       ),
+      // Without its time, a labelled row still says what kind of transaction it is.
       subtitle: hideSubtitle
-          ? null
+          ? (label == null ? null : Text(kind))
           : Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               mainAxisSize: MainAxisSize.max,
               children: [
                 Flexible(
                   child: Text(
-                    signingDone
-                        ? txDetails.lastUpdateString
-                        : '${signingState!.neededFrom.length - signingState!.gotShares.length} signatures left',
+                    label == null ? when : '$kind · $when',
                     overflow: TextOverflow.fade,
                   ),
                 ),
@@ -602,6 +612,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
                     txDetails: txDetails,
                     signingState: signingState,
                     hideSubtitle: true,
+                    label: txLabel(WalletContext.of(context)!, txDetails.tx),
                   ),
                 ),
               ),
@@ -623,6 +634,9 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
                     dense: true,
                     showConfirmations: !widget.isSigning,
                     signingState: signingState,
+                    // The header shows the label too. No sync announces a send's new label
+                    // until the send is broadcast, so the edit itself redraws the header.
+                    onLabelChanged: () => setState(() {}),
                   ),
                 ),
               ),
@@ -1020,6 +1034,7 @@ Widget buildDetailsColumn(
   bool dense = true,
   bool showConfirmations = true,
   SigningState? signingState,
+  VoidCallback? onLabelChanged,
 }) {
   const contentPadding = EdgeInsets.symmetric(horizontal: 16);
   final walletCtx = WalletContext.of(context)!;
@@ -1028,6 +1043,15 @@ Widget buildDetailsColumn(
   final feerate = txDetails.tx.feerate;
   return Column(
     children: [
+      _TxLabelRow(
+        tx: txDetails.tx,
+        // A send by what it spends, not by its balance: a payjoin pays the wallet back more
+        // than it spends, yet signing it required a label.
+        isSend: txDetails.tx.spendsOurs(),
+        dense: dense,
+        contentPadding: contentPadding,
+        onChanged: onLabelChanged,
+      ),
       if (txDetails.isSend)
         ...txDetails.tx.recipients().where((info) => !info.isMine).map((info) {
           final address = info.address(network: walletCtx.network)?.toString();
@@ -1149,6 +1173,79 @@ Widget buildDetailsColumn(
       ),
     ],
   );
+}
+
+/// The transaction's label, tapped to change it. Reads the label each build and rebuilds after
+/// an edit, so the row shows the new label whichever screen it sits in, and tells `onChanged`.
+/// A send's label is replace-only, like an address label: signing required one.
+class _TxLabelRow extends StatefulWidget {
+  final Transaction tx;
+  final bool isSend;
+  final bool dense;
+  final EdgeInsetsGeometry contentPadding;
+  final VoidCallback? onChanged;
+
+  const _TxLabelRow({
+    required this.tx,
+    required this.isSend,
+    required this.dense,
+    required this.contentPadding,
+    this.onChanged,
+  });
+
+  @override
+  State<_TxLabelRow> createState() => _TxLabelRowState();
+}
+
+class _TxLabelRowState extends State<_TxLabelRow> {
+  @override
+  Widget build(BuildContext context) {
+    final walletCtx = WalletContext.of(context)!;
+    final theme = Theme.of(context);
+    final ref = LabelRefFfi.tx(widget.tx.txid);
+    final shown = walletCtx.superWallet.txLabel(
+      masterAppkey: walletCtx.masterAppkey,
+      txid: widget.tx.txid,
+    );
+    return Semantics(
+      onTapHint: 'Edit label',
+      child: ListTile(
+        dense: widget.dense,
+        contentPadding: widget.contentPadding,
+        leading: Text('Label'),
+        // Two lines at most: the whole label is a tap away, in the editor.
+        title: Text(
+          shown ?? 'None',
+          textAlign: TextAlign.end,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: shown == null
+              ? TextStyle(color: theme.colorScheme.onSurfaceVariant)
+              : null,
+        ),
+        trailing: Icon(Icons.edit_rounded, size: 18),
+        onTap: () async {
+          await editLabel(
+            context,
+            title: 'Transaction',
+            current: walletCtx.superWallet.label(
+              masterAppkey: walletCtx.masterAppkey,
+              r: ref,
+            ),
+            inherited: shown,
+            required: widget.isSend,
+            save: (label) => walletCtx.superWallet.setTxLabel(
+              masterAppkey: walletCtx.masterAppkey,
+              tx: widget.tx,
+              label: label,
+            ),
+          );
+          if (mounted) setState(() {});
+          widget.onChanged?.call();
+        },
+      ),
+    );
+  }
 }
 
 Future<void> rebroadcastAction(
