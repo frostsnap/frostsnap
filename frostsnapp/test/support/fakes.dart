@@ -1,4 +1,5 @@
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
+import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 
 /// Settings with fixed streams, so widgets that read [SettingsContext] can be
@@ -77,6 +78,18 @@ class FakeTx implements Transaction {
   List<TxOutInfo> recipients() => [
     for (final mine in outputsMine) FakeOutput(isMine: mine),
   ];
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class FakeKey implements FrostKey {
+  final String name;
+
+  FakeKey(this.name);
+
+  @override
+  String keyName() => name;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

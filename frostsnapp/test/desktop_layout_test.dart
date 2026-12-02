@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/desktop_wallet_view.dart';
+import 'package:frostsnap/desktop/status_bar.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
@@ -82,6 +83,7 @@ void main() {
   ) async {
     await pumpHome(tester, desktopWindow);
     expect(find.byType(DesktopWalletView), findsOneWidget);
+    expect(find.byType(DesktopStatusBar), findsOneWidget);
     expect(find.text('Savings'), findsWidgets);
     expect(find.byType(TxList), findsNothing);
     expect(find.byType(WalletBottomBar), findsNothing);
@@ -92,12 +94,14 @@ void main() {
     expect(find.byType(TxList), findsOneWidget);
     expect(find.byType(WalletBottomBar), findsOneWidget);
     expect(find.byType(DesktopWalletView), findsNothing);
+    expect(find.byType(DesktopStatusBar), findsNothing);
   }, variant: phones);
 
   testWidgets('phones keep the phone layout on a wide screen', (tester) async {
     await pumpHome(tester, desktopWindow);
     expect(find.byType(TxList), findsOneWidget);
     expect(find.byType(DesktopWalletView), findsNothing);
+    expect(find.byType(DesktopStatusBar), findsNothing);
   }, variant: phones);
 
   for (final brightness in Brightness.values) {

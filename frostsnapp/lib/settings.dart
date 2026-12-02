@@ -865,7 +865,7 @@ class ChainStatusIcon extends StatelessWidget {
           IconButton(
             iconSize: iconSize,
             icon: Icon(iconData, color: iconColor),
-            onPressed: () => _showServerStatusSheet(context),
+            onPressed: () => showServerStatusSheet(context, chainStatus),
           ),
           if (chainStatus.state == ChainStatusState.connecting)
             Positioned(
@@ -895,7 +895,12 @@ class ChainStatusIcon extends StatelessWidget {
     );
   }
 
-  void _showServerStatusSheet(BuildContext context) {
+  /// The wallet's primary and backup servers, to switch between or turn off.
+  /// [chainStatus] shows until the live status arrives.
+  static void showServerStatusSheet(
+    BuildContext context,
+    ChainStatus chainStatus,
+  ) {
     final walletCtx = WalletContext.of(context);
     if (walletCtx == null) return;
 
