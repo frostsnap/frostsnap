@@ -213,7 +213,7 @@ impl CoordSuperWallet {
                 .filter_map(|tx| {
                     Some(
                         self.tx_graph.graph().calculate_fee(&tx).ok()?.to_sat() as f32
-                            / tx.weight().to_wu() as f32,
+                            / tx.vsize() as f32,
                     )
                 })
                 .collect::<Vec<_>>();
@@ -1105,6 +1105,40 @@ pub(crate) mod test {
             .next()
             .expect("send has a change output");
         assert_eq!(change_index, 1);
+    }
+
+    /// The long-term feerate guess is in sat/vB, the unit `FeeRate::from_sat_per_vb` takes. Read
+    /// in sat/wu it came out a quarter of the real rate, so spending change later looked cheap
+    /// and change was kept where its whole value was cheaper burned as fee.
+    #[test]
+    fn change_worth_less_than_its_cost_at_the_historical_feerate_is_dropped() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        let plan_at_10 = |f: &mut Fixture, sats| {
+            f.wallet
+                .plan_send(f.master_appkey, [(f.recipient.clone(), Some(sats))], 10.0)
+                .unwrap()
+        };
+        // The guess averages every tx whose fee it can price. The fixture's funding tx spends a
+        // null prevout, so bdk prices it as a coinbase at zero; with this send at 10 sat/vB, the
+        // guess is 5.
+        let history = plan_at_10(&mut f, 10_000);
+        let tx = f
+            .wallet
+            .commit_send(&history, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx);
+
+        // At 10 sat/vB now and 5 later, change costs 43 vB to create and 57.5 vB to spend: about
+        // 718 sats, or 502 with the guess a quarter of the rate. 600 sats sits between the two.
+        let base = 500_000;
+        let change = plan_at_10(&mut f, base).change_value.expect("ample change");
+        let plan = plan_at_10(&mut f, base + change - 600);
+        assert_eq!(
+            plan.change_value, None,
+            "600 sats of change costs more than it holds"
+        );
     }
 
     /// A fixed input or change position lets a chain observer pick out our transactions and our
