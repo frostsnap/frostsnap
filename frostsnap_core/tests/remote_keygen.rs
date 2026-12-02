@@ -650,18 +650,22 @@ fn certification_from_invalid_device_id_returns_error() {
     let keygen_id = begin.keygen_id;
     run.start_remote_keygen(begin, &mut rng);
 
-    // Run until we observe a Certification broadcast in flight (so coord 0 is in
-    // WaitingForCertificates), grab a real CertVrfProof, and replay it from an invalid DeviceId.
+    // Run until coordinator 0 broadcasts its own Certification (proving coord 0 has
+    // transitioned into WaitingForCertificates), then replay that proof from an invalid DeviceId.
+    let coord0_id = run.coordinator_ids()[0];
     let mut stolen_proof = None;
     run.run_until(&mut DefaultEnv, &mut rng, |run| {
         for msg in &run.message_queue {
             if let Send::Broadcast {
+                from,
                 payload: BroadcastPayload::RemoteKeygen(RemoteKeygenPayload::Certification(proof)),
                 ..
             } = msg
             {
-                stolen_proof = Some(proof.clone());
-                return true;
+                if *from == coord0_id {
+                    stolen_proof = Some(proof.clone());
+                    return true;
+                }
             }
         }
         false
@@ -784,4 +788,198 @@ fn buffered_acks_behind_phase_completing_certifications_are_preserved() {
         .coordinator
         .finalize_remote_keygen(keygen_id, TEST_ENCRYPTION_KEY, &mut rng2)
         .expect("buffered Acks behind phase-completing Certifications must reach NeedsFinalize");
+}
+
+#[test]
+fn early_invalid_buffered_messages_do_not_deadlock_phase_transition() {
+    use frostsnap_core::coordinator::{
+        CoordinatorSend, CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage,
+    };
+    use frostsnap_core::message::keygen::Keygen;
+    use frostsnap_core::message::CoordinatorToDeviceMessage;
+    use frostsnap_core::test::TEST_ENCRYPTION_KEY;
+    use frostsnap_core::SessionHash;
+
+    // Run 1: capture valid broadcasts from a deterministic keygen.
+    let mut rng1 = ChaCha20Rng::seed_from_u64(201);
+    let mut run1 = Run::generate_remote(&[1, 1], &mut rng1);
+    let begin1 = BeginKeygen::new(
+        run1.all_device_ids(),
+        2,
+        "invalid buffered".into(),
+        KeyPurpose::Test,
+        &mut rng1,
+    );
+    let keygen_id = begin1.keygen_id;
+    run1.start_remote_keygen(begin1, &mut rng1);
+
+    let mut all_broadcasts: Vec<RemoteKeygenMessage> = Vec::new();
+    run1.run_until(&mut DefaultEnv, &mut rng1, |run| {
+        for msg in &run.message_queue {
+            if let Send::Broadcast {
+                from,
+                payload: BroadcastPayload::RemoteKeygen(payload),
+                ..
+            } = msg
+            {
+                let rk = RemoteKeygenMessage {
+                    from: *from,
+                    payload: payload.clone(),
+                };
+                if !all_broadcasts.contains(&rk) {
+                    all_broadcasts.push(rk);
+                }
+            }
+        }
+        false
+    })
+    .unwrap();
+
+    let coord0_id = run1.coordinator_ids()[0];
+    let coord1_id = run1.coordinator_ids()[1];
+    let device0_id = run1.all_device_ids()[0];
+    let mut inputs_for_0 = Vec::new();
+    let mut certs_for_0 = Vec::new();
+    let mut acks_for_0 = Vec::new();
+    let mut coord0_proof = None;
+    for msg in all_broadcasts {
+        if msg.from == coord0_id {
+            if let RemoteKeygenPayload::Certification(proof) = msg.payload {
+                coord0_proof = Some(proof);
+            }
+            continue;
+        }
+        match msg.payload {
+            RemoteKeygenPayload::Input(_) => inputs_for_0.push(msg),
+            RemoteKeygenPayload::Certification(_) => certs_for_0.push(msg),
+            RemoteKeygenPayload::Ack(_) => acks_for_0.push(msg),
+        }
+    }
+    let mismatched_proof = coord0_proof.expect("coord 0 should broadcast a certification");
+
+    // Run 2: inject an early invalid Certification (wrong VRF proof for coord 1) and an early
+    // invalid Ack (wrong session hash for device 0) BEFORE the valid buffered messages, while
+    // coord 0 is still in WaitingForInputs.
+    let mut rng2 = ChaCha20Rng::seed_from_u64(201);
+    let mut run2 = Run::generate_remote(&[1, 1], &mut rng2);
+    let begin2 = BeginKeygen::new(
+        run2.all_device_ids(),
+        2,
+        "invalid buffered".into(),
+        KeyPurpose::Test,
+        &mut rng2,
+    );
+    let coord_ids = run2.coordinator_ids();
+    let local_devs = run2.participants[0].devices.keys().copied().collect();
+    let kp0 = run2.participants[0].keypair;
+    run2.participants[0]
+        .coordinator
+        .begin_remote_keygen(begin2, &coord_ids, &local_devs, kp0, &mut rng2)
+        .unwrap();
+
+    // Spam 300 early messages from an unknown sender to ensure unknown senders cannot
+    // fill the future-phase buffer and crowd out legitimate buffered messages.
+    let stranger = DeviceId([0x42; 33]);
+    for _ in 0..300 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(
+                keygen_id,
+                RemoteKeygenMessage {
+                    from: stranger,
+                    payload: RemoteKeygenPayload::Certification(mismatched_proof.clone()),
+                },
+            )
+            .unwrap();
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(
+                keygen_id,
+                RemoteKeygenMessage {
+                    from: stranger,
+                    payload: RemoteKeygenPayload::Ack(SessionHash([0xAA; 32])),
+                },
+            )
+            .unwrap();
+    }
+
+    // Early invalid Certification attributed to coord 1 (proof was generated by coord 0).
+    run2.participants[0]
+        .coordinator
+        .apply_keygen_message(
+            keygen_id,
+            RemoteKeygenMessage {
+                from: coord1_id,
+                payload: RemoteKeygenPayload::Certification(mismatched_proof),
+            },
+        )
+        .unwrap();
+
+    // Early invalid Ack with wrong session hash from a known device.
+    run2.participants[0]
+        .coordinator
+        .apply_keygen_message(
+            keygen_id,
+            RemoteKeygenMessage {
+                from: device0_id,
+                payload: RemoteKeygenPayload::Ack(SessionHash([0xFF; 32])),
+            },
+        )
+        .unwrap();
+
+    // Valid buffered Certifications and Acks behind the invalid ones.
+    for cert in certs_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, cert)
+            .unwrap();
+    }
+    for ack in acks_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, ack)
+            .unwrap();
+    }
+
+    // Now feed the Inputs that trigger WaitingForInputs -> WaitingForCertificates -> WaitingForAcks -> NeedsFinalize.
+    let mut all_sends = Vec::new();
+    for input in inputs_for_0 {
+        let sends = run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, input)
+            .expect("invalid buffered messages must not fail or discard phase-transition sends");
+        all_sends.extend(sends);
+    }
+
+    let saw_certify_please = all_sends.iter().any(|s| {
+        matches!(
+            s,
+            CoordinatorSend::ToDevice {
+                message: CoordinatorToDeviceMessage::KeyGen(Keygen::CertifyPlease { .. }),
+                ..
+            }
+        )
+    });
+    let saw_check_keygen = all_sends.iter().any(|s| {
+        matches!(
+            s,
+            CoordinatorSend::ToUser(CoordinatorToUserMessage::KeyGen {
+                inner: CoordinatorToUserKeyGenMessage::CheckKeyGen { .. },
+                ..
+            })
+        )
+    });
+    assert!(
+        saw_certify_please,
+        "CertifyPlease must still be emitted when an invalid buffered Certification precedes valid ones"
+    );
+    assert!(
+        saw_check_keygen,
+        "CheckKeyGen must still be emitted when an invalid buffered Ack precedes valid ones"
+    );
+
+    run2.participants[0]
+        .coordinator
+        .finalize_remote_keygen(keygen_id, TEST_ENCRYPTION_KEY, &mut rng2)
+        .expect("DKG must complete cleanly despite early invalid buffered messages");
 }

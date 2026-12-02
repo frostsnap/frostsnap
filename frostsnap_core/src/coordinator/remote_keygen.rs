@@ -32,6 +32,11 @@ use sha2::Sha256;
 
 const MSG_KIND: &str = "remote_keygen";
 
+/// Most early messages of one kind buffered from one sender for later phases of a keygen. A
+/// party sends one of each kind, and the second slot leaves room for a stray copy. One sender
+/// can never crowd out the others.
+const MAX_BUFFERED_PER_SENDER_AND_KIND: usize = 2;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
     pub(super) active_keygens: BTreeMap<KeygenId, RemoteKeygenState>,
@@ -71,6 +76,20 @@ impl RemoteKeygenState {
             keygen_id,
             buffered: vec![],
             phase,
+        }
+    }
+
+    /// Holds a message for a later phase, unless its sender already fills its share of the
+    /// buffer for that kind of message.
+    fn buffer_early(&mut self, msg: RemoteKeygenMessage) {
+        let kind = core::mem::discriminant(&msg.payload);
+        let held = self
+            .buffered
+            .iter()
+            .filter(|m| m.from == msg.from && core::mem::discriminant(&m.payload) == kind)
+            .count();
+        if held < MAX_BUFFERED_PER_SENDER_AND_KIND {
+            self.buffered.push(msg);
         }
     }
 }
@@ -231,10 +250,20 @@ fn process_remote_keygen_msg(
                 ref mut certifier, ..
             } = state.phase
             else {
-                state.buffered.push(RemoteKeygenMessage {
-                    from,
-                    payload: RemoteKeygenPayload::Certification(vrf_cert),
-                });
+                if let RemoteKeygenPhase::WaitingForInputs {
+                    ref coordinator_ids,
+                    ..
+                } = state.phase
+                {
+                    let is_known_party =
+                        coordinator_ids.contains(&from) || state.devices_in_order.contains(&from);
+                    if is_known_party {
+                        state.buffer_early(RemoteKeygenMessage {
+                            from,
+                            payload: RemoteKeygenPayload::Certification(vrf_cert),
+                        });
+                    }
+                }
                 return Ok(vec![]);
             };
 
@@ -296,10 +325,17 @@ fn process_remote_keygen_msg(
                 ref mut acks,
             } = state.phase
             else {
-                state.buffered.push(RemoteKeygenMessage {
-                    from,
-                    payload: RemoteKeygenPayload::Ack(session_hash),
-                });
+                let is_future_phase = matches!(
+                    state.phase,
+                    RemoteKeygenPhase::WaitingForInputs { .. }
+                        | RemoteKeygenPhase::WaitingForCertificates { .. }
+                );
+                if is_future_phase && state.devices_in_order.contains(&from) {
+                    state.buffer_early(RemoteKeygenMessage {
+                        from,
+                        payload: RemoteKeygenPayload::Ack(session_hash),
+                    });
+                }
                 return Ok(vec![]);
             };
 
@@ -621,10 +657,10 @@ impl super::FrostCoordinator {
                 let tag = core::mem::discriminant(&state.phase);
                 match process_remote_keygen_msg(state, keygen_id, msg, self.keygen_fingerprint) {
                     Ok(extra) => outgoing.extend(extra),
-                    Err(e) => {
-                        state.buffered.extend(buffered);
-                        return Err(e);
-                    }
+                    // Drop invalid buffered messages rather than aborting: the triggering
+                    // message already mutated `state.phase` and queued `outgoing`, so
+                    // returning `Err` here would discard those sends and deadlock DKG.
+                    Err(_) => continue,
                 }
                 if core::mem::discriminant(&state.phase) != tag {
                     state.buffered.extend(buffered);
@@ -680,5 +716,44 @@ impl super::FrostCoordinator {
             keygen_id,
             device_to_share_index,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(byte: u8) -> DeviceId {
+        DeviceId([byte; 33])
+    }
+
+    fn ack(from: DeviceId, byte: u8) -> RemoteKeygenMessage {
+        RemoteKeygenMessage {
+            from,
+            payload: RemoteKeygenPayload::Ack(SessionHash([byte; 32])),
+        }
+    }
+
+    #[test]
+    fn early_buffer_holds_two_messages_of_a_kind_per_sender() {
+        let (flooder, other) = (device(1), device(2));
+        let mut state = RemoteKeygenState::new(
+            vec![flooder, other],
+            BTreeSet::new(),
+            "buffer".into(),
+            KeyPurpose::Test,
+            KeygenId([0; 16]),
+            RemoteKeygenPhase::Transitioning,
+        );
+        for byte in 0..10 {
+            state.buffer_early(ack(flooder, byte));
+        }
+        state.buffer_early(ack(other, 0xAA));
+
+        let from = |sender| state.buffered.iter().filter(|m| m.from == sender).count();
+        assert_eq!(from(flooder), MAX_BUFFERED_PER_SENDER_AND_KIND);
+        assert_eq!(from(other), 1);
+        // The flooder's first two acks stay and later ones are dropped.
+        assert_eq!(state.buffered[..2], [ack(flooder, 0), ack(flooder, 1)]);
     }
 }
