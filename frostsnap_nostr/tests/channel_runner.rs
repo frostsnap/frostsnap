@@ -1518,3 +1518,49 @@ async fn decode_bincode_enforces_one_mib_payload_limit() {
         "expected DecodeError::LimitExceeded for oversized length claim, got {claimed_err:?}",
     );
 }
+
+#[tokio::test]
+async fn fetch_init_event_with_a_pinned_id_ignores_an_older_forgery() {
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let poster = connect_client(&relay_url).await;
+    let creation = |content: &str| {
+        EventBuilder::new(Kind::ChannelCreation, content)
+            .sign_with_keys(&Keys::generate())
+            .unwrap()
+    };
+    let a_minute_ago = Timestamp::from_secs(Timestamp::now().as_secs() - 60);
+
+    // The forgery is older, so a lookup for the oldest creation event would pick it.
+    let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x62; 16]));
+    let real = creation("real");
+    let forged = creation("forged");
+    for (inner, at) in [(&forged, Some(a_minute_ago)), (&real, None)] {
+        let outer = wrap_signed_inner_event(&channel_keys, inner, at);
+        assert!(!poster.send_event(&outer).await.unwrap().success.is_empty());
+    }
+    let unpinned = ChannelRunner::new(channel_keys.clone())
+        .with_creation_check(|_| true)
+        .fetch_init_event(&connect_client(&relay_url).await)
+        .await
+        .unwrap();
+    assert_eq!(unpinned.map(|event| event.id), Some(forged.id));
+    let pinned = real.id;
+    let found = ChannelRunner::new(channel_keys)
+        .with_creation_check(move |event| event.id == pinned)
+        .fetch_init_event(&connect_client(&relay_url).await)
+        .await
+        .unwrap();
+    assert_eq!(found.map(|event| event.id), Some(real.id));
+
+    // With only the forgery on the relay, the pinned lookup finds nothing.
+    let lonely_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x63; 16]));
+    let outer = wrap_signed_inner_event(&lonely_keys, &creation("forged"), Some(a_minute_ago));
+    assert!(!poster.send_event(&outer).await.unwrap().success.is_empty());
+    let found = ChannelRunner::new(lonely_keys)
+        .with_creation_check(move |event| event.id == pinned)
+        .fetch_init_event(&connect_client(&relay_url).await)
+        .await
+        .unwrap();
+    assert!(found.is_none());
+}

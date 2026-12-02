@@ -1930,3 +1930,75 @@ async fn bitcoin_sign_request_correlates_observed_outgoing_transaction() {
         }]
     );
 }
+
+#[tokio::test]
+async fn member_keeps_saved_owners_when_a_forged_creation_event_arrives() {
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let (_run, key_context, init_data, _asref) =
+        build_wallet_fixture(&[1, 1], 2, KeyPurpose::Test, 71);
+    let channel_keys = ChannelKeys::from_access_structure_id(&key_context.access_structure_id());
+
+    // Mallory's creation event is a minute older and gives the second member's share to
+    // Mallory.
+    let mallory = Keys::generate();
+    let mallory_pk: PublicKey = mallory.public_key().into();
+    let mut forged = init_data.clone();
+    forged.participants[1].pubkey = mallory_pk;
+    let forged_inner = forged.to_channel_creation_event().unwrap();
+    let inner_json = serde_json::to_string(&forged_inner).unwrap();
+    let conversation_key = ConversationKey::new(channel_keys.shared_secret);
+    let encrypted = v2::encrypt_to_bytes(&conversation_key, inner_json.as_bytes()).unwrap();
+    let forged_outer = EventBuilder::new(Kind::Custom(4), BASE64.encode(encrypted))
+        .custom_created_at(Timestamp::from_secs(Timestamp::now().as_secs() - 60))
+        .tag(Tag::custom(
+            TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
+            vec![channel_keys.channel_id_hex()],
+        ))
+        .sign_with_keys(&Keys::generate())
+        .unwrap();
+    let attacker = connect_client(&relay_url).await;
+    assert!(!attacker
+        .send_event(&forged_outer)
+        .await
+        .unwrap()
+        .success
+        .is_empty());
+
+    // The member saved the real owners from its keygen, and the creator publishes the real
+    // creation event.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _member = ChannelClient::new(key_context.clone(), None)
+        .with_share_owners(init_data.participants.clone())
+        .run(
+            connect_client(&relay_url).await,
+            IndexedChannelSink {
+                index: 1,
+                tx: tx.clone(),
+            },
+            imported_identity(&Keys::generate()),
+        )
+        .await
+        .unwrap();
+    let _creator = ChannelClient::new(key_context, Some(init_data.clone()))
+        .run(
+            connect_client(&relay_url).await,
+            IndexedChannelSink { index: 0, tx },
+            imported_identity(&Keys::generate()),
+        )
+        .await
+        .unwrap();
+
+    let real_owner = init_data.participants[1].pubkey;
+    let participants = tokio::time::timeout(EVENT_TIMEOUT, async {
+        loop {
+            if let Some((1, ChannelEvent::ChannelState { participants, .. })) = rx.recv().await {
+                break participants;
+            }
+        }
+    })
+    .await
+    .expect("the member saw the real creation event");
+    assert!(participants.iter().any(|p| p.pubkey == real_owner));
+    assert!(participants.iter().all(|p| p.pubkey != mallory_pk));
+}

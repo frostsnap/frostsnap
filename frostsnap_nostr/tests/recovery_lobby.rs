@@ -17,8 +17,8 @@ use frostsnap_nostr::channel::{
 use frostsnap_nostr::channel_runner::{ChannelMessageDraft, NostrProfile};
 use frostsnap_nostr::keygen::DeviceKind;
 use frostsnap_nostr::recovery::{
-    RecoveryChannelMetadata, RecoveryLobbyClient, RecoveryLobbyEvent, RecoveryLobbyMessage,
-    RecoveryLobbyState, SharePost, KIND_FROSTSNAP_RECOVERY_LOBBY,
+    PendingFinish, RecoveryChannelMetadata, RecoveryLobbyClient, RecoveryLobbyEvent,
+    RecoveryLobbyMessage, RecoveryLobbyState, SharePost, KIND_FROSTSNAP_RECOVERY_LOBBY,
 };
 use frostsnap_nostr::{EventId, NostrIdentity, Nsec, PublicKey, ToBech32};
 use nostr_relay_builder::prelude::*;
@@ -372,11 +372,13 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
         assert!(st.finished.is_none(), "non-leader Finish must be ignored");
     }
 
-    // Leader publishing Finish with an unknown share event id triggers FinishVerificationFailed on both peers.
+    // Leader publishing Finish with unknown share event ids triggers FinishVerificationFailed on
+    // both peers, once each has held the Finish and looked for the shares.
     leader_handle
-        .finish(vec![EventId([0x77; 32])])
+        .finish(vec![EventId([0x77; 32]), EventId([0x78; 32])])
         .await
         .unwrap();
+    let mut held_peers = [false, false];
     let mut failed_peers = [false, false];
     let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
     while !failed_peers.iter().all(|v| *v) {
@@ -386,7 +388,22 @@ async fn non_leader_and_outsider_controls_are_ignored_while_leader_cancel_aborts
             .expect("timed out waiting for FinishVerificationFailed")
             .expect("recovery event stream closed");
         match event {
-            RecoveryLobbyEvent::FinishVerificationFailed => failed_peers[idx] = true,
+            RecoveryLobbyEvent::StateChanged(snapshot)
+                if snapshot
+                    .state
+                    .pending_finish
+                    .as_ref()
+                    .is_some_and(|pending| pending.missing == 2) =>
+            {
+                held_peers[idx] = true;
+            }
+            RecoveryLobbyEvent::FinishVerificationFailed => {
+                assert!(
+                    held_peers[idx],
+                    "peer {idx} failed before it held the Finish"
+                );
+                failed_peers[idx] = true;
+            }
             RecoveryLobbyEvent::Finished(..) => {
                 panic!("Finish referencing an unknown share must not verify");
             }
@@ -799,4 +816,347 @@ fn nostr_identities_and_nsecs_round_trip_and_reject_invalid_keys() {
         serde_json::from_str::<NostrIdentity>(&tampered_json).is_err(),
         "corrupt stored nsec must fail NostrIdentity deserialization"
     );
+}
+
+/// Wraps `inner` for the lobby in an outer event dated `created_at`, signed by a fresh key.
+fn outer_event_at(channel_keys: &ChannelKeys, inner: &Event, created_at: Timestamp) -> Event {
+    let inner_json = serde_json::to_string(inner).unwrap();
+    let conversation_key = ConversationKey::new(channel_keys.shared_secret);
+    let encrypted = v2::encrypt_to_bytes(&conversation_key, inner_json.as_bytes()).unwrap();
+    EventBuilder::new(Kind::Custom(4), BASE64.encode(encrypted))
+        .custom_created_at(created_at)
+        .tag(Tag::custom(
+            TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
+            vec![channel_keys.channel_id_hex()],
+        ))
+        .sign_with_keys(&Keys::generate())
+        .unwrap()
+}
+
+async fn lobby_message(keys: &Keys, msg: &RecoveryLobbyMessage, at: Timestamp) -> Event {
+    ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, msg, vec![])
+        .unwrap()
+        .created_at(at)
+        .prepare(keys)
+        .await
+        .unwrap()
+}
+
+fn share_message(share: &(DeviceId, ShareImage), name: &str) -> RecoveryLobbyMessage {
+    RecoveryLobbyMessage::Share(SharePost {
+        device_id: share.0,
+        device_name: name.into(),
+        device_kind: DeviceKind::Frostsnap,
+        share_image: share.1,
+        needs_consolidation: false,
+        third_party: None,
+    })
+}
+
+/// Waits for peer `index` to finish on `expected` with no failure on the way, and returns every
+/// pending Finish its state reported before then.
+async fn wait_for_finished(
+    rx: &mut mpsc::UnboundedReceiver<(usize, RecoveryLobbyEvent)>,
+    index: usize,
+    expected: AccessStructureRef,
+) -> Vec<PendingFinish> {
+    let mut pending = Vec::new();
+    tokio::time::timeout(EVENT_TIMEOUT, async {
+        loop {
+            match rx.recv().await {
+                Some((i, event)) if i == index => match event {
+                    RecoveryLobbyEvent::StateChanged(snapshot) => {
+                        pending.extend(snapshot.state.pending_finish);
+                    }
+                    RecoveryLobbyEvent::Finished(finished, ..) => {
+                        assert_eq!(finished.access_structure_ref, expected);
+                        break;
+                    }
+                    RecoveryLobbyEvent::FinishVerificationFailed => {
+                        panic!("peer {index} failed to verify the Finish")
+                    }
+                    RecoveryLobbyEvent::Cancelled { .. } => panic!("peer {index} cancelled"),
+                    _ => {}
+                },
+                Some(_) => {}
+                None => panic!("recovery event stream closed"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("peer {index} never finished"));
+    pending
+}
+
+fn recovery_metadata(name: &str) -> RecoveryChannelMetadata {
+    RecoveryChannelMetadata {
+        key_name: name.into(),
+        purpose: KeyPurpose::Test,
+        threshold_hint: Some(2),
+    }
+}
+
+#[tokio::test]
+async fn backdated_non_leader_creation_event_cannot_finish_or_cancel() {
+    let (asref, shares) = build_recoverable_shares(2, 2, [43u8; 32]);
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let (leader, joiner, attacker) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let invite = LobbyInvite {
+        secret: ChannelSecret([0xA9; 16]),
+        host: leader.public_key().into(),
+    };
+    let channel_keys = invite.channel_keys();
+
+    // The attacker holds the link. It posts a creation event a minute older than anything the
+    // leader sends, then a CancelLobby and a Finish.
+    let now = Timestamp::now().as_secs();
+    let forged_creation = RecoveryLobbyClient::new(invite.clone())
+        .with_metadata(recovery_metadata("forged"))
+        .build_creation_event(&imported_identity(&attacker))
+        .await
+        .unwrap();
+    let forged_cancel = lobby_message(
+        &attacker,
+        &RecoveryLobbyMessage::CancelLobby,
+        Timestamp::from_secs(now - 59),
+    )
+    .await;
+    let forged_finish = lobby_message(
+        &attacker,
+        &RecoveryLobbyMessage::Finish {
+            share_refs: vec![EventId([0x99; 32]), EventId([0x98; 32])],
+        },
+        Timestamp::from_secs(now - 58),
+    )
+    .await;
+    let poster = connect_client(&relay_url).await;
+    for (inner, ago) in [
+        (&forged_creation, 60),
+        (&forged_cancel, 59),
+        (&forged_finish, 58),
+    ] {
+        let outer = outer_event_at(&channel_keys, inner, Timestamp::from_secs(now - ago));
+        assert!(!poster.send_event(&outer).await.unwrap().success.is_empty());
+    }
+
+    // The leader and a joiner open the lobby after the forgeries.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let leader_builder = RecoveryLobbyClient::new(invite.clone())
+        .with_fingerprint(TEST_FINGERPRINT)
+        .with_metadata(recovery_metadata("real"));
+    let creation = leader_builder
+        .build_creation_event(&imported_identity(&leader))
+        .await
+        .unwrap();
+    let leader_handle = leader_builder
+        .run(
+            connect_client(&relay_url).await,
+            imported_identity(&leader),
+            Some(creation),
+            IndexedRecoverySink {
+                index: 0,
+                tx: tx.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let joiner_handle = RecoveryLobbyClient::new(invite)
+        .with_fingerprint(TEST_FINGERPRINT)
+        .run(
+            connect_client(&relay_url).await,
+            imported_identity(&joiner),
+            None,
+            IndexedRecoverySink { index: 1, tx },
+        )
+        .await
+        .unwrap();
+    joiner_handle.announce_presence().await.unwrap();
+    let states = wait_for_recovery_states(&mut rx, 2, "both members", |states| {
+        states
+            .iter()
+            .all(|s| s.as_ref().is_some_and(|st| st.participants.len() == 2))
+    })
+    .await;
+    for state in states.iter().flatten() {
+        assert_eq!(state.leader, PublicKey::from(leader.public_key()));
+        assert!(!state.cancelled);
+        assert_eq!(state.metadata.key_name, "real");
+    }
+
+    // The real leader still finishes the recovery.
+    let s1 = leader_handle
+        .post_share(match share_message(&shares[0], "leader-dev") {
+            RecoveryLobbyMessage::Share(post) => post,
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap();
+    let s2 = joiner_handle
+        .post_share(match share_message(&shares[1], "joiner-dev") {
+            RecoveryLobbyMessage::Share(post) => post,
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap();
+    leader_handle
+        .finish(vec![s1.inner_event_id, s2.inner_event_id])
+        .await
+        .unwrap();
+    wait_for_finished(&mut rx, 1, asref).await;
+}
+
+#[tokio::test]
+async fn restart_with_same_second_finish_before_shares_finishes() {
+    let (asref, shares) = build_recoverable_shares(2, 2, [44u8; 32]);
+    let (leader, joiner) = (Keys::generate(), Keys::generate());
+    let invite = LobbyInvite {
+        secret: ChannelSecret([0xAA; 16]),
+        host: leader.public_key().into(),
+    };
+    let channel_keys = invite.channel_keys();
+    // The lobby ignores a leader's Finish no newer than its creation event, which the leader
+    // signs now.
+    let start = Timestamp::now().as_secs();
+    let at = |offset: u64| Timestamp::from_secs(start + offset);
+
+    let creation = RecoveryLobbyClient::new(invite.clone())
+        .with_metadata(recovery_metadata("restart"))
+        .build_creation_event(&imported_identity(&leader))
+        .await
+        .unwrap();
+    let share1 = lobby_message(&leader, &share_message(&shares[0], "d-1"), at(5)).await;
+    let share2 = lobby_message(&joiner, &share_message(&shares[1], "d-2"), at(5)).await;
+    let finish = lobby_message(
+        &leader,
+        &RecoveryLobbyMessage::Finish {
+            share_refs: vec![share1.id.into(), share2.id.into()],
+        },
+        at(5),
+    )
+    .await;
+    let share_outers = [
+        outer_event_at(&channel_keys, &share1, at(5)),
+        outer_event_at(&channel_keys, &share2, at(5)),
+    ];
+    // The replay takes events in one second highest id first, so the Finish comes before both
+    // shares.
+    let highest_share = share_outers.iter().map(|outer| outer.id).max().unwrap();
+    let finish_outer = loop {
+        let outer = outer_event_at(&channel_keys, &finish, at(5));
+        if outer.id > highest_share {
+            break outer;
+        }
+    };
+
+    // The relay is empty, so everything comes from the database.
+    let relay = MockRelay::run().await.unwrap();
+    let client = connect_client(&relay.url().await.to_string()).await;
+    let database = client.database();
+    database
+        .save_event(&outer_event_at(&channel_keys, &creation, at(0)))
+        .await
+        .unwrap();
+    for outer in share_outers.iter().chain([&finish_outer]) {
+        database.save_event(outer).await.unwrap();
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _joiner = RecoveryLobbyClient::new(invite)
+        .with_fingerprint(TEST_FINGERPRINT)
+        .run(
+            client,
+            imported_identity(&joiner),
+            None,
+            IndexedRecoverySink { index: 1, tx },
+        )
+        .await
+        .unwrap();
+    let pending = wait_for_finished(&mut rx, 1, asref).await;
+    // The joiner held the Finish until both shares arrived.
+    assert_eq!(pending.first().map(|p| p.missing), Some(2));
+}
+
+#[tokio::test]
+async fn held_finish_fetches_a_share_the_subscription_missed() {
+    let (asref, shares) = build_recoverable_shares(2, 2, [45u8; 32]);
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let (leader, joiner, bob) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let invite = LobbyInvite {
+        secret: ChannelSecret([0xAB; 16]),
+        host: leader.public_key().into(),
+    };
+    let channel_keys = invite.channel_keys();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let leader_builder = RecoveryLobbyClient::new(invite.clone())
+        .with_fingerprint(TEST_FINGERPRINT)
+        .with_metadata(recovery_metadata("missed"));
+    let creation = leader_builder
+        .build_creation_event(&imported_identity(&leader))
+        .await
+        .unwrap();
+    let leader_handle = leader_builder
+        .run(
+            connect_client(&relay_url).await,
+            imported_identity(&leader),
+            Some(creation),
+            IndexedRecoverySink {
+                index: 0,
+                tx: tx.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let joiner_client = connect_client(&relay_url).await;
+    let _joiner = RecoveryLobbyClient::new(invite)
+        .with_fingerprint(TEST_FINGERPRINT)
+        .run(
+            joiner_client.clone(),
+            imported_identity(&joiner),
+            None,
+            IndexedRecoverySink { index: 1, tx },
+        )
+        .await
+        .unwrap();
+    // The joiner finishes its start-up replay first.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let s1 = leader_handle
+        .post_share(match share_message(&shares[0], "leader-dev") {
+            RecoveryLobbyMessage::Share(post) => post,
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap();
+    // Bob's share reaches the relay, but the joiner's database already holds it, so the live
+    // subscription never hands it to the lobby.
+    let s2 = lobby_message(
+        &bob,
+        &share_message(&shares[1], "bob-dev"),
+        Timestamp::now(),
+    )
+    .await;
+    let s2_outer = outer_event_at(&channel_keys, &s2, Timestamp::now());
+    joiner_client
+        .database()
+        .save_event(&s2_outer)
+        .await
+        .unwrap();
+    let poster = connect_client(&relay_url).await;
+    assert!(!poster
+        .send_event(&s2_outer)
+        .await
+        .unwrap()
+        .success
+        .is_empty());
+
+    leader_handle
+        .finish(vec![s1.inner_event_id, s2.id.into()])
+        .await
+        .unwrap();
+    let pending = wait_for_finished(&mut rx, 1, asref).await;
+    // The joiner held the Finish for Bob's share and found it with a lookup.
+    assert_eq!(pending.last().map(|p| p.missing), Some(1));
 }

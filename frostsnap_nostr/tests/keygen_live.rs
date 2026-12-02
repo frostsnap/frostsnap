@@ -1296,3 +1296,157 @@ async fn a_joiner_who_leaves_or_drops_at_once_stays_gone() {
         );
     }
 }
+
+/// Wraps `inner` for the lobby the way a member would, in an outer event dated `created_at`.
+fn outer_event_at(
+    channel_keys: &frostsnap_nostr::channel::ChannelKeys,
+    inner: &nostr_sdk::Event,
+    created_at: nostr_sdk::Timestamp,
+) -> nostr_sdk::Event {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use nostr_sdk::nips::nip44::v2::{self, ConversationKey};
+    let conversation_key = ConversationKey::new(channel_keys.shared_secret);
+    let json = serde_json::to_string(inner).unwrap();
+    let encrypted = v2::encrypt_to_bytes(&conversation_key, json.as_bytes()).unwrap();
+    nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(4), BASE64.encode(encrypted))
+        .custom_created_at(created_at)
+        .tag(nostr_sdk::Tag::custom(
+            nostr_sdk::TagKind::SingleLetter(nostr_sdk::SingleLetterTag::lowercase(
+                nostr_sdk::Alphabet::H,
+            )),
+            [channel_keys.channel_id_hex()],
+        ))
+        .sign_with_keys(&Keys::generate())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn backdated_non_host_creation_event_cannot_start_or_cancel() {
+    use frostsnap_nostr::channel_runner::ChannelMessageDraft;
+    use frostsnap_nostr::keygen::{KeygenLobbyMessage, KIND_FROSTSNAP_KEYGEN_LOBBY};
+
+    let relay = MockRelay::run().await.expect("failed to start relay");
+    let relay_url = relay.url().await;
+    let connect = || async {
+        let client = Client::builder().build();
+        client.add_relay(&relay_url).await.unwrap();
+        client.connect().await;
+        client
+    };
+    let (host, joiner, attacker) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let invite = lobby_invite(&ChannelSecret([0x64; 16]), &host);
+    let channel_keys = invite.channel_keys();
+    let meta = LobbyChannelMetadata {
+        key_name: "real".into(),
+        purpose: KeyPurpose::Test,
+    };
+
+    // The attacker holds the link. It posts a creation event a minute older than anything the
+    // host sends, then a StartKeygen and a CancelLobby.
+    let now = nostr_sdk::Timestamp::now().as_secs();
+    let forged_creation = LobbyClient::new(invite.clone())
+        .build_creation_event(&attacker, &meta)
+        .await
+        .unwrap();
+    let forged_start = ChannelMessageDraft::app(
+        KIND_FROSTSNAP_KEYGEN_LOBBY,
+        &KeygenLobbyMessage::StartKeygen {
+            invites: vec![],
+            threshold: 1,
+        },
+        vec![EventId([0x99; 32])],
+    )
+    .unwrap()
+    .prepare(&attacker)
+    .await
+    .unwrap();
+    let forged_cancel = ChannelMessageDraft::app(
+        KIND_FROSTSNAP_KEYGEN_LOBBY,
+        &KeygenLobbyMessage::CancelLobby,
+        vec![],
+    )
+    .unwrap()
+    .prepare(&attacker)
+    .await
+    .unwrap();
+    let poster = connect().await;
+    for (inner, ago) in [
+        (&forged_creation, 60),
+        (&forged_start, 59),
+        (&forged_cancel, 58),
+    ] {
+        let outer = outer_event_at(
+            &channel_keys,
+            inner,
+            nostr_sdk::Timestamp::from_secs(now - ago),
+        );
+        assert!(!poster.send_event(&outer).await.unwrap().success.is_empty());
+    }
+
+    // The host and a joiner open the lobby after the forgeries.
+    let (event_tx, mut event_rx) = mpsc::channel::<(usize, TestEvent)>(256);
+    let host_client = LobbyClient::new(invite.clone());
+    let creation = host_client
+        .build_creation_event(&host, &meta)
+        .await
+        .unwrap();
+    let mut handles = Vec::new();
+    for (i, (keys, init)) in [(&host, Some(creation)), (&joiner, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let handle = LobbyClient::new(invite.clone())
+            .run(
+                connect().await,
+                identity_from_keys(keys, &format!("p-{i}")),
+                init,
+                TaggedLobbySink {
+                    index: i,
+                    tx: event_tx.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        handles.push(handle);
+    }
+    let host_pk: PublicKey = host.public_key().into();
+    let mut selected = Vec::new();
+    for (i, keys) in [&host, &joiner].into_iter().enumerate() {
+        let devices = vec![DeviceRegistration {
+            device_id: test_device_id(70 + i),
+            name: format!("device-{i}"),
+            kind: DeviceKind::Frostsnap,
+            third_party: None,
+        }];
+        let outcome = handles[i].register_devices(keys, devices).await.unwrap();
+        selected.push(SelectedCoordinator {
+            register_event_id: outcome.inner_event_id,
+            pubkey: keys.public_key().into(),
+        });
+    }
+    // A creator whose first lookup comes back incomplete publishes its creation event a little
+    // later, so the wait covers that.
+    let ready = collect_lobby_states(&mut event_rx, 2, std::time::Duration::from_secs(15), |ss| {
+        ss.iter().all(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.all_ready() && s.initiator.is_some())
+        })
+    })
+    .await;
+    assert!(ready.iter().all(Option::is_some));
+    for state in ready.iter().flatten() {
+        assert_eq!(
+            state.initiator,
+            Some(host_pk),
+            "the joiner keeps the real host"
+        );
+        assert!(!state.cancelled);
+    }
+
+    // The joiners finish the keygen the host starts.
+    let start = handles[0].start_keygen(&host, &selected, 2).await.unwrap();
+    assert_eq!(
+        wait_for_keygen_resolved_all(&mut event_rx, 2).await,
+        start.inner_event_id
+    );
+}
