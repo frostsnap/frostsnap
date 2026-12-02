@@ -1,16 +1,17 @@
+import 'package:frostsnap/src/rust/api/nostr.dart';
+
 /// The kinds of `frostsnap://…` invite links the app knows how to
 /// join. Each variant maps to exactly one downstream flow — see
 /// `wallet_add.dart`'s `JoinLinkPage` for the branch.
 enum LinkKind {
-  /// `frostsnap://channel/<hex>` — join a shared wallet channel.
-  /// Consumed by `NostrClient.joinFromLink`.
+  /// `frostsnap://channel/<secret>/<creation event id>` — join a shared wallet channel.
   channel,
 
-  /// `frostsnap://keygen/<hex>` — join an in-flight remote keygen.
+  /// `frostsnap://keygen/<secret>/<host pubkey>` — join an in-flight remote keygen.
   /// Consumed by the keygen-join path in `OrgKeygenPage`.
   keygen,
 
-  /// `frostsnap://recovery/<hex>` — join a remote recovery lobby.
+  /// `frostsnap://recovery/<secret>/<leader pubkey>` — join a remote recovery lobby.
   /// Consumed by `NostrClient.joinRemoteRecoveryLobby`.
   recovery,
 
@@ -18,19 +19,55 @@ enum LinkKind {
   unknown,
 }
 
-const _prefixes = <String, LinkKind>{
-  'frostsnap://channel/': LinkKind.channel,
-  'frostsnap://keygen/': LinkKind.keygen,
-  'frostsnap://recovery/': LinkKind.recovery,
+const oldLinkMessage =
+    'This link comes from an older version of Frostsnap. Ask the sender for '
+    'a new link.';
+const damagedLinkMessage =
+    'This link is incomplete or damaged. Copy the whole link and paste it '
+    'again.';
+
+/// A join link as the Rust parsers read it, before anything connects.
+class JoinLink {
+  final LinkKind kind;
+
+  /// The keygen host or the recovery leader that the link names.
+  final PublicKey? host;
+
+  /// Why the link can't be used, in words for the user.
+  final String? problem;
+
+  const JoinLink._(this.kind, {this.host, this.problem});
+
+  bool get usable => kind != LinkKind.unknown && problem == null;
+}
+
+final _parsers = <LinkKind, PublicKey? Function(String)>{
+  LinkKind.channel: (link) {
+    parseFrostsnapLink(link: link);
+    return null;
+  },
+  LinkKind.keygen: (link) => parseKeygenLink(link: link).host,
+  LinkKind.recovery: (link) => parseRecoveryLink(link: link).host,
 };
 
-/// Prefix-classify a `frostsnap://…` URL. Pure — the returned
-/// [LinkKind] is stable per (input, code version). Whitespace is
-/// trimmed to match paste-then-submit behaviour.
-LinkKind classifyJoinLink(String url) {
-  final trimmed = url.trim();
-  for (final e in _prefixes.entries) {
-    if (trimmed.startsWith(e.key)) return e.value;
+/// Reads [url] with the Rust parsers. The prefix decides the kind, so a damaged link still
+/// says what it was meant for. Whitespace around the link is ignored.
+JoinLink readJoinLink(String url) {
+  for (final MapEntry(key: kind, value: parse) in _parsers.entries) {
+    try {
+      return JoinLink._(kind, host: parse(url));
+    } on InviteLinkError catch (e) {
+      if (e == InviteLinkError.wrongPrefix) continue;
+      return JoinLink._(
+        kind,
+        problem: e == InviteLinkError.legacy
+            ? oldLinkMessage
+            : damagedLinkMessage,
+      );
+    }
   }
-  return LinkKind.unknown;
+  return const JoinLink._(LinkKind.unknown);
 }
+
+/// The kind of `frostsnap://…` link [url] is, damaged or not.
+LinkKind classifyJoinLink(String url) => readJoinLink(url).kind;

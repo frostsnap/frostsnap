@@ -6,8 +6,10 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/invite_link_input.dart';
 import 'package:frostsnap/join_link.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/nostr_chat/nostr_profile.dart';
 import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/org_keygen_page.dart';
+import 'package:frostsnap/recovery/remote_recovery_lobby_page.dart';
 import 'package:frostsnap/recovery/remote_recovery_page.dart';
 import 'package:frostsnap/recovery/restore_chooser.dart';
 import 'package:frostsnap/restoration.dart';
@@ -16,6 +18,7 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/nostr.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
+import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet_create.dart';
 
 enum AddType { newWallet, recoverWallet, joinFromLink }
@@ -222,12 +225,13 @@ class WalletAddColumn extends StatelessWidget {
         child: WalletCreatePage(),
       );
     } else {
-      final nostrClient = await NostrContext.of(context).nostrClient;
-      if (!context.mounted) return;
+      // Relays are only reached once the user picks a group wallet, so a personal wallet never
+      // waits on them or fails because of their settings.
+      final nostr = NostrContext.of(context);
       final choice = await MaybeFullscreenDialog.show<WalletTypeChoice>(
         context: context,
         barrierDismissible: false,
-        child: OrgKeygenPage(nostrClient: nostrClient),
+        child: OrgKeygenPage(connect: () => nostr.nostrClient),
       );
       if (!context.mounted || choice == null) return;
 
@@ -301,14 +305,16 @@ class WalletAddColumn extends StatelessWidget {
     homeCtx.openNewlyCreatedWallet(asRef.keyId);
   }
 
-  static void showJoinFromLinkDialog(
+  static Future<void> showJoinFromLinkDialog(
     BuildContext context, {
     String? initialLink,
   }) async {
     final homeCtx = HomeContext.of(context)!;
+    final devMode =
+        SettingsContext.of(context)?.settings.isInDeveloperMode() ?? false;
     final keyId = await MaybeFullscreenDialog.show<KeyId>(
       context: context,
-      child: JoinLinkPage(initialLink: initialLink),
+      child: JoinLinkPage(initialLink: initialLink, remoteEnabled: devMode),
     );
     if (keyId != null && context.mounted) {
       homeCtx.openNewlyCreatedWallet(keyId);
@@ -344,13 +350,103 @@ Function(AddType) makeOnPressed(BuildContext context) {
   };
 }
 
-enum _JoinState { input, loading, success, error }
+enum _JoinState { input, confirm, loading, preview, success, error }
+
+/// The keygen host or the recovery leader that a link names. Joiners only trust this key's
+/// lobby, so the user sees it before joining.
+class _LinkHost extends StatelessWidget {
+  const _LinkHost({required this.host, required this.isLeader});
+
+  final PublicKey host;
+  final bool isLeader;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final npub = shortenNpub(host.toNpub());
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        NostrAvatar.small(pubkey: host),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            isLeader ? 'Led by $npub' : 'Hosted by $npub',
+            style: theme.textTheme.bodyMedium,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// What the confirm step says about each kind of link. Nothing is joined, looked up or saved
+/// until the user taps the action.
+({String title, String body, String action, IconData icon}) joinLinkDescription(
+  LinkKind kind,
+) => switch (kind) {
+  LinkKind.channel => (
+    title: 'Shared wallet',
+    body:
+        'This link invites you to watch a shared wallet and talk with its '
+        'members. Frostsnap looks the wallet up on your relays, and nothing '
+        'is saved until you add the wallet.',
+    action: 'Look up wallet',
+    icon: Icons.account_balance_wallet_outlined,
+  ),
+  LinkKind.keygen => (
+    title: 'New wallet',
+    body:
+        'This link invites you to create a new wallet with other people. '
+        'Joining shows you and your devices to everyone who has the link.',
+    action: 'Join',
+    icon: Icons.add_rounded,
+  ),
+  LinkKind.recovery => (
+    title: 'Wallet recovery',
+    body:
+        'This link invites you to recover a wallet with other people. '
+        'Joining shows you to everyone who has the link, and you choose '
+        'which key shares to post.',
+    action: 'Join',
+    icon: Icons.restore_rounded,
+  ),
+  LinkKind.unknown => (
+    title: 'Invite link',
+    body: "This link isn't a Frostsnap invite.",
+    action: 'Join',
+    icon: Icons.link_off_rounded,
+  ),
+};
 
 /// Universal join-via-link entry point accepting any `frostsnap://…` invite.
+///
+/// A link that arrives from outside the app (`initialLink`) opens on a confirm step that says
+/// what the link is. The app connects to relays, creates an identity or saves anything only
+/// after the user taps the action there.
 class JoinLinkPage extends StatefulWidget {
   final String? initialLink;
 
-  const JoinLinkPage({super.key, this.initialLink});
+  /// Remote wallets are a developer feature for now. When this is false a link only shows
+  /// what it is and how to turn the feature on.
+  final bool remoteEnabled;
+
+  /// Looks a shared wallet link up. Tests replace it, since the real lookup reaches relays.
+  @visibleForTesting
+  final Future<ChannelInvite> Function(String link)? lookUpChannel;
+
+  /// Whether the invited wallet is already in the app. Tests replace it, since the real check
+  /// reads the coordinator.
+  @visibleForTesting
+  final bool Function(ChannelInvite invite)? alreadySaved;
+
+  const JoinLinkPage({
+    super.key,
+    this.initialLink,
+    this.remoteEnabled = true,
+    this.lookUpChannel,
+    this.alreadySaved,
+  });
 
   @override
   State<JoinLinkPage> createState() => _JoinLinkPageState();
@@ -358,19 +454,20 @@ class JoinLinkPage extends StatefulWidget {
 
 class _JoinLinkPageState extends State<JoinLinkPage> {
   late final TextEditingController _controller;
-  _JoinState _state = _JoinState.input;
+  late _JoinState _state;
   String? _error;
+  String _loadingText = 'Connecting…';
   String? _walletName;
   KeyId? _keyId;
   String? _invalidLinkError;
+  ChannelInvite? _invite;
+  bool _inviteAlreadySaved = false;
 
   @override
   void initState() {
     super.initState();
     _controller = TextEditingController(text: widget.initialLink ?? '');
-    if (widget.initialLink != null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _submit());
-    }
+    _state = _startState;
   }
 
   @override
@@ -379,78 +476,124 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
     super.dispose();
   }
 
+  String get _link => _controller.text.trim();
+
+  /// A link from outside the app starts on the confirm step, and a link typed
+  /// in starts on the input step.
+  _JoinState get _startState =>
+      widget.initialLink != null ? _JoinState.confirm : _JoinState.input;
+
+  /// A typed, pasted or scanned link goes to the same confirm step as a link from outside
+  /// the app, so nothing happens until the user has seen what the link is.
+  void _review() {
+    final link = _link;
+    if (link.isEmpty) return;
+    if (classifyJoinLink(link) == LinkKind.unknown) {
+      setState(() => _invalidLinkError = "This isn't a Frostsnap invite link.");
+      return;
+    }
+    setState(() {
+      _invalidLinkError = null;
+      _state = _JoinState.confirm;
+    });
+  }
+
   Future<void> _submit() async {
-    final link = _controller.text.trim();
+    final link = _link;
     if (link.isEmpty) return;
 
     final kind = classifyJoinLink(link);
     if (kind == LinkKind.unknown) {
-      setState(
-        () => _invalidLinkError = 'Not a valid frostsnap:// invite link',
-      );
+      setState(() => _invalidLinkError = "This isn't a Frostsnap invite link.");
       return;
     }
 
+    switch (kind) {
+      case LinkKind.channel:
+        await _run('Looking up the wallet…', () async {
+          final invite = await _lookUpChannel(link);
+          if (invite == null || !mounted) return;
+          final alreadySaved =
+              (widget.alreadySaved ??
+              (invite) => invite.alreadySaved(coord: coord))(invite);
+          setState(() {
+            _inviteAlreadySaved = alreadySaved;
+            _invite = invite;
+            _state = _JoinState.preview;
+          });
+        });
+      case LinkKind.keygen:
+        await _run('Joining…', () => _finishWith(_joinKeygen(link)));
+      case LinkKind.recovery:
+        await _run('Joining…', () => _finishWith(_joinRecovery(link)));
+      case LinkKind.unknown:
+        throw StateError(
+          'unreachable because unknown links are filtered above',
+        );
+    }
+  }
+
+  Future<void> _run(String loadingText, Future<void> Function() work) async {
     setState(() {
       _state = _JoinState.loading;
+      _loadingText = loadingText;
       _error = null;
       _invalidLinkError = null;
     });
-
     try {
-      final KeyId? keyId;
-      switch (kind) {
-        case LinkKind.channel:
-          keyId = await _joinChannel(link);
-        case LinkKind.keygen:
-          keyId = await _joinKeygen(link);
-        case LinkKind.recovery:
-          keyId = await _joinRecovery(link);
-        case LinkKind.unknown:
-          throw StateError('unreachable — filtered above');
-      }
-      if (keyId == null) {
-        if (mounted) setState(() => _state = _JoinState.input);
-        return;
-      }
-      _keyId = keyId;
-      _walletName = coord.getFrostKey(keyId: keyId)?.keyName() ?? 'Wallet';
-      if (!mounted) return;
-      setState(() => _state = _JoinState.success);
-      await Future.delayed(const Duration(milliseconds: 1200));
-      if (mounted) Navigator.pop(context, _keyId);
+      await work();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _state = _JoinState.error;
-        _error = e.toString();
+        _error = displayExceptionMessage(e);
       });
     }
   }
 
-  Future<KeyId?> _joinChannel(String link) async {
+  Future<void> _finishWith(Future<KeyId?> joining) async {
+    final keyId = await joining;
+    if (!mounted) return;
+    if (keyId == null) {
+      setState(() => _state = _startState);
+      return;
+    }
+    _keyId = keyId;
+    _walletName = coord.getFrostKey(keyId: keyId)?.keyName() ?? 'Wallet';
+    setState(() => _state = _JoinState.success);
+    await Future.delayed(const Duration(milliseconds: 1200));
+    if (mounted) Navigator.pop(context, _keyId);
+  }
+
+  Future<ChannelInvite?> _lookUpChannel(String link) async {
+    final lookUp = widget.lookUpChannel;
+    if (lookUp != null) return lookUp(link);
+    final invite = parseFrostsnapLink(link: link);
+    final client = await NostrContext.of(context).nostrClient;
+    if (!mounted) return null;
+    return client.fetchChannelInvite(invite: invite);
+  }
+
+  Future<void> _addInvitedWallet() async {
+    final invite = _invite;
+    if (invite == null) return;
+    await _run('Adding the wallet…', () => _finishWith(_saveInvite(invite)));
+  }
+
+  Future<KeyId?> _saveInvite(ChannelInvite invite) async {
+    // A wallet that's already here only opens. The invite can't change who owns its shares or
+    // turn shared mode on for the wallet.
+    if (invite.alreadySaved(coord: coord)) {
+      return invite.accessStructureRef().keyId;
+    }
     final nostr = NostrContext.of(context);
-    final identity = await nostr.ensureIdentity(context);
-    if (identity == null || !mounted) return null;
     final encryptionKey = await SecureKeyProvider.getEncryptionKey();
     if (!mounted) return null;
-    final client = await nostr.nostrClient;
-    if (!mounted) return null;
-    final keyId = await client.joinFromLink(
+    return invite.save(
       coord: coord,
-      channelSecret: parseFrostsnapLink(link: link).secret,
+      settings: nostr.nostrSettings,
       encryptionKey: encryptionKey,
     );
-    if (!mounted) return keyId;
-    final frostKey = coord.getFrostKey(keyId: keyId);
-    if (frostKey != null) {
-      final asRef = frostKey.accessStructures().first.accessStructureRef();
-      await nostr.nostrSettings.setCoordinationUiEnabled(
-        accessStructureRef: asRef,
-        enabled: true,
-      );
-    }
-    return keyId;
   }
 
   Future<KeyId?> _joinKeygen(String link) async {
@@ -480,7 +623,9 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
   Widget build(BuildContext context) {
     return switch (_state) {
       _JoinState.input => _buildInputStep(context),
+      _JoinState.confirm => _buildConfirmStep(context),
       _JoinState.loading => _buildLoadingStep(context),
+      _JoinState.preview => _buildPreviewStep(context, _invite!),
       _JoinState.success => _buildSuccessStep(context),
       _JoinState.error => _buildErrorStep(context),
     };
@@ -503,15 +648,15 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
             ),
             const SizedBox(height: 24),
             Text(
-              'Paste or scan any Frostsnap invite — a shared wallet, a keygen '
-              'session, or a recovery lobby.',
+              'Paste or scan a Frostsnap invite. It can be for a shared '
+              'wallet, a new wallet or a recovery.',
               style: theme.textTheme.bodyLarge,
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 24),
             InviteLinkInput(
               controller: _controller,
-              onSubmit: _submit,
+              onSubmit: _review,
               errorText: _invalidLinkError,
               hintText: 'frostsnap://…',
             ),
@@ -521,10 +666,155 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
       footer: Align(
         alignment: Alignment.centerRight,
         child: FilledButton.icon(
-          onPressed: _submit,
+          onPressed: _review,
           icon: const Icon(Icons.login_rounded),
           label: const Text('Join'),
         ),
+      ),
+    );
+  }
+
+  MultiStepDialogScaffold _buildConfirmStep(BuildContext context) {
+    final theme = Theme.of(context);
+    final joinLink = readJoinLink(_link);
+    final kind = joinLink.kind;
+    final description = joinLinkDescription(kind);
+    final problem = joinLink.problem;
+    final host = joinLink.host;
+    final canJoin = widget.remoteEnabled && joinLink.usable;
+    return MultiStepDialogScaffold(
+      stepKey: _JoinState.confirm,
+      title: Text(description.title),
+      showClose: true,
+      body: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(description.icon, size: 64, color: theme.colorScheme.primary),
+            const SizedBox(height: 24),
+            Text(
+              description.body,
+              style: theme.textTheme.bodyLarge,
+              textAlign: TextAlign.center,
+            ),
+            if (host != null) ...[
+              const SizedBox(height: 16),
+              _LinkHost(host: host, isLeader: kind == LinkKind.recovery),
+            ],
+            if (problem != null) ...[
+              const SizedBox(height: 16),
+              Text(
+                problem,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.error,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ],
+            if (canJoin) ...[
+              const SizedBox(height: 16),
+              Text(
+                _connectionNote(context),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ],
+            if (!widget.remoteEnabled && joinLink.usable) ...[
+              const SizedBox(height: 16),
+              Text(
+                'Joining with invite links is still in development. Turn on '
+                'developer mode in Settings to try the feature.',
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ],
+        ),
+      ),
+      footer: Row(
+        children: [
+          TextButton(
+            onPressed: () => widget.initialLink != null
+                ? Navigator.pop(context)
+                : setState(() => _state = _JoinState.input),
+            child: Text(canJoin ? 'Cancel' : 'Close'),
+          ),
+          const Spacer(),
+          if (canJoin)
+            FilledButton(onPressed: _submit, child: Text(description.action)),
+        ],
+      ),
+    );
+  }
+
+  /// How joining reaches the relays, so the user knows who sees their
+  /// address before they agree.
+  String _connectionNote(BuildContext context) {
+    final settings = NostrContext.maybeOf(context)?.nostrSettings;
+    if (settings?.socks5Proxy() != null) {
+      return 'Joining connects to your relays through your SOCKS5 proxy.';
+    }
+    return 'Joining connects to your relays directly, so they can see your '
+        'IP address.';
+  }
+
+  MultiStepDialogScaffold _buildPreviewStep(
+    BuildContext context,
+    ChannelInvite invite,
+  ) {
+    final theme = Theme.of(context);
+    final asRef = invite.accessStructureRef();
+    final alreadyAdded = _inviteAlreadySaved;
+    final network = invite.purpose().bitcoinNetwork();
+    final networkText = switch (network) {
+      null => 'This is a test wallet.',
+      final n when n.isMainnet() => 'This wallet holds real bitcoin.',
+      final n => 'This wallet uses the ${n.name()} network.',
+    };
+    final paragraphs = [
+      'Any ${invite.threshold()} of its keys can sign. $networkText',
+      alreadyAdded
+          ? 'This wallet is already in the app.'
+          : 'None of your devices will hold a key for this wallet in this '
+                "app. You can watch the wallet and talk with its members, but "
+                "you can't sign from here.",
+      'Check that the wallet code '
+          '${recoveryCheckCode(asRef.accessStructureId)} matches what the '
+          'person who invited you sees.',
+    ];
+    return MultiStepDialogScaffold(
+      stepKey: _JoinState.preview,
+      title: Text(invite.keyName()),
+      showClose: true,
+      body: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            for (final text in paragraphs)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 16),
+                child: Text(text, style: theme.textTheme.bodyLarge),
+              ),
+          ],
+        ),
+      ),
+      footer: Row(
+        children: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          const Spacer(),
+          FilledButton(
+            onPressed: _addInvitedWallet,
+            child: Text(alreadyAdded ? 'Open wallet' : 'Add wallet'),
+          ),
+        ],
       ),
     );
   }
@@ -546,12 +836,10 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
             ),
             const SizedBox(height: 24),
             Text(
-              'Joining session…',
+              _loadingText,
               style: theme.textTheme.headlineSmall,
               textAlign: TextAlign.center,
             ),
-            const SizedBox(height: 8),
-            const Text('Connecting…', textAlign: TextAlign.center),
           ],
         ),
       ),
@@ -575,7 +863,7 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
               textAlign: TextAlign.center,
             ),
             const SizedBox(height: 8),
-            const Text('Joined successfully', textAlign: TextAlign.center),
+            const Text('The wallet is ready.', textAlign: TextAlign.center),
           ],
         ),
       ),
@@ -624,7 +912,7 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
       footer: Align(
         alignment: Alignment.centerRight,
         child: FilledButton.icon(
-          onPressed: () => setState(() => _state = _JoinState.input),
+          onPressed: () => setState(() => _state = _startState),
           icon: const Icon(Icons.refresh),
           label: const Text('Try Again'),
           style: FilledButton.styleFrom(

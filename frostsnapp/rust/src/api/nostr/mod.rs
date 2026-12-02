@@ -6,7 +6,10 @@ use crate::api::bitcoin::RTransaction;
 use crate::api::broadcast::{BehaviorBroadcast, Broadcast};
 use crate::api::signing::{signing_details_for_key, validate_binonces, SigningDetails, UnsignedTx};
 use crate::frb_generated::{RustAutoOpaque, StreamSink};
-use crate::nostr_settings_state::{validate_relay_urls, validate_socks5_proxy, NostrSettingsState};
+use crate::nostr_settings_state::{
+    validate_relay_urls, validate_socks5_proxy, Mutation as NostrSettingsMutation,
+    NostrSettingsState,
+};
 use anyhow::{anyhow, Result};
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::persist::Persisted;
@@ -59,6 +62,7 @@ pub use frostsnap_nostr::{
 pub struct ChannelConnectionParams {
     pub(crate) key_context: KeyContext,
     pub(crate) init_data: Option<ChannelInitData>,
+    pub(crate) share_owners: Vec<ParticipantShares>,
 }
 
 static NOSTR_LMDB: Mutex<Option<Arc<NostrLMDB>>> = Mutex::new(None);
@@ -125,10 +129,48 @@ pub struct NostrSettings {
     identity_sink: Option<StreamSink<Option<PublicKey>>>,
     coordination_broadcasts:
         RwLock<HashMap<AccessStructureId, BehaviorBroadcast<AccessStructureSettings>>>,
+    /// Why remote features are off for this run, when the settings or the relay cache failed
+    /// to load. The rest of the app works without them.
+    unavailable: Option<String>,
 }
 
 impl NostrSettings {
-    pub(crate) fn new(db: Arc<Mutex<SqliteConnection>>, data_dir: PathBuf) -> Result<Self> {
+    /// Loads the settings. A failure turns remote features off with a visible reason instead of
+    /// stopping the app, so local wallets keep working.
+    pub(crate) fn new(db: Arc<Mutex<SqliteConnection>>, data_dir: PathBuf) -> Self {
+        Self::new_with_cache(db, &data_dir, |dir| init_nostr_lmdb(dir).map(|_| ()))
+    }
+
+    fn new_with_cache(
+        db: Arc<Mutex<SqliteConnection>>,
+        data_dir: &Path,
+        open_cache: impl FnOnce(&Path) -> Result<()>,
+    ) -> Self {
+        Self::load(db, data_dir, open_cache).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "remote coordination settings failed to load");
+            Self::unavailable(format!(
+                "Remote features are off because their settings couldn't load. {e}"
+            ))
+        })
+    }
+
+    fn unavailable(reason: String) -> Self {
+        let mut conn = SqliteConnection::open_in_memory().expect("an in-memory database opens");
+        let settings = Persisted::new(&mut conn, ()).expect("empty settings load");
+        Self {
+            settings,
+            db: Arc::new(Mutex::new(conn)),
+            identity_sink: None,
+            coordination_broadcasts: RwLock::new(HashMap::new()),
+            unavailable: Some(reason),
+        }
+    }
+
+    fn load(
+        db: Arc<Mutex<SqliteConnection>>,
+        data_dir: &Path,
+        open_cache: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Self> {
         let settings: Persisted<NostrSettingsState> = {
             let mut conn = db.lock().unwrap();
             Persisted::new(&mut *conn, ())?
@@ -148,13 +190,14 @@ impl NostrSettings {
             }
         }
 
-        init_nostr_lmdb(&data_dir)?;
+        open_cache(data_dir)?;
 
         Ok(Self {
             settings,
             db,
             identity_sink: None,
             coordination_broadcasts,
+            unavailable: None,
         })
     }
 
@@ -249,11 +292,7 @@ impl NostrSettings {
             name,
             created_at: now_secs(),
         };
-        let mut conn = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *conn, |st, update| {
-            st.set_identity(Some(identity.clone()), update)
-        })?;
-        drop(conn);
+        self.write(|st, update| st.set_identity(Some(identity.clone()), update))?;
         self.emit_identity();
         tracing::info!("bootstrapped generated remote coordination identity");
         Ok(identity)
@@ -279,11 +318,7 @@ impl NostrSettings {
             }
             None => return Err(anyhow!("no identity configured")),
         };
-        let mut conn = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *conn, |st, update| {
-            st.set_identity(Some(updated), update)
-        })?;
-        drop(conn);
+        self.write(|st, update| st.set_identity(Some(updated), update))?;
         self.emit_identity();
         Ok(())
     }
@@ -301,11 +336,7 @@ impl NostrSettings {
             name: trimmed.to_string(),
             created_at: now_secs(),
         };
-        let mut conn = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *conn, |st, update| {
-            st.set_identity(Some(identity), update)
-        })?;
-        drop(conn);
+        self.write(|st, update| st.set_identity(Some(identity), update))?;
         self.emit_identity();
         tracing::info!("generated new remote coordination identity");
         Ok(nsec_str)
@@ -322,21 +353,14 @@ impl NostrSettings {
             nsec,
             cached_profile: cached_public_profile.unwrap_or_default(),
         };
-        let mut conn = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *conn, |st, update| {
-            st.set_identity(Some(identity), update)
-        })?;
-        drop(conn);
+        self.write(|st, update| st.set_identity(Some(identity), update))?;
         self.emit_identity();
         tracing::info!("imported external Nostr identity");
         Ok(())
     }
 
     pub fn clear_identity(&mut self) -> Result<()> {
-        let mut conn = self.db.lock().unwrap();
-        self.settings
-            .mutate2(&mut *conn, |st, update| st.set_identity(None, update))?;
-        drop(conn);
+        self.write(|st, update| st.set_identity(None, update))?;
         self.emit_identity();
         tracing::info!("cleared remote coordination identity");
         Ok(())
@@ -379,10 +403,7 @@ impl NostrSettings {
 
     /// Persist custom/private relay URLs (pass empty vec to revert to defaults).
     pub fn set_relay_urls(&mut self, urls: Vec<String>) -> Result<()> {
-        let mut conn = self.db.lock().unwrap();
-        self.settings
-            .mutate2(&mut *conn, |st, update| st.set_relay_urls(urls, update))?;
-        Ok(())
+        self.write(|st, update| st.set_relay_urls(urls, update))
     }
 
     /// Optional persisted SOCKS5 proxy address (`ip:port`, e.g. `127.0.0.1:9050`).
@@ -393,28 +414,25 @@ impl NostrSettings {
 
     /// Persist or clear the SOCKS5 proxy address. Fails closed on malformed addresses.
     pub fn set_socks5_proxy(&mut self, proxy: Option<String>) -> Result<()> {
-        let mut conn = self.db.lock().unwrap();
-        self.settings
-            .mutate2(&mut *conn, |st, update| st.set_socks5_proxy(proxy, update))?;
-        Ok(())
+        self.write(|st, update| st.set_socks5_proxy(proxy, update))
     }
 
     /// Non-null when persisted relay/proxy settings were corrupted on load.
     /// Blocks network client creation fail-closed until repaired or reset.
     #[frb(sync)]
     pub fn config_error(&self) -> Option<String> {
-        self.settings.config_error.clone()
+        self.unavailable
+            .clone()
+            .or_else(|| self.settings.config_error.clone())
     }
 
     /// Atomically reset relay URLs and SOCKS5 proxy back to defaults, clearing
     /// any fail-closed transport `config_error`.
     pub fn reset_network_settings(&mut self) -> Result<()> {
-        let mut conn = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *conn, |st, update| {
+        self.write(|st, update| {
             st.reset_network_settings(update);
             Ok(())
-        })?;
-        Ok(())
+        })
     }
 
     #[frb(sync)]
@@ -428,15 +446,93 @@ impl NostrSettings {
         access_structure_ref: AccessStructureRef,
         enabled: bool,
     ) -> Result<()> {
-        let mut conn = self.db.lock().unwrap();
-        self.settings.mutate2(&mut *conn, |st, update| {
+        self.write(|st, update| {
             st.set_coordination_ui_enabled(access_structure_ref, enabled, update);
             Ok(())
         })?;
-        drop(conn);
         self.emit_access_structure(access_structure_ref);
         Ok(())
     }
+
+    /// A member's profile from the local relay cache. Reads the cache directly, so looking up a
+    /// name never connects to a relay.
+    pub async fn cached_profile(&self, pubkey: PublicKey) -> Option<NostrProfile> {
+        let database = get_nostr_lmdb().ok()?;
+        match database.metadata(pubkey.into()).await {
+            Ok(Some(metadata)) => Some(NostrProfile::from_metadata(pubkey, metadata)),
+            _ => None,
+        }
+    }
+
+    /// Who owns which share of the wallet, as saved by [`Self::set_share_owners`]. Empty when
+    /// this app never learned it.
+    #[frb(sync)]
+    pub fn share_owners(&self, access_structure_id: AccessStructureId) -> Vec<ChannelParticipant> {
+        self.settings
+            .share_owners
+            .get(&access_structure_id)
+            .map(|owners| {
+                owners
+                    .iter()
+                    .map(|(pubkey, share_indices)| ChannelParticipant {
+                        pubkey: *pubkey,
+                        share_indices: share_indices.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Replaces who owns which share of the wallet. Only for a list this app took part in
+    /// making: a keygen, or a recovery of a wallet that was new to this app. Later connections
+    /// refuse offers that name another member's share, and the channel can be created with the
+    /// full list. A share two members claim is left out.
+    pub fn set_share_owners(
+        &mut self,
+        access_structure_id: AccessStructureId,
+        owners: Vec<ChannelParticipant>,
+    ) -> Result<()> {
+        let owners = owners_list(owners);
+        self.write(|st, update| {
+            st.set_share_owners(access_structure_id, owners, update);
+            Ok(())
+        })
+    }
+
+    /// Adds owners for shares the saved list doesn't name yet. For lists from an invite or from
+    /// a recovery of a wallet this app already had, which must never replace a keygen's owners.
+    pub fn add_share_owners(
+        &mut self,
+        access_structure_id: AccessStructureId,
+        owners: Vec<ChannelParticipant>,
+    ) -> Result<()> {
+        let owners = owners_list(owners);
+        self.write(|st, update| {
+            st.add_share_owners(access_structure_id, owners, update);
+            Ok(())
+        })
+    }
+
+    /// Applies a settings change and writes it. When the change or its write fails, `mutate2`
+    /// puts memory back as it was, so the failed change doesn't linger and a retry writes it
+    /// again.
+    fn write<R>(
+        &mut self,
+        change: impl FnOnce(&mut NostrSettingsState, &mut Vec<NostrSettingsMutation>) -> Result<R>,
+    ) -> Result<R> {
+        if let Some(reason) = &self.unavailable {
+            return Err(anyhow!("{reason}"));
+        }
+        let mut conn = self.db.lock().unwrap();
+        self.settings.mutate2(&mut *conn, change)
+    }
+}
+
+fn owners_list(owners: Vec<ChannelParticipant>) -> crate::nostr_settings_state::ShareOwners {
+    owners
+        .into_iter()
+        .map(|p| (p.pubkey, p.share_indices))
+        .collect()
 }
 
 // ============================================================================
@@ -666,8 +762,10 @@ impl NostrClient {
 
     /// Connect using explicit relay URLs (falling back to defaults if empty) and
     /// optional SOCKS5 proxy (`ip:port`, e.g. `127.0.0.1:9050`). Fails closed on
-    /// malformed relay URLs or proxy addresses.
-    pub async fn connect_with_config(
+    /// malformed relay URLs or proxy addresses. Internal-only so Dart must
+    /// connect through fail-closed `connect_from_settings`.
+    #[frb(ignore)]
+    pub(crate) async fn connect_with_config(
         relays: Vec<String>,
         socks5_proxy: Option<String>,
     ) -> Result<Self> {
@@ -773,7 +871,8 @@ impl NostrClient {
     ) -> Result<ChannelHandle> {
         let key_context = params.key_context.clone();
         let channel_client =
-            ChannelClient::new(params.key_context.clone(), params.init_data.clone());
+            ChannelClient::new(params.key_context.clone(), params.init_data.clone())
+                .with_share_owners(params.share_owners.clone());
 
         Ok(ChannelHandle {
             bcast: Broadcast::<ChannelEvent>::default(),
@@ -786,54 +885,36 @@ impl NostrClient {
         })
     }
 
-    /// Join a wallet from an invite link. Verifies channel secret binding and
-    /// participant share-index bounds before persisting into the coordinator
-    /// (locking `coordinator` before `db` per #652).
-    pub async fn join_from_link(
-        &self,
-        coord: &super::coordinator::Coordinator,
-        channel_secret: ChannelSecret,
-        encryption_key: SymmetricKey,
-    ) -> Result<KeyId> {
-        let channel_keys = ChannelKeys::from_channel_secret(&channel_secret);
-        let runner = ChannelRunner::new(channel_keys.clone());
-        let init_event = runner
+    /// Looks up the wallet a `frostsnap://channel/…` link points to. Nothing is saved: the app
+    /// shows the result and saves it with [`ChannelInvite::save`] only after the user agrees.
+    /// Only the creation event the link pins counts, so an older forged event can't stand in for
+    /// it. Checks that the link's secret belongs to the wallet it names and that every share
+    /// index is usable.
+    pub async fn fetch_channel_invite(&self, invite: WalletInvite) -> Result<ChannelInvite> {
+        let channel_keys = ChannelKeys::from_channel_secret(&invite.secret);
+        let pinned_event = ChannelRunner::new(channel_keys.clone())
+            .signing_channel()
+            .with_creation_check(pinned_invite_check(
+                channel_keys.clone(),
+                invite.creation_event_id.into(),
+            ))
             .fetch_init_event(&self.client)
-            .await?
-            .ok_or_else(|| anyhow!("no channel found for this link"))?;
-        let init_data =
-            frostsnap_nostr::channel_runner::decode_bincode::<ChannelInitData>(&init_event)?;
-
-        let derived_channel_keys =
-            ChannelKeys::from_access_structure_id(&init_data.access_structure_id());
-        anyhow::ensure!(
-            derived_channel_keys == channel_keys,
-            "channel secret mismatch in channel init data"
-        );
-        for participant in &init_data.participants {
-            for share_index in &participant.share_indices {
-                let raw = u32::try_from(*share_index)
-                    .map_err(|_| anyhow!("share index in channel init data out of u32 range"))?;
-                anyhow::ensure!(raw > 0, "zero share index in channel init data");
-            }
+            .await?;
+        if let Some(event) = pinned_event {
+            return ChannelInvite::from_event(&channel_keys, &event);
         }
-
-        let as_ref = {
-            let mut coordinator = coord.0.coordinator.lock().unwrap();
-            let mut db = coord.0.db.lock().unwrap();
-            coordinator.staged_mutate(&mut *db, |coordinator| {
-                Ok(coordinator.add_key_and_access_structure(
-                    init_data.key_name.clone(),
-                    init_data.root_shared_key.clone(),
-                    init_data.purpose,
-                    encryption_key,
-                    &mut rand::thread_rng(),
-                ))
-            })?
-        };
-
-        coord.0.emit_key_state();
-        Ok(as_ref.key_id)
+        // Only the error message depends on whether some other wallet answers this link.
+        let other_wallet = ChannelRunner::new(channel_keys.clone())
+            .signing_channel()
+            .with_creation_check(invite_check(channel_keys))
+            .fetch_init_event(&self.client)
+            .await?;
+        Err(match other_wallet {
+            Some(_) => anyhow!(
+                "The wallet on the relays doesn't match this link. Ask the sender for a new link."
+            ),
+            None => anyhow!("No wallet was found for this link."),
+        })
     }
 
     /// Opens a keygen lobby hosted by `identity`. Its invite link names the host, so joiners
@@ -952,6 +1033,146 @@ fn new_lobby_invite(host: &Keys) -> LobbyInvite {
     LobbyInvite {
         secret: ChannelSecret::random(&mut rand::thread_rng()),
         host: host.public_key().into(),
+    }
+}
+
+/// A shared wallet that an invite link points to, looked up but not saved.
+#[frb(opaque)]
+pub struct ChannelInvite {
+    init_data: ChannelInitData,
+}
+
+/// Accepts a creation event only when it makes a valid invite for `channel_keys`.
+fn invite_check(
+    channel_keys: ChannelKeys,
+) -> impl Fn(&nostr_sdk::Event) -> bool + Send + Sync + 'static {
+    move |event| ChannelInvite::from_event(&channel_keys, event).is_ok()
+}
+
+/// Accepts only the creation event an invite link pins, and only when it makes a valid invite.
+fn pinned_invite_check(
+    channel_keys: ChannelKeys,
+    pinned: nostr_sdk::EventId,
+) -> impl Fn(&nostr_sdk::Event) -> bool + Send + Sync + 'static {
+    let valid = invite_check(channel_keys);
+    move |event| event.id == pinned && valid(event)
+}
+
+impl ChannelInvite {
+    fn from_event(channel_keys: &ChannelKeys, event: &nostr_sdk::Event) -> Result<Self> {
+        let init_data = frostsnap_nostr::channel_runner::decode_bincode::<ChannelInitData>(event)?;
+        Self::new(channel_keys, init_data)
+    }
+
+    fn new(channel_keys: &ChannelKeys, init_data: ChannelInitData) -> Result<Self> {
+        anyhow::ensure!(
+            ChannelKeys::from_access_structure_id(&init_data.access_structure_id())
+                == *channel_keys,
+            "This link doesn't match the wallet it names."
+        );
+        let mut pubkeys = std::collections::BTreeSet::new();
+        let mut indices = std::collections::BTreeSet::new();
+        for participant in &init_data.participants {
+            anyhow::ensure!(
+                nostr_sdk::PublicKey::from_byte_array(participant.pubkey.0)
+                    .xonly()
+                    .is_ok(),
+                "The wallet lists a member whose key isn't valid."
+            );
+            anyhow::ensure!(
+                pubkeys.insert(participant.pubkey),
+                "The wallet lists the same member twice."
+            );
+            for share_index in &participant.share_indices {
+                let raw = u32::try_from(*share_index)
+                    .map_err(|_| anyhow!("The wallet lists a share index that is too large."))?;
+                anyhow::ensure!(raw > 0, "The wallet lists a share index of zero.");
+                anyhow::ensure!(
+                    indices.insert(raw),
+                    "The wallet gives the same share to two owners."
+                );
+            }
+        }
+        Ok(Self { init_data })
+    }
+
+    #[frb(sync)]
+    pub fn key_name(&self) -> String {
+        self.init_data.key_name.clone()
+    }
+
+    #[frb(sync)]
+    pub fn purpose(&self) -> KeyPurpose {
+        self.init_data.purpose
+    }
+
+    #[frb(sync)]
+    pub fn threshold(&self) -> usize {
+        self.init_data.root_shared_key.threshold()
+    }
+
+    #[frb(sync)]
+    pub fn access_structure_ref(&self) -> AccessStructureRef {
+        self.init_data.access_structure_ref()
+    }
+
+    /// Who the wallet's creator listed as owning which share.
+    #[frb(sync)]
+    pub fn participants(&self) -> Vec<ChannelParticipant> {
+        self.init_data
+            .participants
+            .iter()
+            .filter_map(|p| ChannelParticipant::try_from(p).ok())
+            .collect()
+    }
+
+    /// Whether this app already has the wallet. Fails when it has a wallet with the same key
+    /// but a different purpose, which a genuine invite never names.
+    #[frb(sync)]
+    pub fn already_saved(&self, coord: &super::coordinator::Coordinator) -> Result<bool> {
+        let coordinator = coord.0.coordinator.lock().unwrap();
+        match coordinator.get_frost_key(self.init_data.key_id()) {
+            None => Ok(false),
+            Some(key) if key.purpose == self.init_data.purpose => Ok(true),
+            Some(_) => Err(anyhow!(
+                "This invite names a wallet you already have, but for a different purpose."
+            )),
+        }
+    }
+
+    /// Saves the wallet as one this app watches, with none of our devices holding a share.
+    ///
+    /// A wallet this app already has is left exactly as it is. Its owner list may come from a
+    /// keygen this app took part in, and an invite can't be trusted to change that list or to
+    /// turn shared mode on. For a new wallet the invite's owners only fill gaps in the saved
+    /// list, and shared mode is turned on.
+    pub fn save(
+        &self,
+        coord: &super::coordinator::Coordinator,
+        settings: &mut NostrSettings,
+        encryption_key: SymmetricKey,
+    ) -> Result<KeyId> {
+        let init_data = &self.init_data;
+        if self.already_saved(coord)? {
+            return Ok(init_data.key_id());
+        }
+        let as_ref = {
+            let mut coordinator = coord.0.coordinator.lock().unwrap();
+            let mut db = coord.0.db.lock().unwrap();
+            coordinator.staged_mutate(&mut *db, |coordinator| {
+                Ok(coordinator.add_key_and_access_structure(
+                    init_data.key_name.clone(),
+                    init_data.root_shared_key.clone(),
+                    init_data.purpose,
+                    encryption_key,
+                    &mut rand::thread_rng(),
+                ))
+            })?
+        };
+        coord.0.emit_key_state();
+        settings.add_share_owners(as_ref.access_structure_id, self.participants())?;
+        settings.set_coordination_ui_enabled(as_ref, true)?;
+        Ok(as_ref.key_id)
     }
 }
 
@@ -1361,6 +1582,40 @@ impl SealedSigningData {
         self.randomness
     }
 
+    /// Extract the distinct `u32` share indices committed in this confirmed round.
+    #[frb(sync)]
+    pub fn signer_share_indices(&self) -> Result<Vec<u32>> {
+        self.binonces
+            .iter()
+            .map(|b| {
+                let raw = u32::try_from(b.share_index)
+                    .map_err(|_| anyhow!("share index in sealed round exceeds u32 range"))?;
+                anyhow::ensure!(raw > 0, "share index in sealed round must be non-zero");
+                Ok(raw)
+            })
+            .collect()
+    }
+
+    /// Cryptographically verify a participant's partial signature share against
+    /// this confirmed round's signing task, key context, aggregate nonces, and randomness.
+    #[frb(sync)]
+    pub fn verify_signature_shares(&self, shares: &ParticipantSignatureShares) -> bool {
+        if !self
+            .binonces
+            .iter()
+            .any(|b| b.share_index == shares.share_index)
+        {
+            return false;
+        }
+        frostsnap_core::coordinator::remote_signing::verify_signature_shares(
+            &self.sign_task,
+            &self.key_context,
+            &self.binonces,
+            &self.randomness,
+            shares,
+        )
+    }
+
     #[frb(sync)]
     pub fn sign_session_id(&self) -> Result<SignSessionId> {
         validate_binonces(&self.binonces)?;
@@ -1493,7 +1748,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&tmp);
         let db = Arc::new(Mutex::new(SqliteConnection::open_in_memory().unwrap()));
-        let mut settings = NostrSettings::new(db, tmp.clone()).unwrap();
+        let mut settings = NostrSettings::new(db, tmp.clone());
 
         assert!(!settings.has_identity());
         let first = settings
@@ -1538,5 +1793,276 @@ mod tests {
         assert!(validate_binonces(&[p1.clone(), p2_empty]).is_err());
         assert!(validate_binonces(&[p1.clone(), p1_dup]).is_err());
         assert!(validate_binonces(&[p1]).is_ok());
+    }
+
+    fn settings_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "frostsnap-nostr-settings-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn working_settings() -> (NostrSettings, Arc<Mutex<SqliteConnection>>) {
+        let db = Arc::new(Mutex::new(SqliteConnection::open_in_memory().unwrap()));
+        let settings = NostrSettings::new(db.clone(), settings_dir());
+        assert_eq!(settings.config_error(), None);
+        (settings, db)
+    }
+
+    fn reload(db: &Arc<Mutex<SqliteConnection>>) -> NostrSettingsState {
+        let mut conn = db.lock().unwrap();
+        <NostrSettingsState as frostsnap_coordinator::persist::Persist<_>>::load(&mut conn, ())
+            .unwrap()
+    }
+
+    fn fail_inserts_into(db: &Arc<Mutex<SqliteConnection>>, table: &str) {
+        db.lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_write BEFORE INSERT ON {table}
+                 BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;"
+            ))
+            .unwrap();
+    }
+
+    fn allow_writes(db: &Arc<Mutex<SqliteConnection>>) {
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_write")
+            .unwrap();
+    }
+
+    #[test]
+    fn settings_that_fail_to_load_turn_remote_off_and_keep_the_app_running() {
+        let db = Arc::new(Mutex::new(SqliteConnection::open_in_memory().unwrap()));
+        db.lock()
+            .unwrap()
+            .execute_batch("CREATE TABLE nostr_share_owners (wrong_column TEXT)")
+            .unwrap();
+
+        let mut settings = NostrSettings::new(db, settings_dir());
+
+        assert!(settings
+            .config_error()
+            .is_some_and(|e| e.contains("Remote features are off")));
+        assert!(settings.ensure_generated_identity(None).is_err());
+    }
+
+    #[test]
+    fn a_relay_cache_that_fails_to_open_turns_remote_off_and_keeps_the_app_running() {
+        let db = Arc::new(Mutex::new(SqliteConnection::open_in_memory().unwrap()));
+
+        let mut settings = NostrSettings::new_with_cache(db, &settings_dir(), |dir| {
+            Err(anyhow!(
+                "failed to open the relay cache at {}",
+                dir.display()
+            ))
+        });
+
+        assert!(settings
+            .config_error()
+            .is_some_and(|e| e.contains("Remote features are off")));
+        assert!(settings.ensure_generated_identity(None).is_err());
+    }
+
+    #[test]
+    fn a_failed_identity_write_is_written_on_the_retry() {
+        let (mut settings, db) = working_settings();
+        fail_inserts_into(&db, "nostr_settings");
+        assert!(settings.ensure_generated_identity(None).is_err());
+        assert!(
+            settings.current_identity().is_none(),
+            "memory must match disk"
+        );
+
+        allow_writes(&db);
+        let identity = settings.ensure_generated_identity(None).unwrap();
+        assert_eq!(reload(&db).identity, Some(identity));
+    }
+
+    #[test]
+    fn a_failed_share_owner_write_is_written_on_the_retry() {
+        let (mut settings, db) = working_settings();
+        let asid = AccessStructureId([7; 32]);
+        let owners = vec![ChannelParticipant {
+            pubkey: PublicKey([1; 32]),
+            share_indices: vec![1],
+        }];
+        fail_inserts_into(&db, "nostr_share_owners");
+        assert!(settings.set_share_owners(asid, owners.clone()).is_err());
+        assert!(settings.share_owners(asid).is_empty());
+
+        allow_writes(&db);
+        settings.set_share_owners(asid, owners).unwrap();
+        assert_eq!(
+            reload(&db).share_owners.get(&asid),
+            Some(&vec![(PublicKey([1; 32]), vec![1])])
+        );
+    }
+
+    fn invite_data(member: PublicKey, secret: u32) -> ChannelInitData {
+        use frostsnap_core::schnorr_fun::frost::SharedKey;
+        use frostsnap_core::schnorr_fun::fun::{g, marker::*, G};
+        let coeff = |n: u32| {
+            let s = Scalar::<Public, NonZero>::from(NonZeroU32::new(n).unwrap());
+            g!(s * G).normalize().mark_zero()
+        };
+        ChannelInitData {
+            key_name: "shared".into(),
+            purpose: KeyPurpose::Test,
+            root_shared_key: SharedKey::from_poly(vec![coeff(secret), coeff(7)])
+                .non_zero()
+                .unwrap(),
+            participants: vec![frostsnap_nostr::ParticipantShares {
+                pubkey: member,
+                share_indices: vec![ShareIndex::from(NonZeroU32::new(1).unwrap())],
+            }],
+        }
+    }
+
+    /// The invite lookup skips creation events that don't make a valid invite, so a junk or
+    /// wrong-key event can't stand in for the real wallet.
+    #[test]
+    fn invite_lookup_only_accepts_valid_creation_events() {
+        let member: PublicKey = Keys::generate().public_key().into();
+        let data = invite_data(member, 5);
+        let keys = ChannelKeys::from_access_structure_id(&data.access_structure_id());
+        let check = invite_check(keys.clone());
+
+        assert!(check(&data.to_channel_creation_event().unwrap()));
+
+        let ephemeral = Keys::generate();
+        let junk = nostr_sdk::EventBuilder::new(nostr_sdk::Kind::ChannelCreation, "junk")
+            .build(ephemeral.public_key())
+            .sign_with_keys(&ephemeral)
+            .unwrap();
+        assert!(!check(&junk));
+
+        let other_wallet = invite_data(member, 6);
+        assert!(!check(&other_wallet.to_channel_creation_event().unwrap()));
+
+        let mut bad_member = invite_data(member, 5);
+        bad_member.participants[0].pubkey = PublicKey([0xff; 32]);
+        assert!(!check(&bad_member.to_channel_creation_event().unwrap()));
+    }
+
+    /// A forged creation event for the same wallet, even a valid one, can't stand in for the one
+    /// the link pins.
+    #[test]
+    fn invite_lookup_accepts_only_the_pinned_creation_event() {
+        let alice: PublicKey = Keys::generate().public_key().into();
+        let mallory: PublicKey = Keys::generate().public_key().into();
+        let genuine = invite_data(alice, 5);
+        let keys = ChannelKeys::from_access_structure_id(&genuine.access_structure_id());
+        let genuine_event = genuine.to_channel_creation_event().unwrap();
+        let mut forged = invite_data(alice, 5);
+        forged.participants[0].pubkey = mallory;
+        let forged_event = forged.to_channel_creation_event().unwrap();
+
+        let check = pinned_invite_check(keys.clone(), genuine_event.id);
+        assert!(check(&genuine_event));
+        assert!(!check(&forged_event));
+        assert!(invite_check(keys)(&forged_event));
+    }
+
+    #[test]
+    fn channel_invite_rejects_duplicate_indices_and_pubkeys() {
+        let alice: PublicKey = Keys::generate().public_key().into();
+        let bob: PublicKey = Keys::generate().public_key().into();
+        let base = invite_data(alice, 5);
+        let keys = ChannelKeys::from_access_structure_id(&base.access_structure_id());
+        let share = |n: u32| ShareIndex::from(NonZeroU32::new(n).unwrap());
+
+        let mut two_owners_one_share = base.clone();
+        two_owners_one_share
+            .participants
+            .push(frostsnap_nostr::ParticipantShares {
+                pubkey: bob,
+                share_indices: vec![share(1)],
+            });
+        assert!(ChannelInvite::new(&keys, two_owners_one_share).is_err());
+
+        let mut same_member_twice = base.clone();
+        same_member_twice
+            .participants
+            .push(frostsnap_nostr::ParticipantShares {
+                pubkey: alice,
+                share_indices: vec![share(2)],
+            });
+        assert!(ChannelInvite::new(&keys, same_member_twice).is_err());
+
+        let mut one_member_one_share_twice = base.clone();
+        one_member_one_share_twice.participants[0]
+            .share_indices
+            .push(share(1));
+        assert!(ChannelInvite::new(&keys, one_member_one_share_twice).is_err());
+
+        let mut distinct = base;
+        distinct
+            .participants
+            .push(frostsnap_nostr::ParticipantShares {
+                pubkey: bob,
+                share_indices: vec![share(2)],
+            });
+        assert!(ChannelInvite::new(&keys, distinct).is_ok());
+    }
+
+    /// An invite for a wallet this app already has must not change the wallet's owner list or
+    /// turn shared mode back on, since anyone can backdate a creation event for the wallet.
+    #[test]
+    fn an_invite_for_a_saved_wallet_changes_nothing() {
+        let coord = crate::api::coordinator::Coordinator(
+            (*crate::coordinator::test::ffi_coordinator()).clone(),
+        );
+        let (mut settings, _db) = working_settings();
+        let alice: PublicKey = Keys::generate().public_key().into();
+        let bob: PublicKey = Keys::generate().public_key().into();
+        let mallory: PublicKey = Keys::generate().public_key().into();
+        let genuine = invite_data(alice, 13);
+        let keys = ChannelKeys::from_access_structure_id(&genuine.access_structure_id());
+        let genuine = ChannelInvite::new(&keys, genuine).unwrap();
+        let key = SymmetricKey([9; 32]);
+
+        let key_id = genuine.save(&coord, &mut settings, key).unwrap();
+        let as_ref = genuine.access_structure_ref();
+        assert!(settings.is_coordination_ui_enabled(as_ref.access_structure_id));
+        let keygen_owners = vec![
+            ChannelParticipant {
+                pubkey: alice,
+                share_indices: vec![1],
+            },
+            ChannelParticipant {
+                pubkey: bob,
+                share_indices: vec![2],
+            },
+        ];
+        settings
+            .set_share_owners(as_ref.access_structure_id, keygen_owners)
+            .unwrap();
+        settings.set_coordination_ui_enabled(as_ref, false).unwrap();
+        let owners_before = settings.share_owners(as_ref.access_structure_id);
+
+        let mut forged = invite_data(mallory, 13);
+        forged.participants[0]
+            .share_indices
+            .push(ShareIndex::from(NonZeroU32::new(2).unwrap()));
+        let forged = ChannelInvite::new(&keys, forged).unwrap();
+        assert!(forged.already_saved(&coord).unwrap());
+        assert_eq!(forged.save(&coord, &mut settings, key).unwrap(), key_id);
+
+        let owners_after = settings.share_owners(as_ref.access_structure_id);
+        assert_eq!(
+            owners_after
+                .iter()
+                .map(|o| (o.pubkey, o.share_indices.clone()))
+                .collect::<Vec<_>>(),
+            owners_before
+                .iter()
+                .map(|o| (o.pubkey, o.share_indices.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(!settings.is_coordination_ui_enabled(as_ref.access_structure_id));
     }
 }

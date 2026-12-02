@@ -52,6 +52,19 @@ class RecoveryLobbyView extends StatelessWidget {
   final Future<void> Function() onLeave;
   final Future<void> Function()? onLoadShare;
 
+  /// Saves the finished recovery. Nothing is saved until the user taps the button this drives.
+  final Future<void> Function()? onSave;
+
+  /// The shares of ours the finished recovery would be saved with.
+  final List<SharePost>? sharesToSave;
+
+  /// Why the finished recovery must not be saved, when it must not.
+  final String? saveBlockedReason;
+
+  /// Whether we posted a share in this session. Only those shares count when saving, so this
+  /// decides whether we're still asked for one. Falls back to what the lobby shows when null.
+  final bool? postedThisSession;
+
   const RecoveryLobbyView({
     super.key,
     required this.snapshot,
@@ -67,6 +80,10 @@ class RecoveryLobbyView extends StatelessWidget {
     required this.onCancel,
     required this.onLeave,
     this.onLoadShare,
+    this.onSave,
+    this.sharesToSave,
+    this.saveBlockedReason,
+    this.postedThisSession,
   });
 
   @override
@@ -75,7 +92,8 @@ class RecoveryLobbyView extends StatelessWidget {
     final s = snapshot?.state;
     final live = s != null && !s.cancelled && s.finished == null;
     final mePosted =
-        s?.participants[myPubkey]?.postedShares.isNotEmpty ?? false;
+        postedThisSession ??
+        (s?.participants[myPubkey]?.postedShares.isNotEmpty ?? false);
 
     return MultiStepDialogScaffold(
       stepKey: 'recoveryLobby',
@@ -134,7 +152,8 @@ class RecoveryLobbyView extends StatelessWidget {
                     _FinishedBanner(
                       persisting: persisting,
                       recoveredRef: recoveredRef,
-                      error: error,
+                      blockedReason: saveBlockedReason,
+                      sharesToSave: sharesToSave,
                     ),
                   ],
                   if (s.cancelled) ...[
@@ -169,7 +188,8 @@ class RecoveryLobbyView extends StatelessWidget {
             )
           else
             TextButton(
-              onPressed: () => Navigator.of(context).pop(),
+              // Leaving mid-save would drop the result of the save.
+              onPressed: persisting ? null : () => Navigator.of(context).pop(),
               child: const Text('Close'),
             ),
           const Spacer(),
@@ -186,6 +206,26 @@ class RecoveryLobbyView extends StatelessWidget {
   }) {
     if (s == null) {
       return const FilledButton(onPressed: null, child: Text('Connecting…'));
+    }
+    final save = onSave;
+    // Save appears once the check knows which of our shares the wallet would be saved with.
+    if (s.finished != null &&
+        recoveredRef == null &&
+        saveBlockedReason == null &&
+        sharesToSave != null &&
+        !verificationFailed &&
+        save != null) {
+      return FilledButton.icon(
+        icon: persisting
+            ? const SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.save_alt_rounded),
+        label: Text(persisting ? 'Saving…' : 'Save wallet'),
+        onPressed: persisting ? null : () => save(),
+      );
     }
     if (!live) return const SizedBox.shrink();
     if (!mePosted && onLoadShare != null) {
@@ -523,7 +563,7 @@ class _ShareProgress extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          'Compare this code with co-signers before trusting the recovered wallet.',
+                          'Everyone in the recovery should see this same code.',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -544,12 +584,14 @@ class _ShareProgress extends StatelessWidget {
 class _FinishedBanner extends StatelessWidget {
   final bool persisting;
   final AccessStructureRef? recoveredRef;
-  final String? error;
+  final String? blockedReason;
+  final List<SharePost>? sharesToSave;
 
   const _FinishedBanner({
     required this.persisting,
     required this.recoveredRef,
-    required this.error,
+    required this.blockedReason,
+    required this.sharesToSave,
   });
 
   @override
@@ -558,22 +600,31 @@ class _FinishedBanner extends StatelessWidget {
     final IconData icon;
     final String title;
     final Color color;
-    if (error != null) {
-      icon = Icons.error_outline;
-      title = 'Recovery save failed';
-      color = theme.colorScheme.error;
-    } else if (recoveredRef != null) {
+    String? detail;
+    if (recoveredRef != null) {
       icon = Icons.check_circle_outline;
-      title = 'Recovered — wallet available';
+      title = 'Recovered and saved on this device';
       color = theme.colorScheme.primary;
+    } else if (blockedReason != null) {
+      icon = Icons.error_outline;
+      title = "This wallet can't be saved";
+      color = theme.colorScheme.error;
+      detail = blockedReason;
     } else if (persisting) {
       icon = Icons.sync;
       title = 'Saving wallet on this device…';
       color = theme.colorScheme.onSurfaceVariant;
     } else {
-      icon = Icons.hourglass_top;
-      title = 'Finished — saving wallet…';
+      icon = Icons.verified_user_outlined;
+      title = 'Check the wallet code with your co-signers';
       color = theme.colorScheme.onSurfaceVariant;
+      final names = [
+        for (final post in sharesToSave ?? const <SharePost>[]) post.deviceName,
+      ];
+      detail = names.isEmpty
+          ? 'Save the wallet once everyone sees the same code.'
+          : 'Save the wallet once everyone sees the same code. It will be '
+                'saved with ${names.join(', ')}.';
     }
     return Card.filled(
       margin: EdgeInsets.zero,
@@ -581,10 +632,22 @@ class _FinishedBanner extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Icon(icon, color: color),
             const SizedBox(width: 12),
-            Expanded(child: Text(title, style: theme.textTheme.titleMedium)),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: theme.textTheme.titleMedium),
+                  if (detail != null) ...[
+                    const SizedBox(height: 4),
+                    Text(detail, style: theme.textTheme.bodyMedium),
+                  ],
+                ],
+              ),
+            ),
           ],
         ),
       ),

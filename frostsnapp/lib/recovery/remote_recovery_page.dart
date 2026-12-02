@@ -18,6 +18,7 @@ import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/nostr.dart';
 import 'package:frostsnap/src/rust/api/nostr/remote_recovery.dart';
 import 'package:frostsnap/stream_ext.dart';
+import 'package:frostsnap/theme.dart';
 
 /// Devices to prepare after a remote recovery persists: only the
 /// recovered access structure's devices that are physically present.
@@ -29,20 +30,29 @@ List<DeviceId> nonceTopUpDevices({
 /// The remote-recovery ceremony as one stepped dialog: the leader's
 /// create form hands off to the lobby inside the same
 /// `MaybeFullscreenDialog`; joiners enter directly at the lobby step
-/// (via [dispatchJoin]). Pops the recovered [AccessStructureRef]
-/// when this participant's persist lands.
+/// (via [dispatchJoin]). When the leader finishes, the page shows the
+/// wallet code and the devices it would be saved with, and saves only
+/// after the user taps Save. Pops the recovered [AccessStructureRef]
+/// once the save lands.
 class RemoteRecoveryPage extends StatefulWidget {
   final Coordinator coord;
   final NostrClient nostrClient;
   final RemoteRecoveryLobbyHandle? initialHandle;
   final SymmetricKey? initialEncryptionKey;
 
+  /// Lets the user pick a share to post. Tests replace it, since the real flow talks to
+  /// devices.
+  @visibleForTesting
+  final Future<RemoteShareResult?> Function(BuildContext context)? pickShare;
+
   const RemoteRecoveryPage.create({
     super.key,
     required this.coord,
     required this.nostrClient,
   }) : initialHandle = null,
-       initialEncryptionKey = null;
+       initialEncryptionKey = null,
+       pickShare = null,
+       joinedAsLeader = false;
 
   const RemoteRecoveryPage.joined({
     super.key,
@@ -50,8 +60,15 @@ class RemoteRecoveryPage extends StatefulWidget {
     required this.nostrClient,
     required RemoteRecoveryLobbyHandle handle,
     required SymmetricKey encryptionKey,
+    this.pickShare,
+    this.joinedAsLeader = false,
   }) : initialHandle = handle,
        initialEncryptionKey = encryptionKey;
+
+  /// Treats the given handle as one this app created. Tests use it to reach the leader's side
+  /// without creating a lobby on relays.
+  @visibleForTesting
+  final bool joinedAsLeader;
 
   @override
   State<RemoteRecoveryPage> createState() => _RemoteRecoveryPageState();
@@ -84,9 +101,21 @@ class RemoteRecoveryPage extends StatefulWidget {
       identity: identity,
       invite: parseRecoveryLink(link: link),
     );
-    if (!context.mounted) return null;
-    final encryptionKey = await SecureKeyProvider.getEncryptionKey();
-    if (!context.mounted) return null;
+    if (!context.mounted) {
+      handle.close();
+      return null;
+    }
+    final SymmetricKey encryptionKey;
+    try {
+      encryptionKey = await SecureKeyProvider.getEncryptionKey();
+    } catch (_) {
+      handle.close();
+      rethrow;
+    }
+    if (!context.mounted) {
+      handle.close();
+      return null;
+    }
     return MaybeFullscreenDialog.show<AccessStructureRef>(
       context: context,
       barrierDismissible: false,
@@ -101,6 +130,10 @@ class RemoteRecoveryPage extends StatefulWidget {
 }
 
 enum _CreateStep { walletName, threshold }
+
+const _leaderTakenOver =
+    'Another key claimed this recovery as its leader, so the recovery has to '
+    'stop. Start a new recovery.';
 
 class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   bool _creating = false;
@@ -124,13 +157,20 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   String? _error;
   AccessStructureRef? _recoveredRef;
   bool _verificationFailed = false;
+  bool _postedThisSession = false;
+  List<SharePost>? _sharesToSave;
+  String? _saveBlockedReason;
 
   @override
   void initState() {
     super.initState();
     final handle = widget.initialHandle;
     if (handle != null) {
-      _attachHandle(handle, widget.initialEncryptionKey!, isLeader: false);
+      _attachHandle(
+        handle,
+        widget.initialEncryptionKey!,
+        isLeader: widget.joinedAsLeader,
+      );
     }
   }
 
@@ -195,6 +235,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
       _creating = true;
       _createError = null;
     });
+    RemoteRecoveryLobbyHandle? unattached;
     try {
       final nostr = NostrContext.of(context);
       final identity = await nostr.ensureIdentity(context);
@@ -204,20 +245,19 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
         identity: identity,
         result: result,
       );
-      if (!mounted) {
-        handle.close();
-        return;
-      }
+      unattached = handle;
+      if (!mounted) return;
       final encryptionKey = await SecureKeyProvider.getEncryptionKey();
-      if (!mounted) {
-        handle.close();
-        return;
-      }
+      if (!mounted) return;
       setState(() => _attachHandle(handle, encryptionKey, isLeader: true));
+      unattached = null;
     } catch (e) {
       if (!mounted) return;
       setState(() => _createError = '$e');
     } finally {
+      // A lobby that never reached the page, because the unlock prompt was cancelled for
+      // example, is closed here so it doesn't stay connected.
+      unattached?.close();
       if (mounted) setState(() => _creating = false);
     }
   }
@@ -227,6 +267,12 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
       final outcome = await handle.awaitFinished();
       switch (outcome) {
         case RecoveryAwaitOutcome_Finished():
+          if (!mounted) return;
+          setState(() {
+            if (_sharesToSave == null && _saveBlockedReason == null) {
+              _checkSave();
+            }
+          });
         case RecoveryAwaitOutcome_Cancelled():
         case RecoveryAwaitOutcome_Closed():
           return;
@@ -243,18 +289,79 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
 
   void _onState(RecoveryLobbySnapshot snapshot) {
     if (!mounted) return;
-    setState(() => _snapshot = snapshot);
-    if (snapshot.state.finished != null &&
-        _recoveredRef == null &&
-        !_persisting &&
-        _error == null) {
-      unawaited(_persist());
+    if (_isLeader && snapshot.state.leader != _myPubkey) {
+      // Someone with the link published an earlier creation event naming another leader.
+      // Nobody would accept this app's finish, so the recovery stops here.
+      if (!_takenOver) {
+        _takenOver = true;
+        unawaited(_stopAfterTakeover());
+      }
+      return;
+    }
+    setState(() {
+      _snapshot = snapshot;
+      if (snapshot.state.finished != null &&
+          _sharesToSave == null &&
+          _saveBlockedReason == null) {
+        _checkSave();
+      }
+    });
+  }
+
+  /// Works out, without saving anything, which of our shares the finished
+  /// recovery would be saved with or why it must not be saved.
+  void _checkSave() {
+    try {
+      _sharesToSave = _handle!.sharesToSave();
+    } catch (e) {
+      final message = displayExceptionMessage(e);
+      // The leader's finish can reach us a moment before the lobby has
+      // recorded it, or while one of our shares is still being posted.
+      // Both cases are checked again once they settle.
+      if (message.contains('not finished yet') ||
+          message.contains('still being posted')) {
+        return;
+      }
+      _saveBlockedReason = message;
     }
   }
 
+  bool _takenOver = false;
+
+  Future<void> _stopAfterTakeover() async {
+    _sub?.cancel();
+    _handle?.close();
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        icon: const Icon(Icons.error_outline),
+        title: const Text('Recovery taken over'),
+        content: const Text(_leaderTakenOver),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('OK'),
+          ),
+        ],
+      ),
+    );
+    if (mounted) Navigator.of(context).pop();
+  }
+
   Future<void> _persist() async {
-    setState(() => _persisting = true);
+    setState(() {
+      _persisting = true;
+      _error = null;
+    });
     try {
+      final finished = _snapshot?.state.finished;
+      // Only a recovery of a wallet that's new to this app may replace the saved owner list.
+      // For a wallet this app already had, the list may come from its keygen.
+      final walletIsNew =
+          finished != null &&
+          widget.coord.getFrostKey(keyId: finished.accessStructureRef.keyId) ==
+              null;
       final asref = await _handle!.persistRecovered(
         coord: widget.coord,
         encryptionKey: _encryptionKey!,
@@ -263,10 +370,20 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
       setState(() => _recoveredRef = asref);
       await _topUpNonces(asref);
       if (!mounted) return;
+      final accessStruct = widget.coord.getAccessStructure(asRef: asref);
       await setupCoordinationChannel(
         context,
         asRef: asref,
-        participants: _handle!.channelParticipants(),
+        participants: channelShareOwners(
+          saved: _handle!.channelParticipants(),
+          localShareIndices: [
+            if (accessStruct != null)
+              for (final d in accessStruct.devices())
+                ?accessStruct.getDeviceShortShareIndex(deviceId: d),
+          ],
+          me: _myPubkey!,
+        ),
+        fromTranscript: walletIsNew,
       );
       if (!mounted) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -275,7 +392,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
       });
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = '$e');
+      setState(() => _error = displayExceptionMessage(e));
     } finally {
       if (mounted) setState(() => _persisting = false);
     }
@@ -342,22 +459,41 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   }
 
   Future<void> _loadShare() async {
-    final result = await MaybeFullscreenDialog.show<RemoteShareResult>(
-      context: context,
-      barrierDismissible: true,
-      child: const RecoveryFlowWithDiscovery(
-        recoveryContext: RecoveryContext.remoteLobby(),
-      ),
-    );
+    final pickShare = widget.pickShare;
+    final result = pickShare != null
+        ? await pickShare(context)
+        : await MaybeFullscreenDialog.show<RemoteShareResult>(
+            context: context,
+            barrierDismissible: true,
+            child: const RecoveryFlowWithDiscovery(
+              recoveryContext: RecoveryContext.remoteLobby(),
+            ),
+          );
     if (result == null || !mounted) return;
     try {
       final post = sharePostFromRemoteResult(
         result,
         deviceNameOf: (id) => widget.coord.getDeviceName(id: id),
       );
-      await _handle!.postShare(post: post);
+      await _handle!.postShare(
+        post: post,
+        heldShare: switch (result) {
+          RemoteShareResultDeviceShare(:final share) => share.heldShare,
+          RemoteShareResultPhysicalBackup() => null,
+        },
+      );
       if (!mounted) return;
-      setState(() => _error = null);
+      setState(() {
+        _error = null;
+        _postedThisSession = true;
+        // The leader may have finished while this share was being posted. Check again now
+        // that the post counts.
+        if (_snapshot?.state.finished != null && _recoveredRef == null) {
+          _sharesToSave = null;
+          _saveBlockedReason = null;
+          _checkSave();
+        }
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = '$e');
@@ -508,6 +644,10 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
                     onCancel: _cancel,
                     onLeave: _leave,
                     onLoadShare: _loadShare,
+                    onSave: _persist,
+                    sharesToSave: _sharesToSave,
+                    saveBlockedReason: _saveBlockedReason,
+                    postedThisSession: _postedThisSession,
                   ),
                 ),
         ),

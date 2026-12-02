@@ -18,7 +18,7 @@ class NostrContext extends InheritedWidget {
   final Map<String, BehaviorSubject<NostrProfile?>> _profileCache = {};
   final Set<String> _fetchingProfiles = {};
   NostrClient? _client;
-  Future<NostrClient>? _connectingClient;
+  Future<NostrClient?>? _connectingAttempt;
   int _clientGeneration = 0;
 
   /// Increments whenever relay or SOCKS5 proxy settings are applied and the
@@ -102,8 +102,8 @@ class NostrContext extends InheritedWidget {
     _fetchingProfiles.add(hex);
 
     try {
-      final client = await nostrClient;
-      final profile = await client.fetchProfile(pubkey: pubkey);
+      // Reads the local cache directly, so showing a name never connects to a relay.
+      final profile = await nostrSettings.cachedProfile(pubkey: pubkey);
       if (profile != null) {
         _profileCache[hex]?.add(profile);
       }
@@ -139,57 +139,68 @@ class NostrContext extends InheritedWidget {
   /// Lazily initialized shared client configured with persisted relay URLs and
   /// optional SOCKS5 proxy. Deduplicates concurrent initialization and fails
   /// closed if persisted transport settings were corrupted on load.
-  Future<NostrClient> get nostrClient {
-    final existing = _client;
-    if (existing != null) return Future.value(existing);
-    final inflight = _connectingClient;
-    if (inflight != null) return inflight;
+  Future<NostrClient> get nostrClient async {
+    while (true) {
+      final existing = _client;
+      if (existing != null) return existing;
 
-    final gen = _clientGeneration;
-    late final Future<NostrClient> future;
-    future = NostrClient.connectFromSettings(settings: nostrSettings).then(
-      (client) async {
-        if (identical(_connectingClient, future)) {
-          _connectingClient = null;
-        }
-        if (gen != _clientGeneration) {
-          await client.shutdown();
-          return nostrClient;
-        }
-        _client = client;
-        return client;
-      },
-      onError: (Object error, StackTrace stackTrace) {
-        if (identical(_connectingClient, future)) {
-          _connectingClient = null;
-        }
-        Error.throwWithStackTrace(error, stackTrace);
-      },
-    );
-    _connectingClient = future;
-    return future;
+      final inflight = _connectingAttempt;
+      if (inflight != null) {
+        final result = await inflight;
+        if (result != null && identical(_client, result)) return result;
+        continue;
+      }
+
+      final gen = _clientGeneration;
+      late final Future<NostrClient?> attempt;
+      attempt = NostrClient.connectFromSettings(settings: nostrSettings).then(
+        (client) async {
+          if (identical(_connectingAttempt, attempt)) {
+            _connectingAttempt = null;
+          }
+          if (gen != _clientGeneration) {
+            await client.shutdown();
+            return null;
+          }
+          _client = client;
+          return client;
+        },
+        onError: (Object error, StackTrace stackTrace) {
+          if (identical(_connectingAttempt, attempt)) {
+            _connectingAttempt = null;
+          }
+          if (gen != _clientGeneration) {
+            return null;
+          }
+          Error.throwWithStackTrace(error, stackTrace);
+        },
+      );
+      _connectingAttempt = attempt;
+      final result = await attempt;
+      if (result != null && identical(_client, result)) return result;
+    }
   }
 
-  /// Shut down any active or in-flight client and reconnect with updated relay
-  /// or SOCKS5 proxy settings from Advanced Settings, notifying active
-  /// channels to rebind onto the new transport.
+  /// Shuts down any active or in-flight client after the relay or SOCKS5 proxy
+  /// settings change. Nothing connects here. The next remote action connects
+  /// with the new settings, and open channels are told to rebind onto them.
   Future<void> reconnectClient() async {
     _clientGeneration += 1;
     final old = _client;
     _client = null;
-    final pending = _connectingClient;
-    _connectingClient = null;
+    final pending = _connectingAttempt;
+    _connectingAttempt = null;
 
     if (old != null) {
       await old.shutdown();
     }
     if (pending != null) {
+      // The superseded attempt shuts down its own stale client before
+      // resolving to null — wait for cleanup without double-shutting down.
       try {
-        final stale = await pending;
-        await stale.shutdown();
+        await pending;
       } catch (_) {}
     }
-    await nostrClient;
     transportGeneration.value = _clientGeneration;
   }
 

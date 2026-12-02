@@ -105,22 +105,85 @@ impl SuperWallet {
     /// (active AND finished-but-unbroadcast, queried live from the coordinator — the wallet
     /// stores no reservation state). Fails if the wallet no longer holds a planned input
     /// (spent since planning); the plan is dead then and the flow builds a new one.
+    ///
+    /// Remote signing proposals and offers hold their change index and coins too. Those whose
+    /// transaction the wallet already has are let go first, and a plan that spends a coin a
+    /// pending remote request still holds is refused. Without remote signing nothing is held,
+    /// so a local send behaves as before.
     #[frb(sync)]
     pub fn commit_send(
         &self,
         coord: RustAutoOpaque<Coordinator>,
         plan: &SendPlan,
     ) -> anyhow::Result<UnsignedTx> {
+        let master_appkey = plan.0.master_appkey();
+        let coord = coord.blocking_read();
+        let pending_txids = coord.0.inner().remote_signing_txids();
+        let landed: Vec<_> = {
+            let mut inner = self.inner.lock().unwrap();
+            pending_txids
+                .into_iter()
+                .filter(|txid| inner.get_transaction(master_appkey, *txid).is_some())
+                .collect()
+        };
+        if !landed.is_empty() {
+            let mut coordinator = coord.0.coordinator.lock().unwrap();
+            let mut db = coord.0.db.lock().unwrap();
+            coordinator.staged_mutate(&mut *db, |coordinator| {
+                for txid in landed {
+                    coordinator.forget_remote_signing_for_tx(txid);
+                }
+                Ok(())
+            })?;
+        }
         // The wallet only has the default account today; naming it here keeps that assumption
         // at one visible call site.
-        let reserved = coord
-            .blocking_read()
-            .0
-            .inner()
-            .reserved_change_indices(plan.0.master_appkey(), BitcoinAccount::default());
+        let (reserved, reserved_coins) = {
+            let coordinator = coord.0.inner();
+            (
+                coordinator.reserved_change_indices(master_appkey, BitcoinAccount::default()),
+                coordinator.reserved_remote_outpoints(),
+            )
+        };
+        if let Some(coin) = first_reserved_coin(plan.0.selected_outpoints(), &reserved_coins) {
+            anyhow::bail!(
+                "A pending remote signing request already spends coin {coin}. Cancel that request or wait until it's broadcast."
+            );
+        }
         let mut inner = self.inner.lock().unwrap();
         let template_tx = inner.commit_send(&plan.0, reserved)?;
         UnsignedTx::new(template_tx, plan.0.master_appkey())
             .ok_or_else(|| anyhow::anyhow!("the committed transaction spends none of our coins"))
+    }
+}
+
+/// The first coin in `selected` that a pending remote request already spends.
+fn first_reserved_coin(
+    selected: impl IntoIterator<Item = bitcoin::OutPoint>,
+    reserved: &std::collections::BTreeSet<bitcoin::OutPoint>,
+) -> Option<bitcoin::OutPoint> {
+    selected.into_iter().find(|coin| reserved.contains(coin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn coin(vout: u32) -> bitcoin::OutPoint {
+        bitcoin::OutPoint {
+            txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::all_zeros()),
+            vout,
+        }
+    }
+
+    #[test]
+    fn a_plan_spending_a_held_coin_is_refused_and_others_go_through() {
+        let held = [coin(1)].into();
+        assert_eq!(
+            first_reserved_coin([coin(0), coin(1)], &held),
+            Some(coin(1))
+        );
+        assert_eq!(first_reserved_coin([coin(0), coin(2)], &held), None);
+        assert_eq!(first_reserved_coin([coin(0)], &Default::default()), None);
     }
 }

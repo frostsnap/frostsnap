@@ -3,7 +3,7 @@ use frostsnap_coordinator::persist::Persist;
 use frostsnap_core::{AccessStructureId, AccessStructureRef, KeyId};
 use frostsnap_nostr::{NostrIdentity, PublicKey};
 use nostr_sdk::RelayUrl;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -21,6 +21,61 @@ pub struct NostrSettingsState {
     relay_urls_corrupt: bool,
     socks5_proxy_corrupt: bool,
     pub access_structure_settings: HashMap<AccessStructureId, AccessStructureSettings>,
+    /// Who owns which share of each wallet, as learned from the keygen or recovery this app took
+    /// part in, or from the invite it joined with.
+    pub share_owners: HashMap<AccessStructureId, ShareOwners>,
+}
+
+/// Each member's public key with the share indices they own.
+pub type ShareOwners = Vec<(PublicKey, Vec<u32>)>;
+
+/// Drops every share that more than one member claims. Nobody can be trusted with a share two
+/// keys claim, and a member who copied someone's public share must not become its owner.
+pub fn without_contested_shares(owners: &ShareOwners) -> ShareOwners {
+    let mut claims: HashMap<u32, usize> = HashMap::new();
+    for (_, indices) in owners {
+        let unique: std::collections::BTreeSet<u32> = indices.iter().copied().collect();
+        for index in unique {
+            *claims.entry(index).or_default() += 1;
+        }
+    }
+    owners
+        .iter()
+        .map(|(pubkey, indices)| {
+            let mut kept: Vec<u32> = indices
+                .iter()
+                .copied()
+                .filter(|index| claims[index] == 1)
+                .collect();
+            kept.sort_unstable();
+            kept.dedup();
+            (*pubkey, kept)
+        })
+        .filter(|(_, indices)| !indices.is_empty())
+        .collect()
+}
+
+/// `existing` with the shares from `incoming` that `existing` doesn't name yet.
+pub fn merge_share_owners(existing: &ShareOwners, incoming: &ShareOwners) -> ShareOwners {
+    let known: std::collections::BTreeSet<u32> = existing
+        .iter()
+        .flat_map(|(_, indices)| indices.iter().copied())
+        .collect();
+    let mut merged = existing.clone();
+    for (pubkey, indices) in without_contested_shares(incoming) {
+        let new: Vec<u32> = indices.into_iter().filter(|i| !known.contains(i)).collect();
+        if new.is_empty() {
+            continue;
+        }
+        match merged.iter_mut().find(|(owner, _)| *owner == pubkey) {
+            Some((_, owned)) => {
+                owned.extend(new);
+                owned.sort_unstable();
+            }
+            None => merged.push((pubkey, new)),
+        }
+    }
+    merged
 }
 
 impl std::fmt::Debug for NostrSettingsState {
@@ -66,6 +121,10 @@ pub enum Mutation {
         key_id: KeyId,
         enabled: bool,
     },
+    SetShareOwners {
+        access_structure_id: AccessStructureId,
+        owners: ShareOwners,
+    },
 }
 
 impl std::fmt::Debug for Mutation {
@@ -92,6 +151,14 @@ impl std::fmt::Debug for Mutation {
                 .field("access_structure_id", access_structure_id)
                 .field("key_id", key_id)
                 .field("enabled", enabled)
+                .finish(),
+            Mutation::SetShareOwners {
+                access_structure_id,
+                owners,
+            } => f
+                .debug_struct("SetShareOwners")
+                .field("access_structure_id", access_structure_id)
+                .field("member_count", &owners.len())
                 .finish(),
         }
     }
@@ -189,6 +256,46 @@ impl NostrSettingsState {
         );
     }
 
+    /// Replaces the wallet's list of who owns which share. Only a source this app took part
+    /// in may do this: a keygen transcript, or a recovery of a wallet that's new to this app.
+    pub fn set_share_owners(
+        &mut self,
+        access_structure_id: AccessStructureId,
+        owners: ShareOwners,
+        mutations: &mut Vec<Mutation>,
+    ) {
+        self.mutate(
+            Mutation::SetShareOwners {
+                access_structure_id,
+                owners: without_contested_shares(&owners),
+            },
+            mutations,
+        );
+    }
+
+    /// Adds owners for shares the saved list doesn't name yet, and never changes an owner the
+    /// list already has. Used for sources that can't override a keygen, such as an invite or a
+    /// recovery of a wallet this app already had.
+    pub fn add_share_owners(
+        &mut self,
+        access_structure_id: AccessStructureId,
+        owners: ShareOwners,
+        mutations: &mut Vec<Mutation>,
+    ) {
+        let existing = self
+            .share_owners
+            .get(&access_structure_id)
+            .cloned()
+            .unwrap_or_default();
+        self.mutate(
+            Mutation::SetShareOwners {
+                access_structure_id,
+                owners: merge_share_owners(&existing, &owners),
+            },
+            mutations,
+        );
+    }
+
     pub fn is_coordination_ui_enabled(&self, asid: AccessStructureId) -> bool {
         self.access_structure_settings
             .get(&asid)
@@ -254,6 +361,12 @@ impl NostrSettingsState {
                         coordination_ui_enabled: enabled,
                     });
             }
+            Mutation::SetShareOwners {
+                access_structure_id,
+                owners,
+            } => {
+                self.share_owners.insert(access_structure_id, owners);
+            }
         }
     }
 }
@@ -276,6 +389,13 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
                 access_structure_id TEXT PRIMARY KEY,
                 key_id TEXT NOT NULL,
                 coordination_ui_enabled INTEGER NOT NULL DEFAULT 0
+            )",
+            [],
+        )?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS nostr_share_owners (
+                access_structure_id TEXT PRIMARY KEY,
+                owners TEXT NOT NULL
             )",
             [],
         )?;
@@ -309,50 +429,62 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
         // Legacy standalone nsec row is no longer used — remove if present.
         tx.execute("DELETE FROM nostr_settings WHERE key = 'nsec'", [])?;
 
-        let relays_json: Option<String> = tx
+        match tx
             .query_row(
                 "SELECT value FROM nostr_settings WHERE key = 'relay_urls'",
                 [],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
-            .ok();
-        state.relay_urls = match relays_json {
-            Some(s) => match serde_json::from_str::<Vec<String>>(&s)
+            .optional()
+        {
+            Ok(Some(s)) => match serde_json::from_str::<Vec<String>>(&s)
                 .ok()
                 .and_then(|urls| validate_relay_urls(&urls).ok())
             {
-                Some(urls) => urls,
+                Some(urls) => state.relay_urls = urls,
                 None => {
                     tracing::error!(
                         "stored nostr relay_urls row is invalid; refusing to fall back to defaults"
                     );
                     state.relay_urls_corrupt = true;
-                    Vec::new()
                 }
             },
-            None => Vec::new(),
-        };
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "stored nostr relay_urls row could not be decoded as TEXT; refusing to fall back to defaults"
+                );
+                state.relay_urls_corrupt = true;
+            }
+        }
 
-        let proxy_row: Option<String> = tx
+        match tx
             .query_row(
                 "SELECT value FROM nostr_settings WHERE key = 'socks5_proxy'",
                 [],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
-            .ok();
-        state.socks5_proxy = match proxy_row {
-            Some(s) => match validate_socks5_proxy(Some(&s)) {
-                Ok(proxy) => proxy,
-                Err(_) => {
+            .optional()
+        {
+            Ok(Some(s)) => match validate_socks5_proxy(Some(&s)) {
+                Ok(Some(proxy)) => state.socks5_proxy = Some(proxy),
+                Ok(None) | Err(_) => {
                     tracing::error!(
-                        "stored nostr socks5_proxy row is invalid; refusing to fall back to direct clearnet"
+                        "stored nostr socks5_proxy row is empty or invalid; refusing to fall back to direct clearnet"
                     );
                     state.socks5_proxy_corrupt = true;
-                    None
                 }
             },
-            None => None,
-        };
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    "stored nostr socks5_proxy row could not be decoded as TEXT; refusing to fall back to direct clearnet"
+                );
+                state.socks5_proxy_corrupt = true;
+            }
+        }
         state.refresh_config_error();
         tx.commit()?;
 
@@ -381,6 +513,25 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
             .collect::<rusqlite::Result<_>>()?;
         for mutation in mutations {
             state.apply_mutation(mutation);
+        }
+
+        let mut stmt =
+            conn.prepare("SELECT access_structure_id, owners FROM nostr_share_owners")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (raw_asid, raw_owners) in rows {
+            // A row that doesn't parse is skipped. The channel then falls back to its creation
+            // event's list, the same as for a wallet with no saved owners.
+            let parsed = AccessStructureId::from_str(&raw_asid)
+                .ok()
+                .zip(serde_json::from_str::<ShareOwners>(&raw_owners).ok());
+            match parsed {
+                Some((access_structure_id, owners)) => {
+                    state.share_owners.insert(access_structure_id, owners);
+                }
+                None => tracing::warn!("skipping a share owners row that failed to parse"),
+            }
         }
 
         Ok(state)
@@ -447,6 +598,19 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
                             coordination_ui_enabled = excluded.coordination_ui_enabled,
                             key_id = excluded.key_id",
                         params![access_structure_id.to_string(), key_id, enabled as i64],
+                    )?;
+                }
+                Mutation::SetShareOwners {
+                    access_structure_id,
+                    owners,
+                } => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO nostr_share_owners (access_structure_id, owners)
+                         VALUES (?1, ?2)",
+                        params![
+                            access_structure_id.to_string(),
+                            serde_json::to_string(&owners)?
+                        ],
                     )?;
                 }
             }
@@ -647,6 +811,31 @@ mod tests {
     }
 
     #[test]
+    fn share_owners_persist_roundtrip_and_skip_corrupt_rows() {
+        let mut conn = conn_with_schema();
+        let mut state = NostrSettingsState::load(&mut conn, ()).unwrap();
+        let asid = AccessStructureId([0x22; 32]);
+        let owners = vec![
+            (PublicKey([1; 32]), vec![1, 3]),
+            (PublicKey([2; 32]), vec![2]),
+        ];
+
+        let mut mutations = Vec::new();
+        state.set_share_owners(asid, owners.clone(), &mut mutations);
+        state.persist_update(&mut conn, mutations).unwrap();
+        let reloaded = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert_eq!(reloaded.share_owners.get(&asid), Some(&owners));
+
+        conn.execute(
+            "INSERT INTO nostr_share_owners (access_structure_id, owners) VALUES (?1, 'not json')",
+            params![AccessStructureId([0x33; 32]).to_string()],
+        )
+        .unwrap();
+        let reloaded = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert_eq!(reloaded.share_owners.len(), 1);
+    }
+
+    #[test]
     fn corrupt_proxy_or_relays_fail_closed_without_deleting_rows() {
         let mut conn = conn_with_schema();
         insert_row(&mut conn, "socks5_proxy", "not-a-valid-proxy");
@@ -686,5 +875,88 @@ mod tests {
         assert!(reloaded.config_error.is_none());
         assert_eq!(reloaded.socks5_proxy.as_deref(), Some("127.0.0.1:9050"));
         assert_eq!(reloaded.relay_urls, vec!["wss://relay.example.com"]);
+    }
+
+    #[test]
+    fn empty_socks5_proxy_row_fails_closed_without_deleting_row() {
+        for raw in ["", "   "] {
+            let mut conn = conn_with_schema();
+            insert_row(&mut conn, "socks5_proxy", raw);
+
+            let state = NostrSettingsState::load(&mut conn, ()).unwrap();
+            assert!(
+                state.config_error.is_some(),
+                "empty socks5_proxy row '{raw}' must fail closed instead of falling back to clearnet"
+            );
+            assert!(state.socks5_proxy.is_none());
+            assert!(row_exists(&conn, "socks5_proxy"));
+        }
+    }
+
+    #[test]
+    fn non_text_blob_transport_rows_fail_closed_without_deleting_rows() {
+        let mut conn = conn_with_schema();
+        conn.execute(
+            "INSERT OR REPLACE INTO nostr_settings (key, value) VALUES (?1, ?2)",
+            params!["socks5_proxy", &[0xDEu8, 0xAD, 0xBE, 0xEF][..]],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO nostr_settings (key, value) VALUES (?1, ?2)",
+            params!["relay_urls", &[0xCAu8, 0xFE, 0xBA, 0xBE][..]],
+        )
+        .unwrap();
+
+        let mut state = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert!(state.config_error.is_some());
+        assert!(state.socks5_proxy.is_none());
+        assert!(state.relay_urls.is_empty());
+        assert!(row_exists(&conn, "socks5_proxy"));
+        assert!(row_exists(&conn, "relay_urls"));
+
+        let mut mutations = Vec::new();
+        state.reset_network_settings(&mut mutations);
+        state.persist_update(&mut conn, mutations).unwrap();
+        assert!(state.config_error.is_none());
+        assert!(!row_exists(&conn, "socks5_proxy"));
+        assert!(!row_exists(&conn, "relay_urls"));
+    }
+
+    #[test]
+    fn a_contested_share_is_left_out_of_the_owner_list() {
+        let alice = PublicKey([1; 32]);
+        let mallory = PublicKey([2; 32]);
+        let owners = vec![(mallory, vec![1, 3]), (alice, vec![1, 2])];
+        assert_eq!(
+            without_contested_shares(&owners),
+            vec![(mallory, vec![3]), (alice, vec![2])]
+        );
+    }
+
+    /// An invite or a later recovery can fill gaps in a keygen's list but never change an owner
+    /// the list already names.
+    #[test]
+    fn adding_owners_only_fills_gaps() {
+        let mut conn = conn_with_schema();
+        let mut state = NostrSettingsState::load(&mut conn, ()).unwrap();
+        let asid = AccessStructureId([0x22; 32]);
+        let alice = PublicKey([1; 32]);
+        let bob = PublicKey([2; 32]);
+        let mallory = PublicKey([3; 32]);
+
+        let mut mutations = Vec::new();
+        state.set_share_owners(asid, vec![(alice, vec![1])], &mut mutations);
+        state.add_share_owners(
+            asid,
+            vec![(mallory, vec![1]), (bob, vec![2])],
+            &mut mutations,
+        );
+        state.persist_update(&mut conn, mutations).unwrap();
+
+        let reloaded = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert_eq!(
+            reloaded.share_owners.get(&asid),
+            Some(&vec![(alice, vec![1]), (bob, vec![2])])
+        );
     }
 }

@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{anyhow, Result};
 use bitcoin::hex::DisplayHex;
 use flutter_rust_bridge::frb;
-use frostsnap_coordinator::frostsnap_core::coordinator::FrostCoordinator;
+use frostsnap_coordinator::frostsnap_core::coordinator::{FrostCoordinator, StartSignError};
 use frostsnap_coordinator::persist::Persisted;
 pub use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::signing::{DispatcherCommand, SigningDispatcher};
@@ -450,14 +450,23 @@ impl SigningSessionHandle {
             }
             Some(ctx) => {
                 coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
-                    Ok(coordinator.sign_with_nonce_reservation(
+                    let result = coordinator.sign_with_nonce_reservation(
                         ctx.remote_sign_session_id,
                         device_id,
                         &ctx.all_binonces,
                         &ctx.randomness,
                         encryption_key,
-                    )?)
-                })?
+                    );
+                    if let Err(error) = &result {
+                        release_unusable_reservation(
+                            coordinator,
+                            ctx.remote_sign_session_id,
+                            device_id,
+                            error,
+                        );
+                    }
+                    Ok(result)
+                })??
             }
         };
         commands
@@ -474,6 +483,23 @@ impl SigningSessionHandle {
             // An error means the dispatcher is already gone, which is what was asked for.
             let _ = commands.send(DispatcherCommand::Cancel);
         }
+    }
+}
+
+/// Releases a device's reservation once the confirmed round has shown it can never be used: the
+/// round left out the device's nonces, or they were already spent. Holding it would only keep the
+/// device's nonce stream busy.
+pub(crate) fn release_unusable_reservation(
+    coordinator: &mut FrostCoordinator,
+    id: RemoteSignSessionId,
+    device_id: DeviceId,
+    error: &StartSignError,
+) {
+    if matches!(
+        error,
+        StartSignError::ReservationNotInSession | StartSignError::ReservationNoncesSpent
+    ) {
+        coordinator.cancel_remote_sign_device(id, device_id);
     }
 }
 
@@ -882,6 +908,65 @@ impl Coordinator {
             coordinator.cancel_remote_sign_session(id);
             Ok(())
         })
+    }
+
+    /// Releases one device's reservation for `id`, leaving the other devices' offers in place.
+    pub fn cancel_remote_sign_device(
+        &self,
+        id: RemoteSignSessionId,
+        device_id: DeviceId,
+    ) -> Result<()> {
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let mut db = self.0.db.lock().unwrap();
+        coordinator.staged_mutate(&mut *db, |coordinator| {
+            coordinator.cancel_remote_sign_device(id, device_id);
+            Ok(())
+        })
+    }
+
+    /// Holds the change index and coins of a transaction we're about to propose for remote
+    /// signing, from before anyone offers to sign it.
+    pub fn propose_remote_sign(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        unsigned_tx: &UnsignedTx,
+    ) -> Result<()> {
+        let template = unsigned_tx.template_tx().clone();
+        // A transaction is proposed once, so its txid names the proposal.
+        let id = RemoteSignSessionId(bitcoin::hashes::Hash::to_byte_array(template.txid()));
+        let task = WireSignTask::BitcoinTransaction(template);
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let mut db = self.0.db.lock().unwrap();
+        coordinator.staged_mutate(&mut *db, |coordinator| {
+            coordinator.propose_remote_sign(id, access_structure_ref, task);
+            Ok(())
+        })
+    }
+
+    /// Frees everything held for remote signing of `sign_task`: our proposal of the
+    /// transaction and our reservations for it. Used when the request is cancelled, abandoned
+    /// or broadcast.
+    pub fn forget_remote_signing_for_task(&self, sign_task: &WireSignTask) -> Result<()> {
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let mut db = self.0.db.lock().unwrap();
+        coordinator.staged_mutate(&mut *db, |coordinator| {
+            if let WireSignTask::BitcoinTransaction(template) = sign_task {
+                coordinator.forget_remote_signing_for_tx(template.txid());
+            }
+            Ok(())
+        })
+    }
+
+    /// The devices that still hold a reservation for `id`.
+    #[frb(sync)]
+    pub fn remote_sign_devices(&self, id: RemoteSignSessionId) -> Vec<DeviceId> {
+        self.0
+            .coordinator
+            .lock()
+            .unwrap()
+            .remote_sign_sessions_by_id(id)
+            .map(|(device_id, _)| device_id)
+            .collect()
     }
 
     /// Returns every completed signature share cached under this `RemoteSignSessionId`, paired with

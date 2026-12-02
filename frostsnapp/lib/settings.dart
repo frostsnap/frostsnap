@@ -256,7 +256,8 @@ class SettingsPage extends StatelessWidget {
             SettingsCategory(
               title: 'Advanced',
               items: [
-                if (NostrContext.maybeOf(context) != null)
+                // Relay settings only matter for remote wallets, which need developer mode.
+                if (devMode && NostrContext.maybeOf(context) != null)
                   SettingsItem(
                     title: Text('Network & relay settings'),
                     icon: Icons.hub_outlined,

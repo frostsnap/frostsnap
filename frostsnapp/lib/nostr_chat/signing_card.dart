@@ -32,18 +32,38 @@ int? safePartialShareIndex(ParticipantSignatureShares shares) {
   }
 }
 
+/// Safely extract the committed signer share indices from a confirmed round.
+Set<int> safeSealedSignerShareIndices(SealedSigningData sealed) {
+  try {
+    return sealed.signerShareIndices().toSet();
+  } catch (e) {
+    debugPrint('Ignoring invalid sealed signer share indices: $e');
+    return const {};
+  }
+}
+
 class SigningRequestState extends ChangeNotifier {
   final SigningEvent_Request request;
-  final Map<String, SigningEvent_Offer> offers = {};
 
-  /// Partial signature events keyed by distinct `shareIndex` (1-based) so a
-  /// single coordinator operating multiple local devices never overwrites
+  /// Reads the share indices out of an offer's binonces. Tests pass their own, since the
+  /// default needs the Rust library.
+  final List<int> Function(List<ParticipantBinonces>) _shareIndicesOf;
+
+  /// Every offer the round accepted, keyed by event id. One member can send several, for
+  /// example one per device as they plug devices in.
+  final Map<EventId, SigningEvent_Offer> offers = {};
+
+  /// Verified partial signature events keyed by distinct `shareIndex` (1-based)
+  /// so a single coordinator operating multiple local devices never overwrites
   /// device 1's partial with device 2's partial.
   final Map<int, SigningEvent_Partial> partials = {};
+  final List<({int shareIndex, SigningEvent_Partial partial})>
+  _pendingPreSealPartials = [];
   bool _cancelled = false;
 
   SealedSigningData? _sealedData;
   List<EventId>? _sealedOfferSubset;
+  Set<int>? _sealedSignerShareIndices;
   ({List<EventId> observed, int threshold})? _pending;
 
   bool get cancelled => _cancelled;
@@ -54,25 +74,47 @@ class SigningRequestState extends ChangeNotifier {
 
   SealedSigningData? get sealedData => _sealedData;
   List<EventId>? get sealedOfferSubset => _sealedOfferSubset;
+  Set<int>? get sealedSignerShareIndices => _sealedSignerShareIndices;
   ({List<EventId> observed, int threshold})? get pending => _pending;
 
   /// Total number of offered shares across all observed offers.
   int get offeredShareCount =>
       offers.values.fold(0, (sum, offer) => sum + offer.binonces.length);
 
-  /// Distinct share indices with a recorded partial signature.
+  /// Distinct share indices with a verified partial signature.
   int get signedShareCount => partials.length;
 
-  /// Whether the round has collected at least [threshold] distinct share partials.
-  bool isCompleteForThreshold(int threshold) =>
-      threshold > 0 && partials.length >= threshold;
+  /// Target number of partial signatures required for this round: the exact
+  /// committed signer count once `RoundConfirmed`, or [threshold] beforehand.
+  int targetShareCount(int threshold) {
+    final sealed = _sealedSignerShareIndices;
+    return sealed != null && sealed.isNotEmpty ? sealed.length : threshold;
+  }
 
-  /// Whether every share index in [shareIndices] has a recorded partial.
-  bool areAllSharesSigned(Iterable<int> shareIndices) {
+  /// Whether every share committed in the confirmed signing round has a
+  /// verified partial signature. Never reports complete before confirmation,
+  /// and requires the exact sealed signer set even when whole-offer selection
+  /// exceeds [threshold] shares (matching `combine_signatures`).
+  bool isCompleteForThreshold(int threshold) {
+    final required = _sealedSignerShareIndices;
+    if (required == null || required.isEmpty) return false;
+    return required.every(partials.containsKey);
+  }
+
+  /// Whether every share index in [shareIndices] has a verified partial
+  /// (optionally checking that each partial was authored by [expectedAuthor]).
+  bool areAllSharesSigned(
+    Iterable<int> shareIndices, {
+    PublicKey? expectedAuthor,
+  }) {
     var count = 0;
     for (final idx in shareIndices) {
       count += 1;
-      if (!partials.containsKey(idx)) return false;
+      final partial = partials[idx];
+      if (partial == null) return false;
+      if (expectedAuthor != null && partial.author != expectedAuthor) {
+        return false;
+      }
     }
     return count > 0;
   }
@@ -83,28 +125,130 @@ class SigningRequestState extends ChangeNotifier {
     return subset != null && subset.contains(offerEventId);
   }
 
-  /// Whether [pubkey]'s offer was chosen in the confirmed `sealedOfferSubset`.
-  bool isParticipantOfferSelected(PublicKey pubkey) {
-    final offer = offers[pubkeyHex(pubkey)];
-    return offer != null && isOfferSelected(offer.eventId);
-  }
+  /// The offers [author] sent, oldest first.
+  List<SigningEvent_Offer> offersBy(PublicKey author) =>
+      offers.values.where((o) => o.author == author).toList()
+        ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-  void addOffer(String pubkeyHex, SigningEvent_Offer offer) {
-    offers[pubkeyHex] = offer;
+  bool hasOffered(PublicKey author) =>
+      offers.values.any((o) => o.author == author);
+
+  /// The share indices [author] offered across all of their offers.
+  Set<int> offeredShareIndicesBy(PublicKey author) => {
+    for (final offer in offersBy(author)) ..._shareIndicesOf(offer.binonces),
+  };
+
+  /// The share indices [author] offered in offers the confirmed round chose.
+  Set<int> selectedShareIndicesOf(PublicKey author) => {
+    for (final offer in offersBy(author))
+      if (isOfferSelected(offer.eventId)) ..._shareIndicesOf(offer.binonces),
+  };
+
+  /// Whether any of [pubkey]'s offers was chosen in the confirmed `sealedOfferSubset`.
+  bool isParticipantOfferSelected(PublicKey pubkey) =>
+      offersBy(pubkey).any((offer) => isOfferSelected(offer.eventId));
+
+  void addOffer(SigningEvent_Offer offer) {
+    offers[offer.eventId] = offer;
     notifyListeners();
   }
 
-  void addPartial(int shareIndex, SigningEvent_Partial partial) {
+  /// Drops an offer the round no longer counts, such as one that named another member's share.
+  void removeOffer(EventId offerEventId) {
+    if (offers.remove(offerEventId) != null) notifyListeners();
+  }
+
+  static bool _sameOfferSubset(List<EventId> a, List<EventId> b) {
+    if (a.length != b.length) return false;
+    final setA = a.toSet();
+    final setB = b.toSet();
+    return setA.length == setB.length && setA.containsAll(setB);
+  }
+
+  bool _tryAcceptVerifiedPartial(
+    int shareIndex,
+    SigningEvent_Partial partial, {
+    bool Function(SigningEvent_Partial)? verifyShare,
+  }) {
+    final sealed = _sealedData;
+    final subset = _sealedOfferSubset;
+    final required = _sealedSignerShareIndices;
+    if (sealed == null || subset == null || required == null) {
+      return false;
+    }
+    if (!required.contains(shareIndex)) return false;
+    if (!_sameOfferSubset(partial.offerSubset, subset)) return false;
+    if (partials.containsKey(shareIndex)) return false;
+    bool verified;
+    try {
+      verified = verifyShare != null
+          ? verifyShare(partial)
+          : sealed.verifySignatureShares(shares: partial.signatureShares);
+    } catch (e) {
+      debugPrint(
+        'Ignoring partial share $shareIndex that failed verification: $e',
+      );
+      return false;
+    }
+    if (!verified) return false;
     partials[shareIndex] = partial;
-    notifyListeners();
+    return true;
+  }
+
+  /// Record a partial signature share once verified against the confirmed
+  /// round's offer subset, committed signer set, and FROST verification
+  /// equation. Partials arriving before `RoundConfirmed` are buffered and
+  /// verified when [setRoundConfirmed] runs. Returns `true` if accepted.
+  bool addPartial(
+    int shareIndex,
+    SigningEvent_Partial partial, {
+    bool Function(SigningEvent_Partial)? verifyShare,
+  }) {
+    if (_sealedData == null) {
+      _pendingPreSealPartials.add((shareIndex: shareIndex, partial: partial));
+      return false;
+    }
+    final accepted = _tryAcceptVerifiedPartial(
+      shareIndex,
+      partial,
+      verifyShare: verifyShare,
+    );
+    if (accepted) {
+      notifyListeners();
+    }
+    return accepted;
   }
 
   void setRoundConfirmed(
     SealedSigningData sealed,
-    List<EventId> subsetEventIds,
-  ) {
+    List<EventId> subsetEventIds, {
+    Set<int>? signerShareIndices,
+    bool Function(SigningEvent_Partial)? verifyShare,
+  }) {
+    final previous = _sealedOfferSubset;
+    // The same round seen again, after a reconnect for example, changes nothing.
+    if (previous != null && _sameOfferSubset(previous, subsetEventIds)) return;
+    // A different subset is a different round. Partials accepted for the old round don't sign
+    // the new one, so each is checked again against the new seal.
+    final toCheck = [
+      for (final entry in partials.entries)
+        (shareIndex: entry.key, partial: entry.value),
+      ..._pendingPreSealPartials,
+    ];
+    partials.clear();
+    _pendingPreSealPartials.clear();
     _sealedData = sealed;
-    _sealedOfferSubset = subsetEventIds;
+    _sealedOfferSubset = List.unmodifiable(subsetEventIds);
+    _sealedSignerShareIndices = Set.unmodifiable(
+      signerShareIndices ?? safeSealedSignerShareIndices(sealed),
+    );
+    for (final entry in toCheck) {
+      _tryAcceptVerifiedPartial(
+        entry.shareIndex,
+        entry.partial,
+        verifyShare: verifyShare,
+      );
+    }
     notifyListeners();
   }
 
@@ -113,7 +257,11 @@ class SigningRequestState extends ChangeNotifier {
     notifyListeners();
   }
 
-  SigningRequestState(this.request);
+  SigningRequestState(
+    this.request, {
+    List<int> Function(List<ParticipantBinonces>) shareIndicesOf =
+        safeOfferShareIndices,
+  }) : _shareIndicesOf = shareIndicesOf;
 
   DateTime get timestamp =>
       DateTime.fromMillisecondsSinceEpoch(request.timestamp * 1000);
@@ -675,6 +823,7 @@ class _SigningStatusStrip extends StatelessWidget {
 
     if (sealed != null) {
       final signedCount = partialCount;
+      final target = state.targetShareCount(threshold);
       return _StatusRow(
         color: theme.colorScheme.primary,
         icon: const SizedBox(
@@ -684,8 +833,8 @@ class _SigningStatusStrip extends StatelessWidget {
         ),
         label: signedCount == 0
             ? 'Signing — waiting for devices'
-            : 'Signing — $signedCount of $threshold signed',
-        progress: threshold > 0 ? signedCount / threshold : null,
+            : 'Signing — $signedCount of $target signed',
+        progress: target > 0 ? (signedCount / target).clamp(0.0, 1.0) : null,
       );
     }
 
@@ -787,7 +936,7 @@ class _StatusRow extends StatelessWidget {
         ClipRRect(
           borderRadius: BorderRadius.circular(2),
           child: LinearProgressIndicator(
-            value: progress,
+            value: progress?.clamp(0.0, 1.0),
             minHeight: 3,
             backgroundColor: color.withValues(alpha: 0.15),
             valueColor: AlwaysStoppedAnimation<Color>(color),

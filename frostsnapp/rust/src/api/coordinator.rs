@@ -205,8 +205,10 @@ impl Coordinator {
         self.0.key_state()
     }
 
-    /// Build channel params that will publish the creation event if it does not yet exist on
-    /// relays. Called after keygen/recovery with the full participant -> share-index map.
+    /// Build channel params that publish the creation event when relays don't have one yet.
+    /// `participants` is who owns which share. It goes into the creation event and decides
+    /// whose offers the channel accepts, so it must be the full list from the keygen or recovery
+    /// when other members hold shares.
     #[frb(sync)]
     pub fn connect_maybe_create_channel(
         &self,
@@ -216,47 +218,35 @@ impl Coordinator {
     ) -> Result<ChannelConnectionParams> {
         let (key_context, root_shared_key, key_name, purpose) =
             self.channel_key_data(access_structure_ref, encryption_key)?;
-        let participant_shares = participants
-            .into_iter()
-            .map(|p| {
-                let share_indices = p
-                    .share_indices
-                    .into_iter()
-                    .map(|i| {
-                        let nz = core::num::NonZeroU32::new(i)
-                            .ok_or_else(|| anyhow!("share index must be non-zero"))?;
-                        Ok(ShareIndex::from(nz))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(frostsnap_nostr::channel::ParticipantShares {
-                    pubkey: p.pubkey,
-                    share_indices,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let share_owners = participant_shares(participants)?;
         let init_data = root_shared_key.map(|rsk| ChannelInitData {
             key_name,
             purpose,
             root_shared_key: rsk,
-            participants: participant_shares,
+            participants: share_owners.clone(),
         });
         Ok(ChannelConnectionParams {
             key_context,
             init_data,
+            share_owners,
         })
     }
 
-    /// Build channel params to join an existing signing channel without publishing a creation event.
+    /// Build channel params to join an existing signing channel without publishing a creation
+    /// event. `share_owners` is who owns which share as this app knows it. The creation event's
+    /// list fills in any share this list leaves out.
     #[frb(sync)]
     pub fn connect_to_channel(
         &self,
         access_structure_ref: AccessStructureRef,
         encryption_key: SymmetricKey,
+        share_owners: Vec<frostsnap_nostr::ChannelParticipant>,
     ) -> Result<ChannelConnectionParams> {
         let (key_context, _, _, _) = self.channel_key_data(access_structure_ref, encryption_key)?;
         Ok(ChannelConnectionParams {
             key_context,
             init_data: None,
+            share_owners: participant_shares(share_owners)?,
         })
     }
 
@@ -440,4 +430,27 @@ impl Coordinator {
             rng,
         )
     }
+}
+
+fn participant_shares(
+    participants: Vec<frostsnap_nostr::ChannelParticipant>,
+) -> Result<Vec<frostsnap_nostr::channel::ParticipantShares>> {
+    participants
+        .into_iter()
+        .map(|p| {
+            let share_indices = p
+                .share_indices
+                .into_iter()
+                .map(|i| {
+                    let nz = core::num::NonZeroU32::new(i)
+                        .ok_or_else(|| anyhow!("share index must be non-zero"))?;
+                    Ok(ShareIndex::from(nz))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(frostsnap_nostr::channel::ParticipantShares {
+                pubkey: p.pubkey,
+                share_indices,
+            })
+        })
+        .collect()
 }

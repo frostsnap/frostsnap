@@ -813,4 +813,152 @@ void main() {
     );
     expect(find.text('Wallet check code: 1A2B-3C4D'), findsOneWidget);
   });
+
+  RecoveryLobbyState finishedState() => RecoveryLobbyState(
+    metadata: _meta(),
+    leader: _pk(0x22),
+    participants: {
+      me: _participant(seed: 0x11, posted: [_eid(1)]),
+      peer1: _participant(seed: 0x22, posted: [_eid(2)]),
+    },
+    shares: [
+      _observedShare(eid: 1, author: 0x11, deviceName: 'kitchen frostsnap'),
+      _observedShare(eid: 2, author: 0x22, deviceName: 'peer frostsnap'),
+    ],
+    currentRecovery: null,
+    finished: FinishedRecovery(
+      accessStructureRef: _asref(),
+      shareRefs: [_eid(1), _eid(2)],
+    ),
+    cancelled: false,
+    tooManyShares: false,
+  );
+
+  RecoveryLobbyView finishedView({
+    required Future<void> Function() onSave,
+    String? blockedReason,
+  }) => RecoveryLobbyView(
+    snapshot: _snap(finishedState()),
+    isLeader: false,
+    myPubkey: me,
+    inviteLink: 'frostsnap://recovery/deadbeef',
+    finishing: false,
+    persisting: false,
+    error: null,
+    recoveredRef: null,
+    verificationFailed: false,
+    onFinish: () async {},
+    onCancel: () async {},
+    onLeave: () async {},
+    onSave: onSave,
+    sharesToSave: [finishedState().shares.first.post],
+    saveBlockedReason: blockedReason,
+  );
+
+  testWidgets('a finished recovery is saved only when the user taps Save', (
+    tester,
+  ) async {
+    var saves = 0;
+    await tester.pumpWidget(_wrap(finishedView(onSave: () async => saves++)));
+    await tester.pumpAndSettle();
+
+    expect(saves, 0, reason: 'finishing must not save on its own');
+    expect(find.textContaining('Check the wallet code'), findsOneWidget);
+    expect(find.textContaining('kitchen frostsnap.'), findsOneWidget);
+
+    await tester.tap(_filledButtonWithText('Save wallet'));
+    await tester.pump();
+    expect(saves, 1);
+  });
+
+  testWidgets(
+    'a recovery that must not be saved shows why and offers no Save',
+    (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          finishedView(
+            onSave: () async => fail('a blocked recovery must not be saved'),
+            blockedReason:
+                'kitchen frostsnap holds a share of a different wallet',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining("can't be saved"), findsOneWidget);
+      expect(find.textContaining('different wallet'), findsOneWidget);
+      expect(_filledButtonWithText('Save wallet'), findsNothing);
+    },
+  );
+
+  testWidgets('a failed save keeps Save so the user can try again', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(finishedState()),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: 'database is locked',
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+          onSave: () async {},
+          sharesToSave: const [],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('database is locked'), findsOneWidget);
+    expect(_filledButtonWithText('Save wallet'), findsOneWidget);
+  });
+
+  testWidgets('a share replayed from another session still asks for a share', (
+    tester,
+  ) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x22),
+      participants: {
+        me: _participant(seed: 0x11, posted: [_eid(1)]),
+        peer1: _participant(seed: 0x22),
+      },
+      shares: [
+        _observedShare(eid: 1, author: 0x11, deviceName: 'kitchen frostsnap'),
+      ],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+          onLoadShare: () async {},
+          postedThisSession: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(_filledButtonWithText('Load key share'), findsOneWidget);
+  });
 }

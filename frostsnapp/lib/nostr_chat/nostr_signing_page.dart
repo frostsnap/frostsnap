@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/animated_check.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nostr_chat/chat_page.dart' show declineRemoteSigning;
 import 'package:frostsnap/nostr_chat/nostr_profile.dart';
 import 'package:frostsnap/nostr_chat/signing_card.dart';
 import 'package:frostsnap/signing_driver.dart';
@@ -16,7 +17,12 @@ import 'package:glowy_borders/glowy_borders.dart';
 
 class NostrSigningPage extends StatefulWidget {
   final ScrollController? scrollController;
-  final TxDetailsModel txDetails;
+
+  /// The transaction being signed, or null when the request signs a message.
+  final TxDetailsModel? txDetails;
+
+  /// What a message request signs. Shown when [txDetails] is null.
+  final String? messageText;
   final SigningRequestState signingState;
   final int threshold;
   final NostrProfile? Function(PublicKey) getProfile;
@@ -27,7 +33,8 @@ class NostrSigningPage extends StatefulWidget {
   const NostrSigningPage({
     super.key,
     this.scrollController,
-    required this.txDetails,
+    this.txDetails,
+    this.messageText,
     required this.signingState,
     required this.threshold,
     required this.getProfile,
@@ -61,19 +68,24 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
 
   static const margin = EdgeInsets.only(left: 16.0, right: 16.0, bottom: 16.0);
 
+  /// Our shares in this round: the ones the confirmed round chose, or every share we offered
+  /// before the round is confirmed.
   List<int> get _myOfferedShareIndices {
-    final myOffer = widget.signingState.offers[pubkeyHex(widget.myPubkey)];
-    if (myOffer == null) return const [];
-    return safeOfferShareIndices(myOffer.binonces);
+    final state = widget.signingState;
+    final indices = state.sealedOfferSubset == null
+        ? state.offeredShareIndicesBy(widget.myPubkey)
+        : state.selectedShareIndicesOf(widget.myPubkey);
+    return indices.toList()..sort();
   }
 
-  bool get _iHaveSigned =>
-      widget.signingState.areAllSharesSigned(_myOfferedShareIndices);
+  bool get _iHaveSigned => widget.signingState.areAllSharesSigned(
+    _myOfferedShareIndices,
+    expectedAuthor: widget.myPubkey,
+  );
 
-  bool get _iHaveOffered {
-    final myHex = pubkeyHex(widget.myPubkey);
-    return widget.signingState.offers.containsKey(myHex);
-  }
+  bool get _iHaveOffered => widget.signingState.hasOffered(widget.myPubkey);
+
+  bool get _signsTransaction => widget.txDetails != null;
 
   bool get _myOfferIsSelected =>
       widget.signingState.isParticipantOfferSelected(widget.myPubkey);
@@ -136,7 +148,8 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
         if (!mounted || _iHaveSigned) break;
         final shareIndex = safePartialShareIndex(entry.$2);
         if (shareIndex != null &&
-            widget.signingState.partials.containsKey(shareIndex)) {
+            widget.signingState.partials[shareIndex]?.author ==
+                widget.myPubkey) {
           continue;
         }
         try {
@@ -167,13 +180,16 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
     actionDialogController = FullscreenActionDialogController<void>(
       context: context,
       devices: devices,
-      title: 'Sign transaction with connected device(s)',
+      title: _signsTransaction
+          ? 'Sign transaction with connected device(s)'
+          : 'Sign message with connected device(s)',
       actionButtons: [
         OutlinedButton(
           child: const Text('Cancel'),
           onPressed: () {
             _cancelRequested = true;
             actionDialogController?.enabled = false;
+            unawaited(_decline());
           },
         ),
         const DeviceActionHint(),
@@ -238,7 +254,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
       context: context,
       handle: handle,
       accessStructureRef: widget.accessStructureRef,
-      action: 'sign this transaction',
+      action: _signsTransaction ? 'sign this transaction' : 'sign this message',
       onState: (state) async {
         if (!mounted) return;
         setState(() => localSigningState = state);
@@ -250,6 +266,27 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
         await _reconcileUnbroadcastShares();
       },
     );
+    unawaited(_reconcileUnbroadcastShares());
+  }
+
+  /// An explicit Cancel declines the request: our devices' nonces are released unless a device
+  /// already signed. Closing the page without Cancel keeps them, so signing can resume from the
+  /// chat.
+  Future<void> _decline() async {
+    final reservationId = RemoteSignSessionId(
+      field0: widget.signingState.request.eventId.field0,
+    );
+    final handle = _handle;
+    _handle = null;
+    handle?.cancel();
+    try {
+      await declineRemoteSigning(
+        reservationId,
+        coord.remoteSignDevices(id: reservationId),
+      );
+    } catch (e) {
+      debugPrint('[remote-signing] declining failed: $e');
+    }
   }
 
   void _onSigningRequestChanged() {
@@ -293,12 +330,20 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   Widget _buildSignersSection(BuildContext context, ThemeData theme) {
     final state = widget.signingState;
     final totalSigned = state.signedShareCount;
-    final threshold = widget.threshold;
-    final myHex = pubkeyHex(widget.myPubkey);
-    final myOffer = state.offers[myHex];
-    final otherOffers = state.offers.entries
-        .where((e) => e.key != myHex)
-        .toList();
+    final targetCount = state.targetShareCount(widget.threshold);
+    final me = widget.myPubkey;
+    final others = <PublicKey>[];
+    for (final offer in state.offers.values) {
+      if (offer.author != me && !others.contains(offer.author)) {
+        others.add(offer.author);
+      }
+    }
+    List<int> sharesOf(PublicKey author) =>
+        (state.sealedOfferSubset == null
+                ? state.offeredShareIndicesBy(author)
+                : state.selectedShareIndicesOf(author))
+            .toList()
+          ..sort();
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -321,7 +366,8 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
                     width: 40,
                     height: 40,
                     child: CircularProgressIndicator(
-                      value: totalSigned / (threshold > 0 ? threshold : 1),
+                      value: (totalSigned / (targetCount > 0 ? targetCount : 1))
+                          .clamp(0.0, 1.0),
                       backgroundColor:
                           theme.colorScheme.surfaceContainerHighest,
                       strokeCap: StrokeCap.round,
@@ -329,7 +375,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
                     ),
                   ),
                   Text(
-                    '$totalSigned/$threshold',
+                    '$totalSigned/$targetCount',
                     style: theme.textTheme.labelSmall,
                   ),
                 ],
@@ -342,30 +388,34 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
             runSpacing: 8,
             alignment: WrapAlignment.center,
             children: [
-              if (myOffer != null)
+              if (state.hasOffered(me))
                 Builder(
                   builder: (_) {
-                    final indices = safeOfferShareIndices(myOffer.binonces);
+                    final indices = sharesOf(me);
                     return _SignerChip(
-                      profile: widget.getProfile(myOffer.author),
-                      pubkey: myOffer.author,
+                      profile: widget.getProfile(me),
+                      pubkey: me,
                       name: 'You',
                       keyLabel: indices.map((i) => '#$i').join(', '),
-                      signed: state.areAllSharesSigned(indices),
+                      signed: state.areAllSharesSigned(
+                        indices,
+                        expectedAuthor: me,
+                      ),
                     );
                   },
                 ),
-              ...otherOffers.map((entry) {
-                final offer = entry.value;
-                final indices = safeOfferShareIndices(offer.binonces);
-                final hasSigned = state.areAllSharesSigned(indices);
-                final profile = widget.getProfile(offer.author);
+              ...others.map((author) {
+                final indices = sharesOf(author);
+                final profile = widget.getProfile(author);
                 return _SignerChip(
                   profile: profile,
-                  pubkey: offer.author,
-                  name: getDisplayName(profile, offer.author),
+                  pubkey: author,
+                  name: getDisplayName(profile, author),
                   keyLabel: indices.map((i) => '#$i').join(', '),
-                  signed: hasSigned,
+                  signed: state.areAllSharesSigned(
+                    indices,
+                    expectedAuthor: author,
+                  ),
                 );
               }),
             ],
@@ -373,6 +423,58 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
         ],
       ),
     );
+  }
+
+  List<Widget> _buildRequestCards(BuildContext context, ThemeData theme) {
+    final txDetails = widget.txDetails;
+    if (txDetails == null) {
+      return [
+        Card.filled(
+          color: theme.colorScheme.surfaceContainer,
+          margin: margin,
+          child: ListTile(
+            leading: const Icon(Icons.message),
+            title: Text(widget.messageText ?? ''),
+          ),
+        ),
+      ];
+    }
+    return [
+      Card.filled(
+        color: theme.colorScheme.surfaceContainer,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(24),
+            bottom: Radius.circular(4),
+          ),
+        ),
+        margin: margin.copyWith(bottom: 2),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8.0),
+          child: TxSentOrReceivedTile(txDetails: txDetails, hideSubtitle: true),
+        ),
+      ),
+      Card.filled(
+        color: theme.colorScheme.surfaceContainer,
+        margin: margin,
+        clipBehavior: Clip.hardEdge,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(4),
+            bottom: Radius.circular(24),
+          ),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8.0),
+          child: buildDetailsColumn(
+            context,
+            txDetails: txDetails,
+            dense: true,
+            showConfirmations: false,
+          ),
+        ),
+      ),
+    ];
   }
 
   List<Widget> _buildDeviceContent(BuildContext context, ThemeData theme) {
@@ -438,7 +540,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
         final isConnected = connectedDevices.contains(deviceId);
         final deviceConfirmedOnGroup =
             shareIndex != null &&
-            widget.signingState.partials.containsKey(shareIndex);
+            widget.signingState.partials[shareIndex]?.author == widget.myPubkey;
         final deviceCoreSigned = coreSigned(deviceId);
         final Widget trailing;
         if (deviceConfirmedOnGroup) {
@@ -526,43 +628,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
         SliverSafeArea(
           sliver: SliverList(
             delegate: SliverChildListDelegate.fixed([
-              Card.filled(
-                color: theme.colorScheme.surfaceContainer,
-                shape: const RoundedRectangleBorder(
-                  borderRadius: BorderRadius.vertical(
-                    top: Radius.circular(24),
-                    bottom: Radius.circular(4),
-                  ),
-                ),
-                margin: margin.copyWith(bottom: 2),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8.0),
-                  child: TxSentOrReceivedTile(
-                    txDetails: widget.txDetails,
-                    hideSubtitle: true,
-                  ),
-                ),
-              ),
-              Card.filled(
-                color: theme.colorScheme.surfaceContainer,
-                margin: margin,
-                clipBehavior: Clip.hardEdge,
-                shape: const RoundedRectangleBorder(
-                  borderRadius: BorderRadius.vertical(
-                    top: Radius.circular(4),
-                    bottom: Radius.circular(24),
-                  ),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8.0),
-                  child: buildDetailsColumn(
-                    context,
-                    txDetails: widget.txDetails,
-                    dense: true,
-                    showConfirmations: false,
-                  ),
-                ),
-              ),
+              ..._buildRequestCards(context, theme),
               _buildSignersSection(context, theme),
               if (deviceCard != null) ...[
                 const SizedBox(height: 8),

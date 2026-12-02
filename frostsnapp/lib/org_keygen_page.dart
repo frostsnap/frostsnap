@@ -67,9 +67,11 @@ final class WalletTypeChoiceOrganisation extends WalletTypeChoice {
 /// the universal `JoinLinkPage` in `wallet_add.dart` — participants
 /// enter via that page, not through this one.
 class OrgKeygenController extends ChangeNotifier {
-  OrgKeygenController({required this.nostrClient});
+  OrgKeygenController({required this.connect});
 
-  final NostrClient nostrClient;
+  /// Reaches the relays. Called only for a group wallet, so a personal wallet never depends
+  /// on relay settings or a connection.
+  final Future<NostrClient> Function() connect;
 
   OrgKeygenStep _step = OrgKeygenStep.walletType;
   OrgKeygenStep get step => _step;
@@ -109,6 +111,7 @@ class OrgKeygenController extends ChangeNotifier {
   }) async {
     if (!nameValid) return null;
     try {
+      final nostrClient = await connect();
       return await nostrClient.createRemoteLobby(
         identity: identity,
         keyName: walletName,
@@ -189,14 +192,18 @@ class LobbyAndKeygenController extends ChangeNotifier {
     final prevPending = _pendingThreshold;
     _snapshot = snapshot;
     final total = totalDevices;
+    final reviewedGroupChanged =
+        _reviewedGroup != null && _signingGroup != _reviewedGroup;
+    final thresholdExceeded = prevPending != null && total < prevPending;
     if (_step == LobbyAndKeygenStep.review &&
-        prevPending != null &&
-        total < prevPending) {
+        (reviewedGroupChanged || thresholdExceeded)) {
       _clampPendingThreshold();
+      _reviewedGroup = null;
       _isAnimationForward = false;
       _step = LobbyAndKeygenStep.lobby;
       _thresholdNotice =
-          'A participant left — review the updated signing threshold before starting.';
+          'Participants changed. Review the signing group and threshold '
+          'again before you start.';
     } else {
       _clampPendingThreshold();
     }
@@ -215,6 +222,27 @@ class LobbyAndKeygenController extends ChangeNotifier {
   /// Host-side local threshold choice. Never published on its own —
   /// only put on the wire as part of `StartKeygen`.
   int? _pendingThreshold;
+
+  /// [_signingGroup] as it was when the host opened the review step.
+  String? _reviewedGroup;
+
+  /// Who is in the signing group and with which devices. A member who
+  /// swaps a device registers again, which changes their register event,
+  /// so a same-sized group with different devices still counts as changed.
+  String get _signingGroup {
+    final s = _snapshot?.state;
+    if (s == null) return '';
+    String hexOf(List<int> bytes) =>
+        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final entries = [
+      for (final p in s.participants.values)
+        if (!_excluded.contains(p.pubkey))
+          '${hexOf(p.pubkey.field0)}:'
+              '${p.registerEventId == null ? '' : hexOf(p.registerEventId!.field0)}:'
+              '${p.devices.map((d) => hexOf(d.deviceId.field0)).join(',')}',
+    ]..sort();
+    return entries.join('|');
+  }
 
   /// Host-side deselection set; self-exclusion is rejected.
   final Set<PublicKey> _excluded = {};
@@ -265,6 +293,26 @@ class LobbyAndKeygenController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Every member the host still includes has registered their devices. A member the host
+  /// excluded doesn't count, so someone who only announced themselves can't hold the lobby up.
+  bool get includedAllReady {
+    final s = _snapshot?.state;
+    if (s == null) return false;
+    final included = s.participants.values
+        .where((p) => !_excluded.contains(p.pubkey))
+        .toList();
+    return included.isNotEmpty &&
+        included.every((p) => p.status == ParticipantStatus.ready);
+  }
+
+  /// Set when this app created the lobby but the lobby names another key as its host. That
+  /// happens when someone with the link published an earlier creation event. Nobody else
+  /// would accept this app's start, so the lobby has to stop.
+  bool get hostTakenOver {
+    final initiator = _snapshot?.state.initiator;
+    return isHost && initiator != null && initiator != _myPubkey;
+  }
+
   bool get meIsReady {
     final s = _snapshot?.state;
     if (s == null) return false;
@@ -287,10 +335,10 @@ class LobbyAndKeygenController extends ChangeNotifier {
   }
 
   void goToReview() {
-    final s = _snapshot?.state;
-    if (s == null || !s.allReady()) return;
+    if (!includedAllReady) return;
     _thresholdNotice = null;
     _pendingThreshold ??= recommendedThreshold;
+    _reviewedGroup = _signingGroup;
     _isAnimationForward = true;
     _step = LobbyAndKeygenStep.review;
     notifyListeners();
@@ -373,6 +421,7 @@ class LobbyAndKeygenController extends ChangeNotifier {
   }
 
   bool _keygenCancelled = false;
+  bool get keygenCancelled => _keygenCancelled;
   String? _keygenError;
   String? get keygenError => _keygenError;
 
@@ -424,7 +473,12 @@ class LobbyAndKeygenController extends ChangeNotifier {
 
   Future<void> cancelLobby() => handle.cancel();
 
-  Future<void> leaveLobby() => handle.leave();
+  bool _left = false;
+
+  Future<void> leaveLobby() {
+    _left = true;
+    return handle.leave();
+  }
 
   bool back() {
     switch (_step) {
@@ -434,6 +488,7 @@ class LobbyAndKeygenController extends ChangeNotifier {
       case LobbyAndKeygenStep.acceptKeygenVerify:
         return false;
       case LobbyAndKeygenStep.review:
+        _reviewedGroup = null;
         _isAnimationForward = false;
         _step = LobbyAndKeygenStep.lobby;
         notifyListeners();
@@ -495,7 +550,14 @@ class LobbyAndKeygenController extends ChangeNotifier {
     _keygenStateSub?.cancel();
     _keygenSession?.cancel();
     _stateSub?.cancel();
-    handle.close();
+    if (!isHost && !_left && keygenState?.finished == null) {
+      // A joiner who closes the page leaves, so the host doesn't wait on them.
+      unawaited(
+        handle.leave().then((_) {}, onError: (_) {}).whenComplete(handle.close),
+      );
+    } else {
+      handle.close();
+    }
     deviceSetup.removeListener(notifyListeners);
     deviceSetup.dispose();
     super.dispose();
@@ -507,9 +569,10 @@ class LobbyAndKeygenController extends ChangeNotifier {
 // =============================================================================
 
 class OrgKeygenPage extends StatefulWidget {
-  const OrgKeygenPage({super.key, required this.nostrClient});
+  const OrgKeygenPage({super.key, required this.connect});
 
-  final NostrClient nostrClient;
+  /// See [OrgKeygenController.connect].
+  final Future<NostrClient> Function() connect;
 
   @override
   State<OrgKeygenPage> createState() => _OrgKeygenPageState();
@@ -534,7 +597,10 @@ class OrgKeygenPage extends StatefulWidget {
       identity: identity,
       invite: parseKeygenLink(link: link),
     );
-    if (!context.mounted) return null;
+    if (!context.mounted) {
+      handle.close();
+      return null;
+    }
     return MaybeFullscreenDialog.show<AccessStructureRef>(
       context: context,
       barrierDismissible: false,
@@ -549,7 +615,7 @@ class _OrgKeygenPageState extends State<OrgKeygenPage> {
   @override
   void initState() {
     super.initState();
-    _ctrl = OrgKeygenController(nostrClient: widget.nostrClient);
+    _ctrl = OrgKeygenController(connect: widget.connect);
     _ctrl.addListener(_onUpdate);
   }
 
@@ -569,7 +635,11 @@ class _OrgKeygenPageState extends State<OrgKeygenPage> {
     final identity = await nostr.ensureIdentity(context);
     if (identity == null || !mounted) return;
     final handle = await _ctrl.openLobbyAsHost(identity: identity);
-    if (handle == null || !mounted) return;
+    if (handle == null) return;
+    if (!mounted) {
+      handle.close();
+      return;
+    }
     final asRef = await MaybeFullscreenDialog.show<AccessStructureRef>(
       context: context,
       barrierDismissible: false,
@@ -725,6 +795,7 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
   final Set<DeviceId> _ackedForwardedToDialog = <DeviceId>{};
 
   bool _popped = false;
+  bool _popping = false;
 
   bool _verifyTransitionInFlight = false;
 
@@ -752,6 +823,32 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
 
   void _watchForCancellation() {
     if (_reactedToCancel) return;
+    if (_ctrl.hostTakenOver) {
+      _reactedToCancel = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!mounted) return;
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            icon: const Icon(Icons.error_outline),
+            title: const Text('Lobby taken over'),
+            content: const Text(
+              'Another key claimed this lobby as its host, so the lobby has '
+              'to stop. Start a new lobby.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+        if (mounted) Navigator.of(context).pop();
+      });
+      return;
+    }
     final state = _ctrl.lobbyState;
     if (state == null || !state.cancelled) return;
     _reactedToCancel = true;
@@ -806,6 +903,12 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
     if (!mounted || _popped) return;
     final ctrl = _ctrl;
 
+    if (ctrl.keygenCancelled) {
+      _popped = true;
+      unawaited(_dismissOverlayThenPop(null, null));
+      return;
+    }
+
     if (ctrl.step == LobbyAndKeygenStep.acceptKeygenAwaiting &&
         !_ceremonyStarted) {
       _ceremonyStarted = true;
@@ -838,7 +941,9 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
 
     if (kgState.aborted != null) {
       _popped = true;
-      unawaited(_dismissOverlayThenPop(null, null));
+      unawaited(
+        _dismissOverlayThenPop(null, null, stoppedBecause: kgState.aborted),
+      );
       return;
     }
 
@@ -878,8 +983,13 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
   /// it — must `clearAllActionsNeeded` first.
   Future<void> _dismissOverlayThenPop(
     AccessStructureRef? result,
-    List<ChannelParticipant>? participants,
-  ) async {
+    List<ChannelParticipant>? participants, {
+    String? stoppedBecause,
+  }) async {
+    // Abort, finish and finalize can each get here. Only the first one pops.
+    if (_popping) return;
+    _popping = true;
+    _popped = true;
     final fc = _fullscreenController;
     if (fc != null) {
       await fc.clearAllActionsNeeded();
@@ -889,7 +999,24 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
     if (result != null && participants != null) {
       await _connectSigningChannel(result, participants);
       if (!mounted) return;
-      _popped = true;
+    }
+    if (stoppedBecause != null) {
+      // Tell the user why the ceremony ended, such as a save that failed and can't be retried.
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          icon: const Icon(Icons.error_outline),
+          title: const Text('Key generation stopped'),
+          content: Text(stoppedBecause),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted) return;
     }
     Navigator.of(context).pop(result);
   }
@@ -901,6 +1028,7 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
     context,
     asRef: asRef,
     participants: participants,
+    fromTranscript: true,
   );
 
   Future<void> _declineKeygen() async {
@@ -993,9 +1121,15 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
     } catch (e) {
       _remoteFinalizeInFlight = false;
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('Finalize failed: $e')));
+      // A ceremony that ended explains itself in the dialog that closes the page.
+      if (_ctrl.keygenState?.aborted != null) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            "The wallet couldn't be saved. ${displayExceptionMessage(e)}",
+          ),
+        ),
+      );
     }
   }
 
@@ -1129,7 +1263,7 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
                     ),
                   ),
                   Text(
-                    state.allReady()
+                    _ctrl.includedAllReady
                         ? 'All ready'
                         : '${state.participants.values.where((p) => p.status != ParticipantStatus.joining).length} of ${state.participants.length} ready',
                     style: theme.textTheme.labelLarge,
@@ -1639,7 +1773,7 @@ class _LobbyPrimaryButton extends StatelessWidget {
         onPressed: () => _showDeviceSetupDialog(context, ctrl),
       );
     }
-    if (!state.allReady()) {
+    if (!ctrl.includedAllReady) {
       return const FilledButton(
         onPressed: null,
         child: Text('Waiting for participants'),
@@ -1727,10 +1861,11 @@ class _ParticipantRowState extends State<_ParticipantRow> {
     final p = widget.participant;
     final isReady = p.status == ParticipantStatus.ready;
     final excluded = widget.ctrl.isExcluded(p.pubkey);
-    // Host-only exclusion toggle: only meaningful for Ready participants
-    // who aren't the host themselves. Lives at the start of the trailing
-    // slot, before whichever status/action widgets the row renders.
-    final showExclusionToggle = widget.ctrl.isHost && !widget.isMe && isReady;
+    // Host-only exclusion toggle for everyone but the host. A member who
+    // joined but never registered devices can be excluded too, so they
+    // can't hold the lobby up. Lives at the start of the trailing slot,
+    // before whichever status/action widgets the row renders.
+    final showExclusionToggle = widget.ctrl.isHost && !widget.isMe;
     final exclusionToggle = showExclusionToggle
         ? Tooltip(
             message: excluded ? 'Include in keygen' : 'Exclude from keygen',
@@ -2211,7 +2346,7 @@ class _ReviewPrimaryButton extends StatelessWidget {
     if (state == null) {
       return const FilledButton(onPressed: null, child: Text('Connecting…'));
     }
-    if (!state.allReady()) {
+    if (!ctrl.includedAllReady) {
       return const FilledButton(
         onPressed: null,
         child: Text('Waiting for participants'),

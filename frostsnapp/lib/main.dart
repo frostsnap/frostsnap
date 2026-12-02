@@ -216,13 +216,31 @@ class FrostsnapDeepLinkScope extends StatefulWidget {
 
 class _FrostsnapDeepLinkScopeState extends State<FrostsnapDeepLinkScope>
     with WidgetsBindingObserver {
-  final StreamController<String> _deepLinks =
-      StreamController<String>.broadcast();
+  final List<String> _bufferedLinks = [];
+  late final StreamController<String> _deepLinks;
 
   @override
   void initState() {
     super.initState();
+    _deepLinks = StreamController<String>.broadcast(
+      onListen: _flushBufferedLinks,
+    );
     WidgetsBinding.instance.addObserver(this);
+  }
+
+  void _flushBufferedLinks() {
+    if (_bufferedLinks.isEmpty || !_deepLinks.hasListener) return;
+    final pending = List<String>.of(_bufferedLinks);
+    _bufferedLinks.clear();
+    scheduleMicrotask(() {
+      if (_deepLinks.isClosed || !_deepLinks.hasListener) {
+        _bufferedLinks.insertAll(0, pending);
+        return;
+      }
+      for (final link in pending) {
+        _deepLinks.add(link);
+      }
+    });
   }
 
   @override
@@ -231,7 +249,11 @@ class _FrostsnapDeepLinkScopeState extends State<FrostsnapDeepLinkScope>
   ) async {
     final trimmed = routeInformation.uri.toString().trim();
     if (trimmed.startsWith('frostsnap://')) {
-      _deepLinks.add(trimmed);
+      if (_deepLinks.hasListener) {
+        _deepLinks.add(trimmed);
+      } else {
+        _bufferedLinks.add(trimmed);
+      }
       return true;
     }
     return super.didPushRouteInformation(routeInformation);
@@ -240,6 +262,7 @@ class _FrostsnapDeepLinkScopeState extends State<FrostsnapDeepLinkScope>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _bufferedLinks.clear();
     _deepLinks.close();
     super.dispose();
   }
@@ -382,18 +405,25 @@ class _MyHomePageState extends State<MyHomePage> {
     }
   }
 
+  /// Set while an invite link's confirm page is on screen.
+  bool _joinLinkOpen = false;
+
   void _dispatchDeepLink(String trimmed) {
     final descendantContext = _homeDescendantKey.currentContext;
     if (!mounted || descendantContext == null) return;
     final handler = widget.onDeepLink;
     if (handler != null) {
       handler(descendantContext, trimmed);
-    } else {
-      WalletAddColumn.showJoinFromLinkDialog(
-        descendantContext,
-        initialLink: trimmed,
-      );
+      return;
     }
+    // One invite at a time. Another link arriving meanwhile would stack a second page over
+    // the first one.
+    if (_joinLinkOpen) return;
+    _joinLinkOpen = true;
+    WalletAddColumn.showJoinFromLinkDialog(
+      descendantContext,
+      initialLink: trimmed,
+    ).whenComplete(() => _joinLinkOpen = false);
   }
 
   bool _maybeHandleDeepLink(String raw) {

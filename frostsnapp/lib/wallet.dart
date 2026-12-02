@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'package:flutter/material.dart' hide ConnectionState;
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
@@ -11,6 +10,7 @@ import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/keygen.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/nonce_replenish.dart';
+import 'package:frostsnap/nostr_chat/channel_setup.dart';
 import 'package:frostsnap/nostr_chat/chat_page.dart';
 import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/restoration/wallet_recovery_page.dart';
@@ -399,24 +399,24 @@ class _RemoteWalletShellState extends State<_RemoteWalletShell> {
       }
       throw StateError('coordination identity required for shared wallet');
     }
+    if (!mounted) throw StateError('wallet closed while connecting');
+    final settings = NostrContext.of(context).nostrSettings;
     final encryptionKey = await SecureKeyProvider.getEncryptionKey();
     final accessStruct = coord.getAccessStructure(
       asRef: widget.accessStructureRef,
     );
-    final localShareIndices = <int>[
-      if (accessStruct != null)
-        for (final d in accessStruct.devices())
-          ?accessStruct.getDeviceShortShareIndex(deviceId: d),
-    ];
-    return coord.connectMaybeCreateChannel(
+    if (accessStruct == null) throw StateError('wallet no longer exists');
+    // Opening the wallet only joins its channel. Creating the channel is left to the shared
+    // wallet setup, which knows the full owner list, so a watch-only member or one on a new
+    // relay can't publish a partial creation event.
+    return coord.connectToChannel(
       accessStructureRef: widget.accessStructureRef,
       encryptionKey: encryptionKey,
-      participants: [
-        ChannelParticipant(
-          pubkey: identityPubkey(identity: identity),
-          shareIndices: Uint32List.fromList(localShareIndices),
-        ),
-      ],
+      shareOwners: savedShareOwners(
+        settings,
+        accessStruct,
+        identityPubkey(identity: identity),
+      ),
     );
   }
 

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart' hide ConnectionState;
 import 'package:flutter/services.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/nostr_chat/channel_setup.dart';
 import 'package:frostsnap/nostr_chat/group_info_page.dart';
 import 'package:frostsnap/nostr_chat/member_detail_sheet.dart';
 import 'package:frostsnap/nostr_chat/nostr_profile.dart';
@@ -34,6 +35,64 @@ import 'package:frostsnap/wallet_tx_details.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 
 enum MessageStatus { pending, sent, failed }
+
+/// Reserves nonces for [devices] one at a time and then publishes the offer. If anything fails
+/// before the offer is out, the devices this attempt reserved are released again, one by one. A
+/// device whose offer went out earlier keeps its nonces, so that offer can still be signed.
+Future<T> offerWithDevices<T>({
+  required RemoteSignSessionId reservationId,
+  required List<DeviceId> devices,
+  required Future<ParticipantBinonces> Function(DeviceId) reserve,
+  required Future<T> Function(List<ParticipantBinonces>) publish,
+  Future<void> Function(RemoteSignSessionId, DeviceId)? release,
+}) async {
+  final reserved = <DeviceId>[];
+  try {
+    final binonces = <ParticipantBinonces>[];
+    for (final device in devices) {
+      binonces.add(await reserve(device));
+      reserved.add(device);
+    }
+    return await publish(binonces);
+  } catch (_) {
+    for (final device in reserved) {
+      try {
+        await (release ?? _releaseDevice)(reservationId, device);
+      } catch (e) {
+        debugPrint('Failed to release nonces after a failed offer: $e');
+      }
+    }
+    rethrow;
+  }
+}
+
+/// Releases the nonces this member holds for a request they decline. A device that already
+/// produced its signature share keeps its reservation, since the share was handed out.
+Future<void> declineRemoteSigning(
+  RemoteSignSessionId reservationId,
+  Iterable<DeviceId> devices, {
+  Future<void> Function(RemoteSignSessionId, DeviceId)? release,
+  List<(DeviceId, ParticipantSignatureShares)> Function(RemoteSignSessionId)?
+  completedShares,
+}) async {
+  final signed = {
+    for (final (device, _) in (completedShares ?? _completedShares)(
+      reservationId,
+    ))
+      device,
+  };
+  for (final device in devices) {
+    if (signed.contains(device)) continue;
+    await (release ?? _releaseDevice)(reservationId, device);
+  }
+}
+
+List<(DeviceId, ParticipantSignatureShares)> _completedShares(
+  RemoteSignSessionId id,
+) => coord.getCompletedSignatureShares(id: id);
+
+Future<void> _releaseDevice(RemoteSignSessionId id, DeviceId device) =>
+    coord.cancelRemoteSignDevice(id: id, deviceId: device);
 
 class ChatMessage {
   final EventId messageId;
@@ -556,7 +615,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
   List<int> _shareIndicesForPubkey(PublicKey pubkey) {
     final hex = pubkey.toHex();
-    for (final p in _participantShares) {
+    for (final p in _shownParticipantShares) {
       if (p.pubkey.toHex() == hex) return p.shareIndices.toList();
     }
     return const [];
@@ -581,9 +640,10 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
   DeviceId? _getMyDevice(SigningRequestState? state) {
     if (state == null) return null;
-    final myOffer = state.offers[pubkeyHex(_myPubkey)];
-    if (myOffer == null) return null;
-    for (final idx in safeOfferShareIndices(myOffer.binonces)) {
+    final mine = state.sealedOfferSubset == null
+        ? state.offeredShareIndicesBy(_myPubkey)
+        : state.selectedShareIndicesOf(_myPubkey);
+    for (final idx in mine) {
       final device = _deviceForShareIndex(widget.accessStructureRef, idx);
       if (device != null) return device;
     }
@@ -802,6 +862,31 @@ class _ChatPageBodyState extends State<ChatPageBody> {
             );
             final subsetEventIds = event.subset.map((e) => e.eventId).toList();
             state.setRoundConfirmed(sealed, subsetEventIds);
+            if (!state.isParticipantOfferSelected(_myPubkey)) {
+              final reservationId = RemoteSignSessionId(
+                field0: event.requestId.field0,
+              );
+              if (coord
+                  .getCompletedSignatureShares(id: reservationId)
+                  .isEmpty) {
+                unawaited(
+                  coord.cancelRemoteSignSession(id: reservationId).catchError((
+                    Object e,
+                  ) {
+                    debugPrint(
+                      'Failed to release unselected nonce reservation: $e',
+                    );
+                  }),
+                );
+              }
+            }
+            final threshold = _getThreshold(event.requestId);
+            final completedAtSecs = state.partials.values.isNotEmpty
+                ? state.partials.values
+                      .map((p) => p.timestamp)
+                      .reduce((a, b) => a > b ? a : b)
+                : event.timestamp;
+            _maybeInsertSigningCompletion(state, threshold, completedAtSecs);
           }
           break;
         }
@@ -818,8 +903,11 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           break;
         }
         if (event is SigningEvent_Rejected) {
-          // Validation errors (duplicate share_index, late offer, etc).
-          // Log-only for now — surface later if UX requires.
+          // Most rejections are of events Dart never saw. An offer that the owner list
+          // showed to name someone else's share is dropped from the round here too.
+          for (final state in _signingRequests.values) {
+            state.removeOffer(event.eventId);
+          }
           break;
         }
 
@@ -886,12 +974,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
               if (item is! TimelineSigning) continue;
               final itemEvent = item.event;
               switch (itemEvent) {
-                case SigningEvent_Offer(:final requestId, :final author):
+                case SigningEvent_Offer(:final requestId):
                   if (requestId == event.eventId) {
-                    _signingRequests[event.eventId]!.addOffer(
-                      pubkeyHex(author),
-                      itemEvent,
-                    );
+                    _signingRequests[event.eventId]!.addOffer(itemEvent);
                   }
                 case SigningEvent_Partial(:final requestId):
                   if (requestId == event.eventId) {
@@ -913,7 +998,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           case SigningEvent_Offer():
             final state = _signingRequests[event.requestId];
             if (state != null) {
-              state.addOffer(pubkeyHex(event.author), event);
+              state.addOffer(event);
             }
             final threshold = _getThreshold(event.requestId);
             _insertTimelineItem(
@@ -927,15 +1012,20 @@ class _ChatPageBodyState extends State<ChatPageBody> {
             final state = _signingRequests[event.requestId];
             if (state != null) {
               final shareIdx = safePartialShareIndex(event.signatureShares);
-              if (shareIdx != null) {
-                state.addPartial(shareIdx, event);
+              final wasSealed = state.sealedData != null;
+              final accepted =
+                  shareIdx != null && state.addPartial(shareIdx, event);
+              if (wasSealed && !accepted) {
+                break;
               }
               final authorHex = pubkeyHex(event.author);
-              final offer = state.offers[authorHex];
-              if (offer != null &&
-                  (event.timestamp - offer.timestamp) < 300 &&
+              final authorOffers = state.offersBy(event.author);
+              if (accepted &&
+                  authorOffers.isNotEmpty &&
+                  (event.timestamp - authorOffers.last.timestamp) < 300 &&
                   state.areAllSharesSigned(
-                    safeOfferShareIndices(offer.binonces),
+                    state.selectedShareIndicesOf(event.author),
+                    expectedAuthor: event.author,
                   )) {
                 _timeline.removeWhere(
                   (item) =>
@@ -948,37 +1038,20 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                 );
               }
               final threshold = _getThreshold(event.requestId);
+              final targetCount = state.targetShareCount(threshold);
               _insertTimelineItem(
                 TimelineSigning(
                   event,
                   progressCount: state.signedShareCount,
-                  progressTotal: threshold > 0 ? threshold : null,
+                  progressTotal: targetCount > 0 ? targetCount : null,
                 ),
               );
-              if (state.isCompleteForThreshold(threshold)) {
-                final details = _signingDetailsFor(state.request.signTask);
-                if (details is SigningDetails_Transaction) {
-                  final txid = details.transaction.txid;
-                  final existing = _txTimelineState[txid];
-                  if (existing == null) {
-                    _txTimelineState[txid] = TxTimelineKind.needsBroadcast;
-                    _insertTimelineItem(
-                      TimelineTransaction(
-                        details.transaction,
-                        kind: TxTimelineKind.needsBroadcast,
-                        timestampSecs: event.timestamp,
-                        signingState: state,
-                      ),
-                    );
-                  }
-                } else {
-                  _insertTimelineItem(
-                    TimelineSigningComplete(
-                      state,
-                      completedAtSecs: event.timestamp,
-                    ),
-                  );
-                }
+              if (accepted) {
+                _maybeInsertSigningCompletion(
+                  state,
+                  threshold,
+                  event.timestamp,
+                );
               }
             }
           case SigningEvent_Cancel():
@@ -990,6 +1063,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
             coord.cancelRemoteSignSession(
               id: RemoteSignSessionId(field0: event.requestId.field0),
             );
+            if (state != null && state.request.author == _myPubkey) {
+              _forgetRemoteSigning(state.request.signTask);
+            }
           case SigningEvent_RoundConfirmed() ||
               SigningEvent_RoundPending() ||
               SigningEvent_Rejected():
@@ -1024,6 +1100,20 @@ class _ChatPageBodyState extends State<ChatPageBody> {
   List<ChannelParticipant> _participantShares = [];
   EventId? _creationEventId;
 
+  /// Who owns which share, as the Members and Group info pages show it: the list this app
+  /// trusts, with the creation event's list only filling gaps.
+  List<ChannelParticipant> get _shownParticipantShares {
+    final settings = _nostrContext?.nostrSettings;
+    final accessStruct = coord.getAccessStructure(
+      asRef: widget.accessStructureRef,
+    );
+    if (settings == null || accessStruct == null) return _participantShares;
+    return mergeShareOwners(
+      savedShareOwners(settings, accessStruct, _myPubkey),
+      _participantShares,
+    );
+  }
+
   int _getThreshold(EventId requestId) {
     final state = _signingRequests[requestId];
     if (state == null) return 0;
@@ -1031,6 +1121,41 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       asRef: widget.accessStructureRef,
     );
     return accessStruct?.threshold() ?? 0;
+  }
+
+  void _maybeInsertSigningCompletion(
+    SigningRequestState state,
+    int threshold,
+    int completedAtSecs,
+  ) {
+    if (!state.isCompleteForThreshold(threshold)) return;
+    final details = _signingDetailsFor(state.request.signTask);
+    if (details is SigningDetails_Transaction) {
+      final txid = details.transaction.txid;
+      final existing = _txTimelineState[txid];
+      if (existing == null) {
+        _txTimelineState[txid] = TxTimelineKind.needsBroadcast;
+        _insertTimelineItem(
+          TimelineTransaction(
+            details.transaction,
+            kind: TxTimelineKind.needsBroadcast,
+            timestampSecs: completedAtSecs,
+            signingState: state,
+          ),
+        );
+      }
+    } else {
+      final alreadyInserted = _timeline.any(
+        (item) =>
+            item is TimelineSigningComplete &&
+            item.requestState.request.eventId == state.request.eventId,
+      );
+      if (!alreadyInserted) {
+        _insertTimelineItem(
+          TimelineSigningComplete(state, completedAtSecs: completedAtSecs),
+        );
+      }
+    }
   }
 
   void _jumpToBottom() {
@@ -1329,7 +1454,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       return SigningErrorCard(text: 'Unknown signing request');
     }
     final myPubkey = _myPubkey;
-    final iOffered = state.offers.containsKey(pubkeyHex(myPubkey));
+    final iOffered = state.hasOffered(myPubkey);
     final accessStruct = coord.getAccessStructure(
       asRef: widget.accessStructureRef,
     );
@@ -1493,6 +1618,45 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     }
   }
 
+  /// Declines a request this member offered to sign, which frees their devices' nonces.
+  Future<void> _onDecline(SigningRequestState state) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Decline this request?'),
+        content: const Text(
+          "Your devices won't sign this request. If the round picked your "
+          'offer, the group needs to ask again.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Keep'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Decline'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final reservationId = RemoteSignSessionId(
+      field0: state.request.eventId.field0,
+    );
+    try {
+      await declineRemoteSigning(
+        reservationId,
+        coord.remoteSignDevices(id: reservationId),
+      );
+    } catch (e) {
+      if (mounted) {
+        showErrorSnackbar(context, "Couldn't decline the request. $e");
+      }
+    }
+    if (mounted) setState(() {});
+  }
+
   Future<void> _onOfferToSign(SigningRequestState state) async {
     final frostKey = coord.getFrostKey(keyId: widget.keyId);
     if (frostKey == null || _handle == null) return;
@@ -1539,9 +1703,13 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     final walletCtx = WalletContext.of(context);
     if (walletCtx == null) return;
     final details = _signingDetailsFor(state.request.signTask);
-    if (details is! SigningDetails_Transaction) return;
-    final tx = details.transaction;
-    final txDetails = TxDetailsModel(tx: tx, now: DateTime.now());
+    final txDetails = switch (details) {
+      SigningDetails_Transaction(:final transaction) => TxDetailsModel(
+        tx: transaction,
+        now: DateTime.now(),
+      ),
+      _ => null,
+    };
     final identity = await NostrContext.of(context).ensureIdentity(context);
     if (identity == null || !mounted) return;
     showBottomSheetOrDialog(
@@ -1551,6 +1719,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
         NostrSigningPage(
           scrollController: scrollController,
           txDetails: txDetails,
+          messageText: signingDetailsText(details),
           signingState: state,
           threshold: _getThreshold(state.request.eventId),
           getProfile: _getProfile,
@@ -1615,6 +1784,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
         masterAppkey: walletCtx.masterAppkey,
         tx: signedTx,
       );
+      _forgetRemoteSigning(state.request.signTask);
       if (mounted) {
         ScaffoldMessenger.of(
           context,
@@ -1676,9 +1846,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     final info = walletCtx.superWallet.nextAddress(
       masterAppkey: walletCtx.masterAppkey,
     );
+    _dropPendingTx();
     setState(() {
       _pendingSignRequest = null;
-      _pendingTxSignRequest = null;
       _pendingReceiveAttachment = (
         index: info.index,
         address: info.address.toString(),
@@ -1774,6 +1944,24 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           scrollController: scrollController,
           remoteSigning: true,
           onTxReady: (unsignedTx, selectedDevices) {
+            // The proposal holds its change index and coins from now on, so a second proposal
+            // made before anyone offers can't take the same ones.
+            _dropPendingTx();
+            unawaited(
+              coord
+                  .proposeRemoteSign(
+                    accessStructureRef: asRef,
+                    unsignedTx: unsignedTx,
+                  )
+                  .catchError((Object e) {
+                    if (mounted) {
+                      showErrorSnackbar(
+                        context,
+                        "Couldn't hold the coins for this proposal. $e",
+                      );
+                    }
+                  }),
+            );
             setState(() {
               _pendingSignRequest = null;
               _pendingReceiveAttachment = null;
@@ -1787,6 +1975,26 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           },
         ),
       ),
+    );
+  }
+
+  /// Drops the transaction waiting in the composer and lets go of what its proposal held.
+  void _dropPendingTx() {
+    final pendingTx = _pendingTxSignRequest;
+    if (pendingTx == null) return;
+    _pendingTxSignRequest = null;
+    _forgetRemoteSigning(
+      wireSignTaskBitcoinTransaction(unsignedTx: pendingTx.unsignedTx),
+    );
+  }
+
+  void _forgetRemoteSigning(WireSignTask signTask) {
+    unawaited(
+      coord.forgetRemoteSigningForTask(signTask: signTask).catchError((
+        Object e,
+      ) {
+        debugPrint('Failed to release a remote signing request: $e');
+      }),
     );
   }
 
@@ -1818,10 +2026,19 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
     try {
       if (pendingTx != null) {
-        final requestId = await _handle!.sendSignRequest(
-          unsignedTx: pendingTx.unsignedTx,
-          message: content,
-        );
+        final EventId requestId;
+        try {
+          requestId = await _handle!.sendSignRequest(
+            unsignedTx: pendingTx.unsignedTx,
+            message: content,
+          );
+        } catch (_) {
+          // The request never went out, so nothing may hold its coins any longer.
+          _forgetRemoteSigning(
+            wireSignTaskBitcoinTransaction(unsignedTx: pendingTx.unsignedTx),
+          );
+          rethrow;
+        }
         if (pendingTx.devices.isNotEmpty) {
           final signTask = wireSignTaskBitcoinTransaction(
             unsignedTx: pendingTx.unsignedTx,
@@ -1871,17 +2088,18 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     WireSignTask signTask,
   ) async {
     final reservationId = RemoteSignSessionId(field0: requestId.field0);
-    final allBinonces = <ParticipantBinonces>[];
-    for (final device in devices) {
-      final binonces = await coord.reserveNonces(
+    await offerWithDevices(
+      reservationId: reservationId,
+      devices: devices,
+      reserve: (device) => coord.reserveNonces(
         id: reservationId,
         accessStructureRef: asRef,
         signTask: signTask,
         deviceId: device,
-      );
-      allBinonces.add(binonces);
-    }
-    await _handle!.sendSignOffer(requestId: requestId, binonces: allBinonces);
+      ),
+      publish: (binonces) =>
+          _handle!.sendSignOffer(requestId: requestId, binonces: binonces),
+    );
   }
 
   Future<void> _retryMessage(ChatMessage message) async {
@@ -1977,7 +2195,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       walletName: widget.walletName,
       members: _memberPubkeys,
       accessStructureId: widget.accessStructureId,
-      participantShares: _participantShares,
+      participantShares: _shownParticipantShares,
       creationEventId: _creationEventId,
     );
     Navigator.of(context).push(
@@ -2018,18 +2236,32 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
     final myPubkey = _myPubkey;
     final isRequester = activeRequest.request.author == myPubkey;
-    final myOffer = activeRequest.offers[pubkeyHex(myPubkey)];
-    final myIndices = myOffer != null
-        ? safeOfferShareIndices(myOffer.binonces)
-        : const <int>[];
-    final alreadySigned = activeRequest.areAllSharesSigned(myIndices);
+    final myIndices = activeRequest.selectedShareIndicesOf(myPubkey);
+    final alreadySigned = activeRequest.areAllSharesSigned(
+      myIndices,
+      expectedAuthor: myPubkey,
+    );
     final myOfferSelected = activeRequest.isParticipantOfferSelected(myPubkey);
     final sealed = activeRequest.sealedData;
     final myDevice = _getMyDevice(activeRequest);
+    final reservationId = RemoteSignSessionId(
+      field0: activeRequest.request.eventId.field0,
+    );
+    final reservedDevices = coord.remoteSignDevices(id: reservationId);
     final canSign =
-        sealed != null && myOfferSelected && myDevice != null && !alreadySigned;
+        sealed != null &&
+        myOfferSelected &&
+        myDevice != null &&
+        !alreadySigned &&
+        reservedDevices.isNotEmpty;
+    final canDecline =
+        !isRequester &&
+        reservedDevices.isNotEmpty &&
+        coord.getCompletedSignatureShares(id: reservationId).isEmpty;
 
-    if (!canSign && !isRequester) return const SizedBox.shrink();
+    if (!canSign && !isRequester && !canDecline) {
+      return const SizedBox.shrink();
+    }
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -2047,8 +2279,17 @@ class _ChatPageBodyState extends State<ChatPageBody> {
               ),
               child: const Text('Cancel'),
             ),
+          if (canDecline)
+            OutlinedButton(
+              onPressed: () => _onDecline(activeRequest),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                minimumSize: const Size(0, 36),
+              ),
+              child: const Text('Decline'),
+            ),
           if (canSign) ...[
-            if (isRequester) const SizedBox(width: 8),
+            if (isRequester || canDecline) const SizedBox(width: 8),
             FilledButton.icon(
               onPressed: () => _openSigningPage(activeRequest),
               icon: const Icon(Icons.draw, size: 16),
@@ -2251,8 +2492,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                     ),
                     IconButton(
                       icon: const Icon(Icons.close, size: 18),
-                      onPressed: () =>
-                          setState(() => _pendingTxSignRequest = null),
+                      onPressed: () => setState(_dropPendingTx),
                       padding: EdgeInsets.zero,
                       constraints: const BoxConstraints(),
                     ),
@@ -2980,19 +3220,19 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
         field0: widget.state.request.eventId.field0,
       );
       final signTask = widget.state.request.signTask;
-      final allBinonces = <ParticipantBinonces>[];
-      for (final device in _selectedDevices) {
-        final binonces = await coord.reserveNonces(
+      final myOfferEventId = await offerWithDevices(
+        reservationId: reservationId,
+        devices: _selectedDevices.toList(),
+        reserve: (device) => coord.reserveNonces(
           id: reservationId,
           accessStructureRef: widget.accessStructureRef,
           signTask: signTask,
           deviceId: device,
-        );
-        allBinonces.add(binonces);
-      }
-      final myOfferEventId = await widget.handle.sendSignOffer(
-        requestId: widget.state.request.eventId,
-        binonces: allBinonces,
+        ),
+        publish: (binonces) => widget.handle.sendSignOffer(
+          requestId: widget.state.request.eventId,
+          binonces: binonces,
+        ),
       );
 
       if (!willMeetThreshold) {
@@ -3005,12 +3245,25 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
         if (widget.state.sealedData != null) break;
       }
 
-      if (widget.state.sealedData == null ||
-          !widget.state.isOfferSelected(myOfferEventId)) {
+      // The round may have picked an earlier offer of ours instead of this one. The
+      // reservation covers all of our offers, so it's released only when none was picked.
+      if (widget.state.sealedData != null &&
+          !widget.state.isOfferSelected(myOfferEventId) &&
+          !widget.state.isParticipantOfferSelected(
+            widget.nostrContext.myPubkey,
+          )) {
+        if (coord.getCompletedSignatureShares(id: reservationId).isEmpty) {
+          await coord.cancelRemoteSignSession(id: reservationId);
+        }
+        if (mounted) Navigator.pop(context);
+        return;
+      }
+      if (widget.state.sealedData == null) {
         if (mounted) Navigator.pop(context);
         return;
       }
 
+      if (!mounted) return;
       await _startSigning();
     } catch (e) {
       if (mounted) {
@@ -3031,9 +3284,13 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
       final details = widget.handle.signingDetails(
         signTask: widget.state.request.signTask,
       );
-      if (details is! SigningDetails_Transaction) return;
-      final tx = details.transaction;
-      final txDetails = TxDetailsModel(tx: tx, now: DateTime.now());
+      final txDetails = switch (details) {
+        SigningDetails_Transaction(:final transaction) => TxDetailsModel(
+          tx: transaction,
+          now: DateTime.now(),
+        ),
+        _ => null,
+      };
 
       setState(() => _phase = _OfferSignPhase.signing);
 
@@ -3044,6 +3301,7 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
           NostrSigningPage(
             scrollController: scrollController,
             txDetails: txDetails,
+            messageText: signingDetailsText(details),
             signingState: widget.state,
             threshold: widget.threshold,
             getProfile: widget.getProfile,
@@ -3159,7 +3417,7 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
               child: FilledButton(
                 onPressed: _selectedDevices.isNotEmpty ? _doOffer : null,
                 child: Text(
-                  widget.state.offers.length + _selectedDevices.length >=
+                  widget.state.offeredShareCount + _selectedDevices.length >=
                           widget.threshold
                       ? 'Sign'
                       : 'Offer to Sign',

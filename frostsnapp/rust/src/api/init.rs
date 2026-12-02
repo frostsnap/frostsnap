@@ -128,7 +128,7 @@ fn load_internal(
     let coordinator = Coordinator(coordinator);
     let app_state = AppCtx {
         settings: RustAutoOpaque::new(Settings::new(db.clone(), app_dir.clone())?),
-        nostr_settings: RustAutoOpaque::new(NostrSettings::new(db.clone(), app_dir)?),
+        nostr_settings: RustAutoOpaque::new(NostrSettings::new(db.clone(), app_dir)),
         psbt_manager: RustAutoOpaque::new(PsbtManager::new(db.clone())),
     };
     println!("loaded db");
