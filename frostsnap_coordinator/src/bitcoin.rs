@@ -4,6 +4,8 @@ pub mod chain_sync;
 pub mod coin_select;
 pub mod coins;
 mod conn_loop;
+pub mod forget;
+pub mod labels;
 pub mod outgoing;
 pub mod psbt;
 pub mod send;

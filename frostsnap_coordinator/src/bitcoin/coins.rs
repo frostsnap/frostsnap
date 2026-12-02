@@ -111,7 +111,12 @@ impl FrozenCoins {
         self.outpoints.contains(outpoint)
     }
 
-    fn apply(&mut self, mutation: FrozenCoinsMutation) {
+    /// Every frozen outpoint, of any wallet.
+    pub(super) fn outpoints(&self) -> impl Iterator<Item = &OutPoint> {
+        self.outpoints.iter()
+    }
+
+    pub(super) fn apply(&mut self, mutation: FrozenCoinsMutation) {
         match mutation {
             FrozenCoinsMutation::Freeze(outpoint) => self.outpoints.insert(outpoint),
             FrozenCoinsMutation::Unfreeze(outpoint) => self.outpoints.remove(&outpoint),

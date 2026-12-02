@@ -938,10 +938,10 @@ pub(crate) mod test {
         claimed: bool,
     }
 
-    struct Fixture {
-        wallet: CoordSuperWallet,
+    pub(crate) struct Fixture {
+        pub(crate) wallet: CoordSuperWallet,
         handler: ConnectionHandler,
-        master_appkey: MasterAppkey,
+        pub(crate) master_appkey: MasterAppkey,
         recipient: bitcoin::Address,
         blocks: Vec<BlockId>,
         /// Where an [`on_disk`](Self::on_disk) fixture keeps its database file.
@@ -951,13 +951,13 @@ pub(crate) mod test {
     impl Fixture {
         const DB_FILE: &str = "wallet.sql";
 
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self::with_db(rusqlite::Connection::open_in_memory().unwrap(), None)
         }
 
         /// A fixture whose database is a file, so [`restart`](Self::restart) can open it afresh
         /// the way a relaunch does: whatever only the old connection held is gone.
-        fn on_disk() -> Self {
+        pub(crate) fn on_disk() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let conn = rusqlite::Connection::open(dir.path().join(Self::DB_FILE)).unwrap();
             Self::with_db(conn, Some(dir))
@@ -989,13 +989,13 @@ pub(crate) mod test {
         }
 
         /// Deliver a confirmed external payment the way a sync would.
-        fn fund(&mut self, index: u32, value: u64, height: u32) -> OutPoint {
+        pub(crate) fn fund(&mut self, index: u32, value: u64, height: u32) -> OutPoint {
             self.fund_keychain(BitcoinAccountKeychain::external(), index, value, height)
         }
 
         /// Deliver a confirmed payment to either keychain. Change lands on the internal one,
         /// which is where the burned indices are.
-        fn fund_keychain(
+        pub(crate) fn fund_keychain(
             &mut self,
             account_keychain: BitcoinAccountKeychain,
             index: u32,
@@ -1055,7 +1055,7 @@ pub(crate) mod test {
         /// server only reports activity on scripts it subscribes to, so change sent past that window
         /// arrives as an unattributed output of a transaction we hold only because we own a spent
         /// prevout. Nothing in the update points at it.
-        fn spend_paying_unannounced_change(
+        pub(crate) fn spend_paying_unannounced_change(
             &mut self,
             spend: OutPoint,
             change_index: u32,
@@ -1115,7 +1115,7 @@ pub(crate) mod test {
 
         /// Load a fresh wallet over a fresh connection to the same database file, as relaunching
         /// the app does.
-        fn restart(&mut self) {
+        pub(crate) fn restart(&mut self) {
             let dir = self
                 .dir
                 .as_ref()
@@ -1128,7 +1128,7 @@ pub(crate) mod test {
         }
 
         /// Make the database refuse writes, the way a full disk or a locked file does.
-        fn refuse_writes(&self, refuse: bool) {
+        pub(crate) fn refuse_writes(&self, refuse: bool) {
             self.wallet
                 .db
                 .lock()
@@ -1185,7 +1185,7 @@ pub(crate) mod test {
             psbt
         }
 
-        fn freeze(&mut self, coin: OutPoint) {
+        pub(crate) fn freeze(&mut self, coin: OutPoint) {
             self.wallet
                 .set_coin_frozen(self.master_appkey, coin, true)
                 .unwrap();
