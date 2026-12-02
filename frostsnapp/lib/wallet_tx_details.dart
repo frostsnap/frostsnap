@@ -856,6 +856,8 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     );
     if (result ?? false) {
       if (ssid == null) return;
+      // The send's labels stay: it is signed, so it may go out from an exported PSBT and arrive
+      // labelled.
       await coord.forgetFinishedSignSession(ssid: ssid!);
       if (context.mounted) Navigator.pop(context);
     }
@@ -886,8 +888,13 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     final handle = signingHandle;
     if (handle == null) return;
     final sessionId = handle.sessionId();
+    final walletCtx = WalletContext.of(context)!;
     _stopSigning();
-    await coord.cancelSignSession(ssid: sessionId);
+    await coord.cancelSend(
+      ssid: sessionId,
+      superWallet: walletCtx.superWallet,
+      masterAppkey: walletCtx.masterAppkey,
+    );
     if (mounted) closeOwnRoute(context);
   }
 

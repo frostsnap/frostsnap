@@ -14,6 +14,7 @@ use frostsnap_core::{MasterAppkey, WireSignTask};
 use std::str::FromStr;
 
 use super::coordinator::Coordinator;
+use super::signing::UnsignedTx;
 use super::super_wallet::SuperWallet;
 use crate::frb_generated::RustAutoOpaque;
 
@@ -160,6 +161,22 @@ impl SuperWallet {
             .lock()
             .unwrap()
             .output_label(master_appkey, *outpoint)
+    }
+
+    /// Label a send signed from a PSBT, the way a send built here is labelled when it commits:
+    /// the label goes on the transaction and the wallet's change. Done before signing starts,
+    /// since a PSBT has no commit of its own. A label with nothing visible is refused.
+    #[frb(sync)]
+    pub fn label_unsigned_tx(
+        &self,
+        master_appkey: MasterAppkey,
+        unsigned_tx: &UnsignedTx,
+        label: String,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.label_send(master_appkey, unsigned_tx.template(), &label)?;
+        self.push_tx_state(&mut inner, master_appkey);
+        Ok(())
     }
 
     /// What a transaction is called: its own label, else, for a received transaction, its
@@ -479,7 +496,7 @@ mod test {
             .unwrap();
         let unsigned = w
             .super_wallet
-            .commit_send(coord.clone(), &SendPlan(plan))
+            .commit_send(coord.clone(), &SendPlan(plan), "Rent".into())
             .unwrap();
         coord
             .blocking_read()
@@ -679,5 +696,74 @@ mod test {
         assert!(log.contains("import refused"), "{log}");
         assert!(log.contains("OtherWallet"), "the log says why: {log}");
         assert!(!log.contains("0badc0de"), "{log}");
+    }
+
+    /// A send being signed keeps its label through an import, even one whose record of the
+    /// send has an empty label. The signing session is what tells the import the transaction is
+    /// a send of this wallet.
+    #[test]
+    fn an_import_keeps_the_label_of_a_send_being_signed() {
+        let Signed {
+            w,
+            coord,
+            access_structure_ref,
+            device_id,
+        } = signed_wallet();
+        let coin = w.fund(3, 500_000);
+        let unsigned = w
+            .super_wallet
+            .psbt_to_unsigned_tx(
+                &w.psbt_spending(coin, 3, 500_000),
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+            .unwrap();
+        w.super_wallet
+            .label_unsigned_tx(w.master_appkey, &unsigned, "Rent".into())
+            .unwrap();
+        let _signing = coord
+            .blocking_read()
+            .start_signing_tx(
+                access_structure_ref,
+                &unsigned,
+                &w.super_wallet,
+                vec![device_id],
+            )
+            .unwrap();
+        let txid = unsigned.details().txid;
+        let file = format!("{{\"type\":\"tx\",\"ref\":\"{txid}\",\"label\":\"\"}}\n");
+        let summary = w
+            .super_wallet
+            .import_labels(coord, w.master_appkey, file)
+            .unwrap();
+        assert_eq!(summary.kept_send_labels, 1);
+        assert_eq!(label(&w, LabelRefFfi::Tx(txid)).as_deref(), Some("Rent"));
+    }
+
+    /// A PSBT signed here is a send too, and needs a label before signing starts. Its label goes
+    /// on the transaction, and one of nothing visible is refused.
+    #[test]
+    fn a_psbt_send_takes_its_label_before_signing() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned = w
+            .super_wallet
+            .psbt_to_unsigned_tx(
+                &w.psbt_spending(coin, 3, 500_000),
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+            .unwrap();
+        assert!(w
+            .super_wallet
+            .label_unsigned_tx(w.master_appkey, &unsigned, "\u{200b}".into())
+            .is_err());
+        w.super_wallet
+            .label_unsigned_tx(w.master_appkey, &unsigned, "Rent".into())
+            .unwrap();
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(unsigned.details().txid)).as_deref(),
+            Some("Rent")
+        );
     }
 }
