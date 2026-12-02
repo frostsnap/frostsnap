@@ -3,7 +3,6 @@
 //! numbers, and signing passes it back through [`SuperWallet::commit_send`]. The plan is a pure
 //! value — holding, dropping, or rebuilding one costs the wallet nothing.
 
-use bitcoin::OutPoint;
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::send as coord_send;
 use frostsnap_coordinator::frostsnap_core::tweak::BitcoinAccount;
@@ -47,51 +46,59 @@ impl SendPlan {
     }
 }
 
+/// Why a consolidation could not be planned.
+#[derive(Debug, Clone)]
+pub struct ConsolidatePlanError {
+    /// For the user.
+    pub message: String,
+    /// Whether a different feerate could plan what this one refused.
+    pub rate_dependent: bool,
+}
+
+impl From<anyhow::Error> for ConsolidatePlanError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            rate_dependent: error
+                .downcast_ref::<coord_send::ConsolidateError>()
+                .is_some_and(coord_send::ConsolidateError::rate_dependent),
+            message: error.to_string(),
+        }
+    }
+}
+
 impl SuperWallet {
-    /// Plan a consolidation of exactly `outpoints`: they all go in, one change output back, no
-    /// recipient. Which coins is the caller's question — see [`Self::gap_stranded_outpoints`]
-    /// and [`Self::all_unspent_outpoints`].
-    /// Local and cheap; commit through [`Self::commit_send`] like any send plan.
+    /// Plan merging every coin worth moving at `feerate` into one, the largest `max_inputs` of
+    /// them with a cap. Commit through [`Self::commit_send`] like any send plan.
     #[frb(sync)]
-    pub fn plan_consolidate(
-        &self,
-        master_appkey: frostsnap_core::MasterAppkey,
-        outpoints: Vec<OutPoint>,
-        feerate: f32,
-    ) -> anyhow::Result<SendPlan> {
-        Ok(SendPlan(self.inner.lock().unwrap().plan_consolidate(
-            master_appkey,
-            outpoints,
-            feerate,
-        )?))
-    }
-
-    /// The coins a future restore could miss and that are worth moving at `feerate` — the input
-    /// set the nudge's remedy consolidates.
-    #[frb(sync)]
-    pub fn gap_stranded_outpoints(
+    pub fn plan_consolidate_wallet(
         &self,
         master_appkey: frostsnap_core::MasterAppkey,
         feerate: f32,
-    ) -> Vec<OutPoint> {
+        max_inputs: Option<u32>,
+    ) -> Result<SendPlan, ConsolidatePlanError> {
         self.inner
             .lock()
             .unwrap()
-            .gap_stranded_outpoints(master_appkey, feerate)
+            .plan_consolidate_wallet(master_appkey, feerate, max_inputs.map(|n| n as usize))
+            .map(SendPlan)
+            .map_err(ConsolidatePlanError::from)
     }
 
-    /// Every coin worth moving at `feerate` — the input set a whole-wallet consolidation spends.
-    /// A coin carrying less than its own input cost is left alone rather than merged at a loss.
+    /// Plan moving every stranded coin worth moving at `feerate` where a restore can find it:
+    /// the nudge's remedy.
     #[frb(sync)]
-    pub fn all_unspent_outpoints(
+    pub fn plan_consolidate_stranded(
         &self,
         master_appkey: frostsnap_core::MasterAppkey,
         feerate: f32,
-    ) -> Vec<OutPoint> {
+        max_inputs: Option<u32>,
+    ) -> Result<SendPlan, ConsolidatePlanError> {
         self.inner
             .lock()
             .unwrap()
-            .all_unspent_outpoints(master_appkey, feerate)
+            .plan_consolidate_stranded(master_appkey, feerate, max_inputs.map(|n| n as usize))
+            .map(SendPlan)
+            .map_err(ConsolidatePlanError::from)
     }
 
     /// How many coins the wallet holds — the "Consolidate (n)" menu action's badge and gate.

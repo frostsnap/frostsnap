@@ -3,6 +3,8 @@ use std::sync::{Arc, RwLock};
 
 use bitcoin::Address;
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::coin_select::SelectCoinsError;
+use frostsnap_coordinator::bitcoin::send::SendRequest;
 use frostsnap_core::{AccessStructureId, MasterAppkey};
 
 use crate::api::bitcoin::BitcoinNetworkExt;
@@ -133,6 +135,37 @@ impl BuildTxInner {
         self.recipients.get_mut(i).expect("must exist")
     }
 
+    /// Send max takes what the other recipients leave, so at most one recipient has it. Returns
+    /// whether the form changed.
+    fn set_send_max(&mut self, recipient: u32) -> bool {
+        let mut changed = false;
+        for (i, r) in self.recipients.iter_mut().enumerate() {
+            if i != recipient as usize && r.amount == Some(AmountType::SendMax) {
+                r.amount = None;
+                changed = true;
+            }
+        }
+        let r = self.get_or_create_recipient(recipient);
+        if r.amount != Some(AmountType::SendMax) {
+            r.amount = Some(AmountType::SendMax);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Whether `recipient` was send max before toggling, or `None` when there is no such
+    /// recipient.
+    fn toggle_send_max(&mut self, recipient: u32, fallback_amount: Option<u64>) -> Option<bool> {
+        let r = self.recipients.get_mut(recipient as usize)?;
+        let was_send_max = r.amount == Some(AmountType::SendMax);
+        if was_send_max {
+            r.amount = fallback_amount.map(AmountType::Value);
+        } else {
+            self.set_send_max(recipient);
+        }
+        Some(was_send_max)
+    }
+
     /// Returns `None` if confirmation target is set to low/medium/high but we don't have confirmation estimates.
     fn feerate(&self) -> Option<f32> {
         self.confirmation_target
@@ -145,6 +178,7 @@ impl BuildTxInner {
         super_wallet: &SuperWallet,
         master_appkey: MasterAppkey,
         recipient: u32,
+        max_inputs: Option<u32>,
     ) -> Option<u64> {
         Some(
             super_wallet.calculate_available(
@@ -156,6 +190,7 @@ impl BuildTxInner {
                     .map(RustAutoOpaque::new)
                     .collect(),
                 self.feerate()?,
+                max_inputs,
             ),
         )
     }
@@ -255,16 +290,30 @@ impl BuildTxState {
         };
     }
 
-    /// Remaining amount that is available for recipient.
+    /// Remaining amount that is available for recipient, no more than a transaction of
+    /// `max_inputs` inputs can spend.
     ///
     /// Returns `None` if no feerate is specified.
     #[frb(sync)]
-    pub fn available_amount(&self, recipient: u32) -> Option<u64> {
+    pub fn available_amount(&self, recipient: u32, max_inputs: u32) -> Option<u64> {
         let inner = self.inner.read().unwrap();
         inner.available_amount(
             &self.super_wallet,
             self.frost_key.master_appkey(),
             recipient,
+            Some(max_inputs),
+        )
+    }
+
+    /// What [`Self::available_amount`] would be if signing nonces were plentiful.
+    #[frb(sync)]
+    pub fn available_amount_ignoring_nonces(&self, recipient: u32) -> Option<u64> {
+        let inner = self.inner.read().unwrap();
+        inner.available_amount(
+            &self.super_wallet,
+            self.frost_key.master_appkey(),
+            recipient,
+            None,
         )
     }
 
@@ -337,8 +386,8 @@ impl BuildTxState {
     /// is a pure value the flow holds and interrogates; nothing about the wallet changes until
     /// it is passed back through `SuperWallet::commit_send`.
     #[frb(sync)]
-    pub fn try_finish(&self) -> Result<SendPlan, TryFinishTxError> {
-        let (recipients, feerate) = {
+    pub fn try_finish(&self, max_inputs: u32) -> Result<SendPlan, TryFinishTxError> {
+        let (request, feerate) = {
             let inner = self.inner.read().unwrap();
             let feerate = inner.feerate().ok_or(TryFinishTxError::MissingFeerate)?;
             let recipients = inner
@@ -349,15 +398,38 @@ impl BuildTxState {
             if recipients.len() != inner.recipients.len() {
                 return Err(TryFinishTxError::IncompleteRecipientValues);
             }
-            (recipients, feerate)
+            let mut request = SendRequest::default();
+            for (address, value) in recipients {
+                match value {
+                    Some(value) => request.recipients.push((address, value)),
+                    None => {
+                        let previous = request.drain.replace(address);
+                        debug_assert!(
+                            previous.is_none(),
+                            "set_send_max keeps the form to one send-max recipient"
+                        );
+                    }
+                }
+            }
+            (request, feerate)
         };
         let plan = self
             .super_wallet
             .inner
             .lock()
             .unwrap()
-            .plan_send(self.frost_key.master_appkey(), recipients, feerate)
-            .map_err(|_| TryFinishTxError::InsufficientBalance)?;
+            .plan_send(
+                self.frost_key.master_appkey(),
+                request,
+                feerate,
+                Some(max_inputs as usize),
+            )
+            .map_err(|e| match e.downcast_ref::<SelectCoinsError>() {
+                Some(SelectCoinsError::InputLimitExceeded { .. }) => {
+                    TryFinishTxError::NonceLimitExceeded
+                }
+                _ => TryFinishTxError::InsufficientBalance,
+            })?;
         Ok(SendPlan(plan))
     }
 
@@ -439,10 +511,7 @@ impl BuildTxState {
 
     #[frb(sync)]
     pub fn set_send_max(&self, recipient: u32) {
-        let mut inner = self.inner.write().unwrap();
-        let r = inner.get_or_create_recipient(recipient);
-        if r.amount != Some(AmountType::SendMax) {
-            r.amount = Some(AmountType::SendMax);
+        if self.inner.write().unwrap().set_send_max(recipient) {
             self._trigger_changed();
         }
     }
@@ -460,11 +529,18 @@ impl BuildTxState {
 
     /// Only returns `Some` if the amount is valid and a recipient address is provided.
     #[frb(sync)]
-    pub fn amount(&self, recipient: u32) -> Result<u64, AmountError> {
+    pub fn amount(&self, recipient: u32, max_inputs: u32) -> Result<u64, AmountError> {
         let available = self
-            .available_amount(recipient)
+            .available_amount(recipient, max_inputs)
             .ok_or(AmountError::UnspecifiedFeerate)?;
-        if available == 0 {
+        // A wallet whose devices can't sign anything still has a balance to measure a typed amount
+        // against.
+        if available == 0
+            && self
+                .available_amount_ignoring_nonces(recipient)
+                .unwrap_or(0)
+                == 0
+        {
             // TODO: Have amount below dust error.
             return Err(AmountError::NoAmountAvailable);
         }
@@ -511,18 +587,15 @@ impl BuildTxState {
 
     #[frb(sync)]
     pub fn toggle_send_max(&self, recipient: u32, fallback_amount: Option<u64>) -> bool {
-        let mut is_send_max = false;
-        let mut inner = self.inner.write().unwrap();
-        if let Some(r) = inner.recipients.get_mut(recipient as usize) {
-            is_send_max = r.amount == Some(AmountType::SendMax);
-            r.amount = if is_send_max {
-                fallback_amount.map(AmountType::Value)
-            } else {
-                Some(AmountType::SendMax)
-            };
+        let toggled = self
+            .inner
+            .write()
+            .unwrap()
+            .toggle_send_max(recipient, fallback_amount);
+        if toggled.is_some() {
             self._trigger_changed();
         }
-        is_send_max
+        toggled.unwrap_or(false)
     }
 
     fn _trigger_changed(&self) {
@@ -546,6 +619,9 @@ pub enum TryFinishTxError {
     MissingFeerate,
     IncompleteRecipientValues,
     InsufficientBalance,
+    /// The balance covers the amount but no threshold of devices has the nonces to sign the
+    /// inputs it takes.
+    NonceLimitExceeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,6 +660,24 @@ pub fn parse_amount(text: &str, denomination: AmountDenomination) -> Result<u64,
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn form(recipients: usize) -> BuildTxInner {
+        BuildTxInner {
+            confirmation_estimates: None,
+            confirmation_target: ConfirmationTarget::default(),
+            recipients: vec![Recipient::default(); recipients],
+            access_id: None,
+        }
+    }
+
+    #[test]
+    fn send_max_moves_rather_than_spreads() {
+        let mut inner = form(2);
+        inner.set_send_max(0);
+        assert_eq!(inner.toggle_send_max(1, None), Some(false));
+        assert!(inner.recipients[0].amount.is_none());
+        assert!(inner.recipients[1].amount == Some(AmountType::SendMax));
+    }
 
     fn btc(text: &str) -> Result<u64, ParseAmountError> {
         parse_amount(text, AmountDenomination::Bitcoin)

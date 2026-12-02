@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
@@ -82,15 +83,11 @@ class _StrandedCoinsBannerState extends State<StrandedCoinsBanner> {
                     builder: (context, scrollController) => walletCtx.wrap(
                       ConsolidatePage(
                         scrollController: scrollController,
-                        planner: (feerate) =>
-                            walletCtx.superWallet.planConsolidate(
+                        planner: (feerate, maxInputs) =>
+                            walletCtx.superWallet.planConsolidateStranded(
                               masterAppkey: walletCtx.masterAppkey,
-                              outpoints: walletCtx.superWallet
-                                  .gapStrandedOutpoints(
-                                    masterAppkey: walletCtx.masterAppkey,
-                                    feerate: feerate,
-                                  ),
                               feerate: feerate,
+                              maxInputs: maxInputs,
                             ),
                       ),
                     ),
@@ -142,9 +139,10 @@ class _StrandedCoinsBannerState extends State<StrandedCoinsBanner> {
 class ConsolidatePage extends StatefulWidget {
   final ScrollController? scrollController;
 
-  /// Builds the plan for a feerate. The page doesn't know how the input set was chosen, so a
-  /// whole-wallet consolidation reuses it with a different planner.
-  final SendPlan Function(double feerate) planner;
+  /// Builds the plan for a feerate, using at most `maxInputs` coins when given. The page doesn't
+  /// know how the input set was chosen, so a whole-wallet consolidation reuses it with a different
+  /// planner.
+  final SendPlan Function(double feerate, int? maxInputs) planner;
 
   /// An optional line above the summary, for entry points that need to say something the rows
   /// cannot (whole-wallet consolidation links every coin on-chain).
@@ -157,6 +155,28 @@ class ConsolidatePage extends StatefulWidget {
     this.description,
   });
 
+  static Future<void> showWholeWallet(BuildContext context) {
+    final walletCtx = WalletContext.of(context)!;
+    return showBottomSheetOrDialog(
+      context,
+      title: Text('Consolidate'),
+      builder: (context, scrollController) => walletCtx.wrap(
+        ConsolidatePage(
+          scrollController: scrollController,
+          description:
+              'Merges this wallet\'s coins into one. This links them together '
+              'on-chain; what is merged returns to this wallet, minus the fee.',
+          planner: (feerate, maxInputs) =>
+              walletCtx.superWallet.planConsolidateWallet(
+                masterAppkey: walletCtx.masterAppkey,
+                feerate: feerate,
+                maxInputs: maxInputs,
+              ),
+        ),
+      ),
+    );
+  }
+
   @override
   State<ConsolidatePage> createState() => _ConsolidatePageState();
 }
@@ -166,7 +186,10 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
   BuildTxState? state;
   StreamSubscription<void>? stateSub;
   SendPlan? plan;
-  String? planError;
+
+  /// What the plan would be with plentiful nonces: what a capped [plan] falls short of.
+  SendPlan? uncappedPlan;
+  ConsolidatePlanError? planError;
   bool estimateRunning = false;
   late final ScrollController scrollController;
   late final SignerSelection selection;
@@ -210,6 +233,15 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
   Future<void> _plan({bool repick = false}) async {
     final walletCtx = WalletContext.of(context)!;
     final state = this.state!;
+    // Nothing can be signed at a cap of 0, at any feerate, so there is nothing to plan.
+    if (selection.maxSignableInputs() == 0) {
+      setState(() {
+        plan = null;
+        uncappedPlan = null;
+        planError = null;
+      });
+      return;
+    }
     if (repick || state.feerate() == null) {
       await showDialog<ConfirmationTarget>(
         context: context,
@@ -218,26 +250,43 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
           child: FeeRatePickerDialog(walletContext: walletCtx, state: state),
         ),
       );
-      if (state.feerate() == null) {
-        if (mounted) Navigator.pop(context);
-        return;
-      }
+    }
+    final feerate = state.feerate();
+    if (feerate == null) {
+      if (mounted) Navigator.pop(context);
+      return;
     }
     if (!mounted) return;
+    final SendPlan capped;
     try {
-      final plan = widget.planner(state.feerate()!);
-      selection.requireNonces(nonces: plan.inputCount());
-      setState(() {
-        this.plan = plan;
-        planError = null;
-      });
-    } catch (e) {
+      capped = widget.planner(feerate, selection.maxSignableInputs());
+    } on ConsolidatePlanError catch (e) {
       // Drop the dead plan with it. The summary renders above the error, so its fee and change
       // would sit beside the feerate chip showing the rate that just failed.
       setState(() {
         plan = null;
-        planError = e.toString();
+        uncappedPlan = null;
+        planError = e;
       });
+      return;
+    }
+    selection.requireNonces(nonces: capped.inputCount());
+    final uncapped = _planUncapped(feerate);
+    setState(() {
+      plan = capped;
+      uncappedPlan = uncapped;
+      planError = null;
+    });
+  }
+
+  /// Null when it can't be planned: it is only a comparison, and without a cap the planner can
+  /// refuse for a reason the cap overrides, so its refusal must never stand in for the capped
+  /// plan's.
+  SendPlan? _planUncapped(double feerate) {
+    try {
+      return widget.planner(feerate, null);
+    } on ConsolidatePlanError {
+      return null;
     }
   }
 
@@ -291,9 +340,14 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
     final theme = Theme.of(context);
     final state = this.state;
     final plan = this.plan;
+    final planError = this.planError;
     final cardColor = theme.colorScheme.surfaceContainerHigh;
 
-    if (state == null || (plan == null && planError == null)) {
+    final noSignableInputs = selection.maxSignableInputs() == 0;
+    final feerateMatters =
+        !noSignableInputs && (planError?.rateDependent ?? true);
+    if (state == null ||
+        (!noSignableInputs && plan == null && planError == null)) {
       return SizedBox(
         height: 180,
         child: Center(child: CircularProgressIndicator()),
@@ -346,9 +400,6 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
 
     final Widget body;
     if (planError != null) {
-      // Most plan failures are rate-dependent — the coins are admitted at a fixed bar, but the
-      // picked rate can be too high for them to pay their own fee — so the one degree of freedom
-      // stays available here.
       body = Card.outlined(
         color: cardColor,
         shape: cardShape(context),
@@ -359,14 +410,16 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Text(
-                'Couldn\'t build the consolidation: $planError',
+                'Couldn\'t build the consolidation: ${planError.message}',
                 style: theme.textTheme.bodyMedium,
               ),
-              SizedBox(height: 16),
-              FilledButton(
-                onPressed: () => _plan(repick: true),
-                child: Text('Try a different feerate'),
-              ),
+              if (planError.rateDependent) ...[
+                SizedBox(height: 16),
+                FilledButton(
+                  onPressed: () => _plan(repick: true),
+                  child: Text('Try a different feerate'),
+                ),
+              ],
             ],
           ),
         ),
@@ -389,11 +442,13 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
               child: SignerSelectionBuilder(
                 selection: selection,
                 builder: (context) => FilledButton(
-                  onPressed: selection.remaining() == 0
+                  onPressed: plan != null && selection.remaining() == 0
                       ? () => _sign(context)
                       : null,
                   child: Text(
-                    selection.remaining() > 0
+                    plan == null
+                        ? 'Devices can\'t sign right now'
+                        : selection.remaining() > 0
                         ? 'Select ${selection.remaining()} more'
                         : 'Sign transaction',
                   ),
@@ -407,6 +462,14 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
 
     final description = widget.description;
     final coins = plan?.inputCount() ?? 0;
+    final totalCoins = uncappedPlan?.inputCount() ?? 0;
+    final capped = coins < totalCoins;
+    final nonceLimitWarning = NonceLimitWarning(
+      action: NonceLimitedAction.consolidate,
+      maxInputs: selection.maxSignableInputs(),
+      spendable: plan?.inputTotal() ?? 0,
+      total: uncappedPlan?.inputTotal(),
+    );
     final summary = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -420,14 +483,22 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
               ),
             ),
           ),
+        if (plan == null && noSignableInputs)
+          ListTile(
+            leading: summaryRowLabel(context, 'No coins can be merged'),
+            trailing: nonceLimitWarning,
+          ),
         if (plan != null) ...[
           ListTile(
             onTap: () => _plan(repick: true),
             leading: summaryRowLabel(
               context,
-              'Consolidating $coins coin${coins == 1 ? '' : 's'}',
+              capped
+                  ? 'Merging $coins of $totalCoins coins'
+                  : 'Consolidating $coins coin${coins == 1 ? '' : 's'}',
             ),
             title: SatoshiText(value: plan.inputTotal()),
+            trailing: capped ? nonceLimitWarning : null,
           ),
           ListTile(
             onTap: () => _plan(repick: true),
@@ -476,10 +547,11 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
                   padding: EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0),
                   child: Column(
                     children: [
-                      Padding(
-                        padding: EdgeInsets.symmetric(vertical: 12.0),
-                        child: etaInputCard,
-                      ),
+                      if (feerateMatters)
+                        Padding(
+                          padding: EdgeInsets.symmetric(vertical: 12.0),
+                          child: etaInputCard,
+                        ),
                       body,
                     ],
                   ),

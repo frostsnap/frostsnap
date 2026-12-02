@@ -112,32 +112,10 @@ class _WalletMoreState extends State<WalletMore> {
                   shape: isDeveloperMode ? tileShape : tileShapeEnd,
                   title: Text('Consolidate ($utxos)'),
                   subtitle: Text(
-                    'Merge all coins into one — this links them together on-chain',
+                    'Merge coins into one — this links them together on-chain',
                   ),
                   leading: Icon(Icons.merge_rounded),
-                  onTap: () => showBottomSheetOrDialog(
-                    context,
-                    title: Text('Consolidate'),
-                    builder: (context, scrollController) => walletCtx.wrap(
-                      ConsolidatePage(
-                        scrollController: scrollController,
-                        description:
-                            'Merges all of this wallet\'s coins into one. This '
-                            'links your coins together on-chain; everything '
-                            'returns to this wallet, minus the fee.',
-                        planner: (feerate) =>
-                            walletCtx.superWallet.planConsolidate(
-                              masterAppkey: walletCtx.masterAppkey,
-                              outpoints: walletCtx.superWallet
-                                  .allUnspentOutpoints(
-                                    masterAppkey: walletCtx.masterAppkey,
-                                    feerate: feerate,
-                                  ),
-                              feerate: feerate,
-                            ),
-                      ),
-                    ),
-                  ),
+                  onTap: () => ConsolidatePage.showWholeWallet(context),
                 ),
               if (isDeveloperMode)
                 ListTile(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use flutter_rust_bridge::frb;
 use frostsnap_core::schnorr_fun::frost::ShareIndex;
@@ -107,6 +107,19 @@ impl SignerSelection {
         self.signers.threshold
     }
 
+    /// The most inputs a transaction can have and still be signed by devices on `threshold`
+    /// distinct shares. 0 means nothing can be signed.
+    #[frb(sync)]
+    pub fn max_signable_inputs(&self) -> u32 {
+        signable_input_cap(
+            self.signers
+                .devices
+                .iter()
+                .map(|device| (device.share_index, device.nonces)),
+            usize::from(self.signers.threshold),
+        )
+    }
+
     #[frb(sync)]
     pub fn remaining(&self) -> u32 {
         usize::from(self.signers.threshold).saturating_sub(self.selected_shares().len()) as u32
@@ -154,6 +167,26 @@ impl SignerSelection {
             self.changed.add(&());
         }
     }
+}
+
+/// The threshold-th largest of each share's best device capacity. Zero when fewer than
+/// `threshold` shares have a device with nonces.
+fn signable_input_cap(
+    capacities: impl IntoIterator<Item = (ShareIndex, u32)>,
+    threshold: usize,
+) -> u32 {
+    let mut best_by_share = BTreeMap::<ShareIndex, u32>::new();
+    for (share_index, nonces) in capacities {
+        let best = best_by_share.entry(share_index).or_default();
+        *best = (*best).max(nonces);
+    }
+    let mut capacities = best_by_share.into_values().collect::<Vec<_>>();
+    capacities.sort_unstable_by(|a, b| b.cmp(a));
+    threshold
+        .checked_sub(1)
+        .and_then(|i| capacities.get(i))
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -224,5 +257,23 @@ mod tests {
         assert_eq!(selection.select(A), Err(too_few));
         assert!(row(&selection, C).selected);
         assert_eq!(selection.remaining(), 1);
+    }
+
+    #[test]
+    fn the_cap_is_what_threshold_distinct_shares_can_all_sign() {
+        let selection = two_of([(A, 1, 30), (B, 2, 12), (C, 3, 20)]);
+        assert_eq!(selection.max_signable_inputs(), 20);
+    }
+
+    #[test]
+    fn fewer_than_threshold_shares_with_nonces_can_sign_nothing() {
+        let selection = two_of([(A, 1, 30), (B, 2, 0), (C, 3, 0)]);
+        assert_eq!(selection.max_signable_inputs(), 0);
+    }
+
+    #[test]
+    fn two_devices_on_one_share_count_as_one_share() {
+        let selection = two_of([(A, 1, 30), (B, 1, 30), (C, 2, 5)]);
+        assert_eq!(selection.max_signable_inputs(), 5);
     }
 }

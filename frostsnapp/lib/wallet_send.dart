@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
@@ -170,7 +171,10 @@ class _WalletSendPageState extends State<WalletSendPage> {
     // picks signers would raise above what the planned transaction actually pays.
     int? liveAmount;
     try {
-      liveAmount = state.amount(recipient: 0);
+      liveAmount = state.amount(
+        recipient: 0,
+        maxInputs: selection.maxSignableInputs(),
+      );
     } on AmountError catch (e) {
       assert(() {
         print('Must have valid amount at this point: $e');
@@ -388,7 +392,18 @@ class _WalletSendPageState extends State<WalletSendPage> {
       ),
     );
 
-    final availableAmount = state.availableAmount(recipient: 0);
+    final maxInputs = selection.maxSignableInputs();
+    final availableAmount = state.availableAmount(
+      recipient: 0,
+      maxInputs: maxInputs,
+    );
+    final balance = state.availableAmountIgnoringNonces(recipient: 0) ?? 0;
+    final nonceLimitWarning = NonceLimitWarning(
+      action: NonceLimitedAction.send,
+      maxInputs: maxInputs,
+      spendable: availableAmount ?? 0,
+      total: balance,
+    );
 
     int? amount;
     Widget amountDisplay(int sats) {
@@ -403,7 +418,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
     Widget? amountErr;
     try {
-      amount = state.amount(recipient: 0);
+      amount = state.amount(recipient: 0, maxInputs: maxInputs);
     } on AmountError catch (e) {
       amountErr = switch (e) {
         AmountError_UnspecifiedFeerate() => Text('No feerate set.'),
@@ -452,26 +467,39 @@ class _WalletSendPageState extends State<WalletSendPage> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                TextButton.icon(
-                  onPressed: (availableAmount ?? 0) == 0
-                      ? null
-                      : () => state.toggleSendMax(
-                          recipient: 0,
-                          fallbackAmount: amountController.amount,
-                        ),
-                  label: Row(
-                    spacing: 4.0,
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                Flexible(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text('Send Max'),
-                      SatoshiText(value: availableAmount),
+                      Flexible(
+                        child: TextButton.icon(
+                          onPressed: (availableAmount ?? 0) == 0
+                              ? null
+                              : () => state.toggleSendMax(
+                                  recipient: 0,
+                                  fallbackAmount: amountController.amount,
+                                ),
+                          label: Row(
+                            spacing: 4.0,
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              Text('Send Max'),
+                              SatoshiText(value: availableAmount),
+                            ],
+                          ),
+                          icon: Icon(
+                            (state
+                                        .recipient(recipient: 0)
+                                        ?.amount
+                                        ?.isSendMax() ??
+                                    false)
+                                ? Icons.check_box
+                                : Icons.check_box_outline_blank,
+                          ),
+                        ),
+                      ),
+                      if ((availableAmount ?? 0) < balance) nonceLimitWarning,
                     ],
-                  ),
-                  icon: Icon(
-                    (state.recipient(recipient: 0)?.amount?.isSendMax() ??
-                            false)
-                        ? Icons.check_box
-                        : Icons.check_box_outline_blank,
                   ),
                 ),
                 IconButton.filled(
@@ -631,7 +659,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   void amountDone(BuildContext context) {
     try {
-      final plan = state.tryFinish();
+      final plan = state.tryFinish(maxInputs: selection.maxSignableInputs());
       selection.requireNonces(nonces: plan.inputCount());
       this.plan = plan;
     } on TryFinishTxError catch (e) {
@@ -639,6 +667,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.missingFeerate => 'No feerate',
         TryFinishTxError.incompleteRecipientValues => 'No recipient amount',
         TryFinishTxError.insufficientBalance => 'Insufficient Balance',
+        TryFinishTxError.nonceLimitExceeded =>
+          'This amount needs more coins than your devices can sign at once. '
+              'Lower it, or consolidate your coins from the More menu',
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;

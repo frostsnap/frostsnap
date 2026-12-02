@@ -597,12 +597,17 @@ pub fn txid_hex_string(txid: &Txid) -> String {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::api::signer_selection::{SignerRefusal, SignerSelection};
     use crate::api::signing::UnsignedTx;
-    use bitcoin::{hashes::Hash, Amount, OutPoint, ScriptBuf, TxOut, Txid};
+    use crate::coordinator::{SignerDevice, Signers};
+    use bitcoin::{
+        bip32::ChildNumber, hashes::Hash, psbt, Amount, OutPoint, ScriptBuf, TxOut, Txid,
+    };
+    use frostsnap_core::DeviceId;
     use frostsnap_core::{
         bitcoin_transaction::{LocalSpk, PushInput},
-        schnorr_fun::fun::{g, G},
-        tweak::{BitcoinBip32Path, NormalIndex},
+        schnorr_fun::fun::{g, marker::*, Scalar, G},
+        tweak::{AppTweak, AppTweakKind, BitcoinBip32Path, NormalIndex},
     };
 
     fn idx(n: u32) -> NormalIndex {
@@ -697,6 +702,94 @@ mod test {
             ),
             (100_000, 50_000),
             "both amounts survive, where merging showed one row of 150_000"
+        );
+    }
+
+    /// `owned` of our inputs after one foreign one, which must not count towards any nonce need.
+    fn psbt_with_owned_inputs(owned: u32) -> Psbt {
+        let foreign = psbt::Input {
+            witness_utxo: Some(TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: ScriptBuf::from_bytes(
+                    [&[0x51u8, 0x20][..], &[0xaa; 32][..]].concat(),
+                ),
+            }),
+            ..Default::default()
+        };
+        let ours = (0..owned).map(|i| {
+            let path = BitcoinBip32Path::external(idx(i));
+            let internal_key = AppTweak::Bitcoin(path)
+                .derive_xonly_key(&key().to_xpub())
+                .into();
+            let fingerprint = key().derive_appkey(AppTweakKind::Bitcoin).fingerprint();
+            let derivation = path
+                .path_segments_from_bitcoin_appkey()
+                .map(|i| ChildNumber::from_normal_idx(i).unwrap())
+                .collect();
+            let owner = LocalSpk {
+                master_appkey: key(),
+                bip32_path: path,
+            };
+            psbt::Input {
+                witness_utxo: Some(TxOut {
+                    value: Amount::from_sat(100_000),
+                    script_pubkey: owner.spk(),
+                }),
+                tap_internal_key: Some(internal_key),
+                tap_key_origins: [(internal_key, (vec![], (fingerprint, derivation)))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }
+        });
+        let inputs = std::iter::once(foreign).chain(ours).collect::<Vec<_>>();
+        let unsigned_tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: (0..inputs.len())
+                .map(|i| bitcoin::TxIn {
+                    previous_output: outpoint(i as u32),
+                    ..Default::default()
+                })
+                .collect(),
+            output: vec![],
+        };
+        Psbt {
+            unsigned_tx,
+            version: 0,
+            xpub: Default::default(),
+            proprietary: Default::default(),
+            unknown: Default::default(),
+            inputs,
+            outputs: vec![],
+        }
+    }
+
+    #[test]
+    fn a_psbt_with_more_owned_inputs_than_a_device_has_nonces_greys_it_out() {
+        let device = DeviceId([1; 33]);
+        let mut selection = SignerSelection::new(Signers {
+            threshold: 1,
+            devices: vec![SignerDevice {
+                id: device,
+                name: None,
+                share_index: Scalar::<Public, Zero>::from(1u32).non_zero().unwrap(),
+                nonces: 2,
+            }],
+        });
+        selection.select(device).unwrap();
+
+        UnsignedTx::from_psbt(&psbt_with_owned_inputs(2), key(), &mut selection).unwrap();
+        assert_eq!(selection.selected(), vec![device]);
+
+        UnsignedTx::from_psbt(&psbt_with_owned_inputs(3), key(), &mut selection).unwrap();
+        assert!(selection.selected().is_empty());
+        assert_eq!(
+            selection.rows()[0].refusal,
+            Some(SignerRefusal::TooFewNonces {
+                available: 2,
+                needed: 3
+            })
         );
     }
 

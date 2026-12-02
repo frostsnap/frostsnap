@@ -4,6 +4,7 @@
 //! re-plan) as often as it likes — a fee display bound to a plan cannot move the wallet's
 //! keychain indices.
 
+use super::coin_select::{self, SelectCoinsError};
 use super::wallet::{CoordSuperWallet, KeychainId};
 use anyhow::{anyhow, Result};
 use bdk_chain::{
@@ -12,8 +13,8 @@ use bdk_chain::{
     CanonicalizationParams,
 };
 use bdk_coin_select::{
-    metrics, Candidate, ChangePolicy, CoinSelector, DrainWeights, FeeRate, Target, TargetFee,
-    TargetOutputs, TR_DUST_RELAY_MIN_VALUE, TR_KEYSPEND_TXIN_WEIGHT,
+    Candidate, ChangePolicy, CoinSelector, Drain, DrainWeights, FeeRate, InsufficientFunds, Target,
+    TargetFee, TargetOutputs, TR_DUST_RELAY_MIN_VALUE, TR_KEYSPEND_TXIN_WEIGHT, TXOUT_BASE_WEIGHT,
 };
 use frostsnap_core::{
     bitcoin_transaction::{LocalSpk, PushInput, TransactionTemplate},
@@ -21,7 +22,6 @@ use frostsnap_core::{
     MasterAppkey,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use tracing::{event, Level};
 
 /// A coin a restore with this scan window cannot reach gets force-spent by every plan. From
 /// last used index p a restore derives p+1..=p+window and stalls where no history appears; 20
@@ -124,51 +124,142 @@ impl SendPlan {
     }
 }
 
+/// Why a consolidation cannot be planned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ConsolidateError {
+    /// Fewer coins are held than the consolidation needs, whatever the feerate.
+    TooFewCoins { held: usize },
+    /// Enough coins are held, but fewer than the consolidation needs are worth more than the
+    /// `input_cost` sats each costs to spend at `feerate`.
+    TooFewWorthMoving {
+        held: usize,
+        worth_moving: usize,
+        input_cost: u64,
+        feerate: f32,
+    },
+    /// The devices can sign fewer inputs than merging needs.
+    InputLimitTooLow { max_inputs: usize },
+    /// What the coins hold cannot pay the fee and still leave an output above dust.
+    CannotPayFee { coins: usize, sum: u64, fee: u64 },
+}
+
+impl ConsolidateError {
+    /// Whether a different feerate could plan what this one refused.
+    pub fn rate_dependent(&self) -> bool {
+        match self {
+            ConsolidateError::TooFewWorthMoving { .. } | ConsolidateError::CannotPayFee { .. } => {
+                true
+            }
+            ConsolidateError::TooFewCoins { .. } | ConsolidateError::InputLimitTooLow { .. } => {
+                false
+            }
+        }
+    }
+}
+
+impl core::fmt::Display for ConsolidateError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            ConsolidateError::TooFewCoins { held: 0 } => {
+                write!(f, "There are no coins to consolidate.")
+            }
+            ConsolidateError::TooFewCoins { .. } => write!(
+                f,
+                "There is only one coin, and merging one coin only pays a fee."
+            ),
+            ConsolidateError::TooFewWorthMoving {
+                held,
+                worth_moving,
+                input_cost,
+                feerate,
+            } => {
+                let cost = format!(
+                    "the ~{} sat it costs to spend at {feerate} sat/vB",
+                    group_digits(input_cost)
+                );
+                match (held, worth_moving) {
+                    (1, 0) => write!(
+                        f,
+                        "The coin isn't worth more than {cost}. Pick a lower feerate."
+                    ),
+                    (_, 0) => write!(
+                        f,
+                        "None of the {held} coins is worth more than {cost}. Pick a lower feerate."
+                    ),
+                    _ => write!(
+                        f,
+                        "Only {worth_moving} of the {held} coins is worth more than {cost}, and \
+                         merging one coin only pays a fee. Pick a lower feerate."
+                    ),
+                }
+            }
+            ConsolidateError::InputLimitTooLow { max_inputs } => write!(
+                f,
+                "Your devices can only sign {max_inputs} input at a time right now, and merging \
+                 needs at least 2."
+            ),
+            ConsolidateError::CannotPayFee { coins, sum, fee } => write!(
+                f,
+                "The {coins} coin(s) hold {} sat, not enough to pay the {} sat fee and leave a \
+                 usable output.",
+                group_digits(sum),
+                group_digits(fee)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConsolidateError {}
+
+fn input_candidate(value: u64) -> Candidate {
+    Candidate {
+        input_count: 1,
+        value,
+        weight: TR_KEYSPEND_TXIN_WEIGHT,
+        is_segwit: true,
+    }
+}
+
+fn worth_moving(value: u64, rate: FeeRate) -> bool {
+    input_candidate(value).effective_value(rate) > 0.0
+}
+
+fn group_digits(n: u64) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(c);
+    }
+    grouped
+}
+
+/// What a send pays.
+#[derive(Clone, Debug, Default)]
+pub struct SendRequest {
+    /// Fixed amounts. May be empty when there is a drain.
+    pub recipients: Vec<(bitcoin::Address, u64)>,
+    /// Send max: everything left after `recipients` and the fee goes here, with no change back to
+    /// the wallet.
+    pub drain: Option<bitcoin::Address>,
+}
+
 impl CoordSuperWallet {
     /// Coin-select for a send. Reads the wallet and reserves nothing, so a display path may call
     /// this freely; only [`commit_send`](Self::commit_send) consumes the result.
     ///
-    /// A recipient with a `None` amount receives everything left over (send max).
+    /// With `max_inputs` the plan spends at most that many coins, failing with
+    /// [`SelectCoinsError::InputLimitExceeded`] when that can't reach the amount.
     pub fn plan_send(
         &mut self,
         master_appkey: MasterAppkey,
-        recipients: impl IntoIterator<Item = (bitcoin::Address, Option<u64>)>,
+        request: SendRequest,
         feerate: f32,
+        max_inputs: Option<usize>,
     ) -> Result<SendPlan> {
         self.lazily_initialize_key(master_appkey);
-
-        let recipients = recipients.into_iter().collect::<Vec<_>>();
-
-        let target_outputs = {
-            let mut target_outputs = Vec::<TxOut>::with_capacity(recipients.len());
-            let mut available_amount = self.calculate_avaliable_value(
-                master_appkey,
-                recipients.iter().map(|(addr, _)| addr.clone()),
-                feerate,
-                true,
-            );
-            for (i, (addr, amount_opt)) in recipients.iter().enumerate() {
-                let amount: u64 = match amount_opt {
-                    Some(amount) => *amount,
-                    None => available_amount
-                        .try_into()
-                        .map_err(|_| anyhow!("insufficient balance"))?,
-                };
-                available_amount = available_amount
-                    .checked_sub_unsigned(amount)
-                    .expect("specified recipient amount is overly large");
-                if available_amount < 0 {
-                    return Err(anyhow!(
-                        "Insufficient balance: {available_amount}sats left for recipient {i}"
-                    ));
-                }
-                target_outputs.push(TxOut {
-                    value: Amount::from_sat(amount),
-                    script_pubkey: addr.script_pubkey(),
-                });
-            }
-            target_outputs
-        };
 
         let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
             self.tx_graph
@@ -193,70 +284,115 @@ impl CoordSuperWallet {
             })
             .collect::<Vec<_>>();
 
+        let feerate = FeeRate::from_sat_per_vb(feerate);
+        let mut target_outputs = request
+            .recipients
+            .into_iter()
+            .map(|(address, value)| TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: address.script_pubkey(),
+            })
+            .collect::<Vec<_>>();
         let target = Target {
-            fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(feerate)),
+            fee: TargetFee::from_feerate(feerate),
             outputs: TargetOutputs::fund_outputs(
                 target_outputs
                     .iter()
                     .map(|txo| (txo.weight().to_wu(), txo.value.to_sat())),
             ),
         };
-
-        // we try and guess the usual feerate from the existing transactions in the graph This is
-        // not a great heuristic since it doesn't focus on transactions the user has sent recently.
-        let long_term_feerate_guess = {
-            let feerates = self
-                .tx_graph
-                .graph()
-                .full_txs()
-                .filter_map(|tx| {
-                    Some(
-                        self.tx_graph.graph().calculate_fee(&tx).ok()?.to_sat() as f32
-                            / tx.weight().to_wu() as f32,
-                    )
-                })
-                .collect::<Vec<_>>();
-
-            let mut average = feerates.iter().sum::<f32>() / feerates.len() as f32;
-
-            if !average.is_normal() {
-                average = 10.0;
+        let (cs, change_value) = match request.drain {
+            Some(address) => {
+                let cs = coin_select::select_spendable(&candidates, feerate, max_inputs);
+                let script_pubkey = address.script_pubkey();
+                // drain_value wants strictly more than min_value, and an output of exactly the
+                // dust limit is standard.
+                let drain_policy = ChangePolicy::min_value(
+                    DrainWeights {
+                        output_weight: TXOUT_BASE_WEIGHT + script_pubkey.len() as u64 * 4,
+                        spend_weight: 0,
+                        n_outputs: 1,
+                    },
+                    script_pubkey.minimal_non_dust().to_sat() - 1,
+                );
+                let value = match cs.drain_value(target, drain_policy) {
+                    Some(value) => value,
+                    None if max_inputs == Some(0) => {
+                        return Err(SelectCoinsError::InputLimitExceeded { max_inputs: 0 }.into())
+                    }
+                    None => {
+                        let excess = cs.excess(
+                            target,
+                            Drain {
+                                weights: drain_policy.drain_weights,
+                                value: 0,
+                            },
+                        );
+                        let missing = (drain_policy.min_value as i64 + 1 - excess) as u64;
+                        return Err(SelectCoinsError::InsufficientFunds(InsufficientFunds {
+                            missing,
+                        })
+                        .into());
+                    }
+                };
+                target_outputs.push(TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey,
+                });
+                (cs, None)
             }
-            FeeRate::from_sat_per_vb(average)
+            None => {
+                // we try and guess the usual feerate from the existing transactions in the graph
+                // This is not a great heuristic since it doesn't focus on transactions the user has
+                // sent recently.
+                let long_term_feerate_guess = {
+                    let feerates = self
+                        .tx_graph
+                        .graph()
+                        .full_txs()
+                        .filter_map(|tx| {
+                            Some(
+                                self.tx_graph.graph().calculate_fee(&tx).ok()?.to_sat() as f32
+                                    / tx.weight().to_wu() as f32,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+
+                    let mut average = feerates.iter().sum::<f32>() / feerates.len() as f32;
+
+                    if !average.is_normal() {
+                        average = 10.0;
+                    }
+                    FeeRate::from_sat_per_vb(average)
+                };
+
+                let change_policy = ChangePolicy::min_value_and_waste(
+                    DrainWeights::TR_KEYSPEND,
+                    TR_DUST_RELAY_MIN_VALUE,
+                    feerate,
+                    long_term_feerate_guess,
+                );
+
+                let mut cs = CoinSelector::new(&candidates);
+                for position in self.gap_stranded(master_appkey, &keychain_indices) {
+                    // A coin below its spend cost is the same coin `calculate_avaliable_value`
+                    // leaves out of the spendable figure, so forcing it would both destroy value
+                    // and set a target the selection can no longer fund.
+                    if candidates[position].effective_value(feerate) > 0.0 {
+                        cs.select(position);
+                    }
+                }
+                let cs = coin_select::select_coins(
+                    cs,
+                    target,
+                    change_policy,
+                    long_term_feerate_guess,
+                    max_inputs,
+                )?;
+                let change_value = cs.drain_value(target, change_policy);
+                (cs, change_value)
+            }
         };
-
-        let drain_weights = DrainWeights::TR_KEYSPEND;
-        let change_policy = ChangePolicy::min_value_and_waste(
-            drain_weights,
-            TR_DUST_RELAY_MIN_VALUE,
-            target.fee.rate,
-            long_term_feerate_guess,
-        );
-
-        let mut cs = CoinSelector::new(&candidates);
-        for position in self.gap_stranded(master_appkey, &keychain_indices) {
-            // A coin below its spend cost is the same coin `calculate_avaliable_value` leaves
-            // out of the spendable figure, so forcing it would both destroy value and set a
-            // target the selection can no longer fund.
-            if candidates[position].effective_value(target.fee.rate) > 0.0 {
-                cs.select(position);
-            }
-        }
-        let metric = metrics::LowestFee {
-            target,
-            long_term_feerate: long_term_feerate_guess,
-            change_policy,
-        };
-
-        match cs.run_bnb(metric, 500_000) {
-            Err(_) => {
-                event!(Level::ERROR, "unable to find a selection with lowest fee");
-                cs.select_until_target_met(target)?;
-            }
-            Ok(score) => {
-                event!(Level::INFO, "coin selection succeeded with score: {score}");
-            }
-        }
 
         let selected = cs
             .selected_indices()
@@ -276,7 +412,6 @@ impl CoordSuperWallet {
             .collect();
 
         let recipient_value: u64 = target_outputs.iter().map(|txo| txo.value.to_sat()).sum();
-        let change_value = cs.drain_value(target, change_policy);
         // Not saturating: a selection that does not cover its own outputs is a bug in the
         // selection, and clamping the fee to zero would hide it behind a plausible number.
         let fee = cs
@@ -295,8 +430,8 @@ impl CoordSuperWallet {
     /// "Used" is the indexer's is_used semantics — some txout was indexed there, spent or not —
     /// because spent history feeds a restore's crawl just the same.
     ///
-    /// Send max is deliberately not special-cased: its target is every effective coin, so a
-    /// stranded coin worth spending is already in the selection and forcing it changes nothing.
+    /// Only a send without a drain consults this: a drain (send max) already spends every coin
+    /// worth spending, stranded or not, up to the cap.
     fn gap_stranded(&self, master_appkey: MasterAppkey, coins: &[(KeychainId, u32)]) -> Vec<usize> {
         let mut used: BTreeMap<KeychainId, BTreeSet<u32>> = BTreeMap::new();
         for ((keychain, index), _) in self
@@ -325,57 +460,6 @@ impl CoordSuperWallet {
             .map(|(position, _)| position)
             .collect()
     }
-    /// The coins a `RISKY_GAP`-window restore could not discover and that are worth rescuing at
-    /// `feerate` — the input set the nudge's remedy consolidates.
-    ///
-    /// Filtered at the rate the user picked, not at whatever rate made the nudge appear: the
-    /// threshold for mentioning a coin and the price of moving it are different questions, and only
-    /// this one spends money.
-    pub fn gap_stranded_outpoints(
-        &mut self,
-        master_appkey: MasterAppkey,
-        feerate: f32,
-    ) -> Vec<OutPoint> {
-        self.stranded_rescuable(master_appkey, feerate)
-            .into_iter()
-            .map(|(_, outpoint, _)| outpoint)
-            .collect()
-    }
-
-    /// The coins a whole-wallet consolidation spends: every one the wallet holds that is worth more
-    /// than it costs to move at `feerate`.
-    ///
-    /// A coin below its own spend cost is left where it is, because moving it destroys value —
-    /// 300 sats carried against roughly 575 of input cost at 10 sat/vB — and forfeits spending it
-    /// later at a rate where it does pay. That is the same coin [`Self::plan_send`] declines to
-    /// force and [`Self::calculate_avaliable_value`] leaves out of the spendable figure, so
-    /// including it here would spend value the wallet does not count as spendable.
-    ///
-    /// Filtered at the rate the user picked rather than a nominal one: a manual consolidation runs
-    /// behind the ordinary feerate picker, so the caller holds the real rate when it composes the
-    /// set, and coins enter and leave it as that rate moves.
-    pub fn all_unspent_outpoints(
-        &mut self,
-        master_appkey: MasterAppkey,
-        feerate: f32,
-    ) -> Vec<OutPoint> {
-        let rate = FeeRate::from_sat_per_vb(feerate);
-        self.all_unspent(master_appkey)
-            .into_iter()
-            .filter(|&(_, _, value)| {
-                Candidate {
-                    input_count: 1,
-                    value,
-                    weight: TR_KEYSPEND_TXIN_WEIGHT,
-                    is_segwit: true,
-                }
-                .effective_value(rate)
-                    > 0.0
-            })
-            .map(|(_, outpoint, _)| outpoint)
-            .collect()
-    }
-
     /// How many coins the wallet holds — what the "Consolidate (n)" menu action shows and gates on
     /// (one coin into one coin is a pure fee burn). A plain count: which of them a consolidation
     /// actually spends depends on the rate the user has not picked yet.
@@ -383,15 +467,9 @@ impl CoordSuperWallet {
         self.all_unspent(master_appkey).len()
     }
 
-    /// Resolve outpoints the caller named into the identities a plan pins: derivation path and
-    /// the value each carries right now. Every one must still be an unspent coin of this key —
-    /// a caller planning against a coin the wallet does not hold is working from a stale list,
-    /// and saying which coin is what lets it recover.
-    ///
-    /// A set, not a list: a coin can be spent once, and a repeat would otherwise be priced and
-    /// counted twice while producing a transaction that spends the same prevout twice. Nothing
-    /// downstream catches that — the doubled value balances against a change output sized to it,
-    /// so the plan's own accounting check passes.
+    /// Resolve a plan's outpoints into the identities it pins: derivation path and the value each
+    /// carries right now. Every one must still be an unspent coin of this key, since a plan can
+    /// outlive a sync that spends one of its coins.
     fn owned_unspent(
         &mut self,
         master_appkey: MasterAppkey,
@@ -402,15 +480,9 @@ impl CoordSuperWallet {
             .into_iter()
             .map(|(path, outpoint, value)| (outpoint, (path, value)))
             .collect();
-        let mut named = BTreeSet::new();
         outpoints
             .into_iter()
             .map(|outpoint| {
-                if !named.insert(outpoint) {
-                    return Err(anyhow!(
-                        "{outpoint} was named twice, and a coin spends once"
-                    ));
-                }
                 let &(path, value) = held
                     .get(&outpoint)
                     .ok_or_else(|| anyhow!("{outpoint} is not an unspent coin of this wallet"))?;
@@ -448,19 +520,12 @@ impl CoordSuperWallet {
             .collect()
     }
 
-    /// The coins the consolidation nudge counts and [`Self::plan_consolidate`] spends — one
-    /// source, so the remedy always clears the nudge. A coin qualifies when it is unspent, a
-    /// [`RISKY_GAP`]-window restore cannot reach its index, and it is worth more than its own
-    /// spend cost at `feerate`: rescuing anything below that eats the coin.
-    ///
-    /// The rate is the caller's, and the two callers mean different things by it. Deciding whether
-    /// to raise the nudge at all is a question about a hypothetical rate, since no rate has been
-    /// picked yet; deciding what a rescue spends is a question about the rate the user chose. Only
-    /// the second determines what leaves the wallet.
-    fn stranded_rescuable(
+    /// The coins a [`RISKY_GAP`]-window restore cannot reach, found the way
+    /// [`Self::gap_stranded`] finds them: what the nudge counts and the rescue moves, from one
+    /// source, so the remedy always clears the nudge of every coin it is worth moving.
+    fn gap_stranded_coins(
         &mut self,
         master_appkey: MasterAppkey,
-        feerate: f32,
     ) -> Vec<(BitcoinBip32Path, OutPoint, u64)> {
         self.lazily_initialize_key(master_appkey);
         let (keychain_indices, utxos): (Vec<(KeychainId, u32)>, Vec<bdk_chain::FullTxOut<_>>) =
@@ -477,25 +542,16 @@ impl CoordSuperWallet {
                 .unzip();
         self.gap_stranded(master_appkey, &keychain_indices)
             .into_iter()
-            .filter_map(|position| {
-                let candidate = Candidate {
-                    input_count: 1,
-                    value: utxos[position].txout.value.to_sat(),
-                    weight: TR_KEYSPEND_TXIN_WEIGHT,
-                    is_segwit: true,
-                };
-                (candidate.effective_value(FeeRate::from_sat_per_vb(feerate)) > 0.0).then(|| {
-                    let ((_, account_keychain), index) = keychain_indices[position];
-                    (
-                        BitcoinBip32Path {
-                            account_keychain,
-                            index: NormalIndex::new(index)
-                                .expect("bdk never derives a hardened index"),
-                        },
-                        utxos[position].outpoint,
-                        candidate.value,
-                    )
-                })
+            .map(|position| {
+                let ((_, account_keychain), index) = keychain_indices[position];
+                (
+                    BitcoinBip32Path {
+                        account_keychain,
+                        index: NormalIndex::new(index).expect("bdk never derives a hardened index"),
+                    },
+                    utxos[position].outpoint,
+                    utxos[position].txout.value.to_sat(),
+                )
             })
             .collect()
     }
@@ -506,51 +562,103 @@ impl CoordSuperWallet {
     ///
     /// `feerate` here is a high-water mark rather than a price: nothing is being spent, and the
     /// caller is asking whether a coin's rescue would be worth paying for at an ordinary rate. It
-    /// does not constrain what [`Self::gap_stranded_outpoints`] later returns, which answers the
+    /// does not constrain what [`Self::plan_consolidate_stranded`] later moves, which answers the
     /// same question at the rate the user actually picked.
     pub fn gap_stranded_value(&mut self, master_appkey: MasterAppkey, feerate: f32) -> (u64, u64) {
-        self.stranded_rescuable(master_appkey, feerate)
+        let rate = FeeRate::from_sat_per_vb(feerate);
+        self.gap_stranded_coins(master_appkey)
             .iter()
+            .filter(|&&(_, _, value)| worth_moving(value, rate))
             .fold((0, 0), |(count, sats), (_, _, value)| {
                 (count + 1, sats + value)
             })
     }
 
-    /// Plan a consolidation: every coin the nudge counts goes in, and ONE output — change,
-    /// allocated by [`Self::commit_send`] like any other — comes back. There is no recipient
-    /// and no coin selection; the input set is the caller's, which is the point. A coin
-    /// effective-negative at `feerate` is still included: the caller asked for this coin, and
-    /// second-guessing it would leave behind exactly the coin it wanted moved. Refuses when the
-    /// coins cannot pay the fee and still leave a usable output.
+    /// Plan merging every coin worth moving at `feerate` into one change output.
     ///
-    /// Which coins to pass is the caller's question, and the answer the nudge uses is
-    /// [`Self::gap_stranded_outpoints`].
-    pub fn plan_consolidate(
+    /// Refuses when that would be one coin into one coin, which only pays a fee.
+    pub fn plan_consolidate_wallet(
         &mut self,
         master_appkey: MasterAppkey,
-        outpoints: impl IntoIterator<Item = OutPoint>,
         feerate: f32,
+        max_inputs: Option<usize>,
     ) -> Result<SendPlan> {
-        let coins = self.owned_unspent(master_appkey, outpoints)?;
-        if coins.is_empty() {
-            return Err(anyhow!("there are no coins to consolidate"));
+        let coins = self.all_unspent(master_appkey);
+        self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 2)
+    }
+
+    /// Plan moving every stranded coin worth moving at `feerate` to a change address a restore
+    /// can reach. A single coin is enough, since moving it is the point.
+    pub fn plan_consolidate_stranded(
+        &mut self,
+        master_appkey: MasterAppkey,
+        feerate: f32,
+        max_inputs: Option<usize>,
+    ) -> Result<SendPlan> {
+        let coins = self.gap_stranded_coins(master_appkey);
+        self.plan_consolidation(master_appkey, coins, feerate, max_inputs, 1)
+    }
+
+    /// Every one of `coins` worth more than it costs to spend at `feerate` goes in, the largest
+    /// `max_inputs` of them with a cap, and one change output, allocated by
+    /// [`Self::commit_send`] like any other, comes back. There is no recipient.
+    ///
+    /// A coin below its own spend cost is left where it is, because moving it destroys value and
+    /// forfeits spending it later at a rate where it does pay. That is the same coin
+    /// [`Self::plan_send`] declines to force and [`Self::calculate_avaliable_value`] leaves out of
+    /// the spendable figure.
+    fn plan_consolidation(
+        &mut self,
+        master_appkey: MasterAppkey,
+        coins: Vec<(BitcoinBip32Path, OutPoint, u64)>,
+        feerate: f32,
+        max_inputs: Option<usize>,
+        min_inputs: usize,
+    ) -> Result<SendPlan> {
+        let rate = FeeRate::from_sat_per_vb(feerate);
+        let min_inputs = min_inputs.max(1);
+        let held = coins.len();
+        // Refusals no feerate lifts come first, so none is reported as the feerate's.
+        if held < min_inputs {
+            return Err(ConsolidateError::TooFewCoins { held }.into());
+        }
+        match max_inputs {
+            Some(0) => return Err(SelectCoinsError::InputLimitExceeded { max_inputs: 0 }.into()),
+            Some(max_inputs) if max_inputs < min_inputs => {
+                return Err(ConsolidateError::InputLimitTooLow { max_inputs }.into())
+            }
+            _ => {}
+        }
+        let coins = coins
+            .into_iter()
+            .filter(|&(_, _, value)| worth_moving(value, rate))
+            .collect::<Vec<_>>();
+        if coins.len() < min_inputs {
+            return Err(ConsolidateError::TooFewWorthMoving {
+                held,
+                worth_moving: coins.len(),
+                input_cost: input_candidate(0).implied_fee(rate).ceil() as u64,
+                feerate,
+            }
+            .into());
         }
 
         let candidates = coins
             .iter()
-            .map(|&(_, _, value)| Candidate {
-                input_count: 1,
-                value,
-                weight: TR_KEYSPEND_TXIN_WEIGHT,
-                is_segwit: true,
-            })
+            .map(|&(_, _, value)| input_candidate(value))
             .collect::<Vec<_>>();
-        let mut cs = CoinSelector::new(&candidates);
-        for position in 0..candidates.len() {
-            cs.select(position);
+        let mut cs = coin_select::largest_first(&candidates);
+        match max_inputs {
+            Some(max_inputs) => {
+                for _ in 0..max_inputs {
+                    cs.select_next();
+                }
+            }
+            None => cs.select_all(),
         }
+        let coins = cs.apply_selection(&coins).cloned().collect::<Vec<_>>();
         let target = Target {
-            fee: TargetFee::from_feerate(FeeRate::from_sat_per_vb(feerate)),
+            fee: TargetFee::from_feerate(rate),
             outputs: TargetOutputs::fund_outputs([]),
         };
         let fee = cs.implied_fee(target, DrainWeights::TR_KEYSPEND);
@@ -558,12 +666,10 @@ impl CoordSuperWallet {
         let change_value = sum
             .checked_sub(fee)
             .filter(|value| *value >= TR_DUST_RELAY_MIN_VALUE)
-            .ok_or_else(|| {
-                anyhow!(
-                    "the {} coin(s) hold {sum} sats — not enough to pay the {fee} sat \
-                     fee and leave a usable output",
-                    coins.len()
-                )
+            .ok_or(ConsolidateError::CannotPayFee {
+                coins: coins.len(),
+                sum,
+                fee,
             })?;
 
         SendPlan::new(master_appkey, coins, vec![], Some(change_value), fee)
@@ -682,7 +788,7 @@ pub(crate) mod test {
         bitcoin::{hashes::Hash, BlockHash, TxIn},
         BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate,
     };
-    use bdk_coin_select::Drain;
+    use bdk_coin_select::{CoinSelector, Drain};
     use frostsnap_core::schnorr_fun::fun::Point;
     use frostsnap_core::tweak::NormalIndex;
     use std::str::FromStr;
@@ -882,28 +988,25 @@ pub(crate) mod test {
         }
 
         fn plan_all(&mut self, feerate: f32) -> Result<SendPlan> {
-            let outpoints = self
-                .wallet
-                .all_unspent_outpoints(self.master_appkey, feerate);
             self.wallet
-                .plan_consolidate(self.master_appkey, outpoints, feerate)
+                .plan_consolidate_wallet(self.master_appkey, feerate, None)
         }
 
-        /// The input set the nudge's remedy consolidates, composed the way its call site does.
         fn plan_stranded(&mut self, feerate: f32) -> Result<SendPlan> {
-            let outpoints = self
-                .wallet
-                .gap_stranded_outpoints(self.master_appkey, feerate);
             self.wallet
-                .plan_consolidate(self.master_appkey, outpoints, feerate)
+                .plan_consolidate_stranded(self.master_appkey, feerate, None)
         }
 
         fn plan(&mut self, sats: u64) -> SendPlan {
             self.wallet
                 .plan_send(
                     self.master_appkey,
-                    [(self.recipient.clone(), Some(sats))],
+                    SendRequest {
+                        recipients: vec![(self.recipient.clone(), sats)],
+                        drain: None,
+                    },
                     1.0,
+                    None,
                 )
                 .unwrap()
         }
@@ -958,7 +1061,15 @@ pub(crate) mod test {
         // Spendability, not the frontier: the funding coin is spent, so a plan that balances at all
         // is paying from change the narrower window could not see.
         let plan = wider
-            .plan_send(f.master_appkey, [(f.recipient.clone(), Some(20_000))], 1.0)
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![(f.recipient.clone(), 20_000)],
+                    drain: None,
+                },
+                1.0,
+                None,
+            )
             .unwrap();
         assert_eq!(plan.input_count(), 1);
         assert_eq!(
@@ -1268,26 +1379,256 @@ pub(crate) mod test {
         );
     }
 
-    /// What an outpoint argument opened up that a wallet-chosen input set could not: naming a coin
-    /// twice. Nothing downstream catches it — the doubled value is matched by a change output
-    /// sized to it, so the plan balances — and committing would spend one prevout twice.
-    #[test]
-    fn a_coin_named_twice_is_refused() {
-        let mut f = Fixture::new();
-        let coin = f.fund(0, 1_000_000, 100);
-        let other = f.fund(1, 1_000_000, 101);
+    fn refusal(err: &anyhow::Error) -> ConsolidateError {
+        *err.downcast_ref::<ConsolidateError>()
+            .expect("the planner refuses with a ConsolidateError")
+    }
 
-        let err = f
-            .wallet
-            .plan_consolidate(f.master_appkey, [coin, coin], 10.0)
-            .expect_err("a coin spends once");
-        assert!(err.to_string().contains("named twice"), "got: {err}");
+    #[test]
+    fn capped_consolidation_moves_the_largest_coins() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let large = f.fund(1, 3_000_000, 101);
+        let medium = f.fund(2, 2_000_000, 102);
 
         let plan = f
             .wallet
-            .plan_consolidate(f.master_appkey, [coin, other], 10.0)
-            .expect("two distinct coins are fine");
-        assert_eq!(plan.input_total(), 2_000_000);
+            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(2))
+            .unwrap();
+        assert_eq!(
+            plan.selected_outpoints().collect::<BTreeSet<_>>(),
+            BTreeSet::from([large, medium])
+        );
+
+        let err = f
+            .wallet
+            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(0))
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<SelectCoinsError>(),
+            Some(&SelectCoinsError::InputLimitExceeded { max_inputs: 0 })
+        );
+    }
+
+    /// The user report: More showed "Consolidate (2)" and the sheet, at 3900 sat/vB, failed with
+    /// "there are no coins to consolidate". Both coins cost more to spend than they hold at that
+    /// rate, and the error has to say so.
+    #[test]
+    fn consolidating_coins_not_worth_moving_says_why() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        f.fund(1, 100_000, 101);
+        assert_eq!(f.wallet.utxo_count(f.master_appkey), 2);
+
+        let err = f.plan_all(3900.0).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConsolidateError>(),
+            Some(&ConsolidateError::TooFewWorthMoving {
+                held: 2,
+                worth_moving: 0,
+                input_cost: 224_250,
+                feerate: 3900.0,
+            })
+        );
+        assert_eq!(
+            err.to_string(),
+            "None of the 2 coins is worth more than the ~224,250 sat it costs to spend at 3900 \
+             sat/vB. Pick a lower feerate."
+        );
+        assert!(refusal(&err).rate_dependent());
+    }
+
+    /// Merging one coin into one coin only pays a fee, whether the feerate or the devices' nonces
+    /// leave it the only one.
+    #[test]
+    fn a_whole_wallet_consolidation_of_one_coin_is_refused() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        f.fund(1, 1_000_000, 101);
+
+        let err = f.plan_all(2000.0).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConsolidateError>(),
+            Some(&ConsolidateError::TooFewWorthMoving {
+                held: 2,
+                worth_moving: 1,
+                input_cost: 115_000,
+                feerate: 2000.0,
+            })
+        );
+        assert!(err.to_string().contains("only pays a fee"), "got: {err}");
+        assert!(refusal(&err).rate_dependent());
+
+        let err = f
+            .wallet
+            .plan_consolidate_wallet(f.master_appkey, 10.0, Some(1))
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<ConsolidateError>(),
+            Some(&ConsolidateError::InputLimitTooLow { max_inputs: 1 })
+        );
+        assert!(!refusal(&err).rate_dependent());
+    }
+
+    /// At 3900 sat/vB neither coin is worth moving, but the cap already rules the merge out, and a
+    /// lower feerate would not change that.
+    #[test]
+    fn a_cap_below_the_merge_is_not_blamed_on_the_feerate() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        f.fund(1, 100_000, 101);
+
+        let err = f
+            .wallet
+            .plan_consolidate_wallet(f.master_appkey, 3900.0, Some(1))
+            .unwrap_err();
+        assert_eq!(
+            refusal(&err),
+            ConsolidateError::InputLimitTooLow { max_inputs: 1 }
+        );
+        assert!(!refusal(&err).rate_dependent());
+    }
+
+    /// A lower feerate makes the coin worth moving either way. That is all a rescue needs, while
+    /// a merge is still one coin short.
+    #[test]
+    fn one_coin_not_worth_moving_is_the_feerates_doing_only_for_a_rescue() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let err = f.plan_all(3900.0).unwrap_err();
+        assert_eq!(refusal(&err), ConsolidateError::TooFewCoins { held: 1 });
+        assert!(!refusal(&err).rate_dependent());
+        assert_eq!(
+            err.to_string(),
+            "There is only one coin, and merging one coin only pays a fee."
+        );
+
+        let mut f = Fixture::new();
+        f.fund(30, 100_000, 100);
+        let err = f.plan_stranded(3900.0).unwrap_err();
+        assert_eq!(
+            refusal(&err),
+            ConsolidateError::TooFewWorthMoving {
+                held: 1,
+                worth_moving: 0,
+                input_cost: 224_250,
+                feerate: 3900.0,
+            }
+        );
+        assert!(refusal(&err).rate_dependent());
+        assert!(
+            err.to_string().ends_with("Pick a lower feerate."),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn an_amount_the_balance_covers_but_the_cap_does_not_is_an_input_limit_error() {
+        let mut f = Fixture::new();
+        for i in 0..3 {
+            f.fund(i, 100_000, 100 + i);
+        }
+
+        for send_to in [
+            SendRequest {
+                recipients: vec![(f.recipient.clone(), 250_000)],
+                drain: None,
+            },
+            SendRequest {
+                recipients: vec![],
+                drain: Some(f.recipient.clone()),
+            },
+        ] {
+            let err = f
+                .wallet
+                .plan_send(f.master_appkey, send_to.clone(), 1.0, Some(0))
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<SelectCoinsError>(),
+                Some(&SelectCoinsError::InputLimitExceeded { max_inputs: 0 }),
+                "{send_to:?}"
+            );
+        }
+
+        let err = f
+            .wallet
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![(f.recipient.clone(), 250_000)],
+                    drain: None,
+                },
+                1.0,
+                Some(2),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<SelectCoinsError>(),
+            Some(&SelectCoinsError::InputLimitExceeded { max_inputs: 2 })
+        );
+
+        let err = f
+            .wallet
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![(f.recipient.clone(), 400_000)],
+                    drain: None,
+                },
+                1.0,
+                Some(2),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<SelectCoinsError>(),
+                Some(SelectCoinsError::InsufficientFunds(_))
+            ),
+            "{err}"
+        );
+    }
+
+    /// Stranded coins are forced into every send, but a transaction the devices can't sign
+    /// rescues nothing.
+    #[test]
+    fn forced_stranded_coins_give_way_to_the_input_cap() {
+        let mut f = Fixture::new();
+        f.fund(0, 1_000_000, 100);
+        f.fund(50, 20_000, 101);
+        f.fund(51, 20_000, 102);
+
+        let uncapped = f
+            .wallet
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![(f.recipient.clone(), 100_000)],
+                    drain: None,
+                },
+                1.0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            uncapped.input_count(),
+            3,
+            "the stranded coins are forced in"
+        );
+
+        let capped = f
+            .wallet
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![(f.recipient.clone(), 100_000)],
+                    drain: None,
+                },
+                1.0,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(capped.input_count(), 1);
+        assert_eq!(capped.input_total(), 1_000_000);
     }
 
     /// The first of two refusals: the coins cannot cover the fee at all.
@@ -1441,25 +1782,26 @@ pub(crate) mod test {
         );
     }
 
-    /// The planner prices the set it is given and forms no opinion about it. Moving one coin into
-    /// one coin is a pure fee burn for a coin already within reach and the entire point for one a
-    /// restore would miss — a difference only the caller knows it is making, and both callers gate
-    /// on it themselves: the menu hides the action below two coins, and the banner appears only
-    /// when something is stranded.
+    /// Moving one coin into one coin is a pure fee burn for a coin already within reach and the
+    /// entire point for one a restore would miss.
     #[test]
-    fn a_single_coin_is_planned_because_the_caller_asked_for_it() {
+    fn a_lone_coin_is_moved_only_when_it_is_stranded() {
         let mut f = Fixture::new();
-        f.fund(0, 500_000, 100); // reachable: pointless to move, and planned anyway
-        assert_eq!(f.wallet.utxo_count(f.master_appkey), 1);
-        let plan = f.plan_all(10.0).expect("the planner does what it is told");
-        assert_eq!(plan.input_count(), 1);
+        f.fund(0, 500_000, 100);
+        let err = f.plan_all(10.0).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "There is only one coin, and merging one coin only pays a fee."
+        );
+        assert_eq!(refusal(&err), ConsolidateError::TooFewCoins { held: 1 });
+        assert!(!refusal(&err).rate_dependent());
 
         let mut f = Fixture::new();
-        f.fund(30, 500_000, 100); // past RISKY_GAP, so a restore would miss it
-        f.plan_all(10.0)
-            .expect("and the same for the coin where moving it is the point");
-        f.plan_stranded(10.0)
-            .expect("both paths plan the same lone coin");
+        f.fund(30, 500_000, 100);
+        let plan = f
+            .plan_stranded(10.0)
+            .expect("past RISKY_GAP a restore would miss it, so moving it is the point");
+        assert_eq!(plan.input_count(), 1);
     }
 
     /// The shortfall guard is scope-independent, and says so without calling reachable coins
@@ -1479,6 +1821,7 @@ pub(crate) mod test {
             !err.to_string().contains("stranded"),
             "reachable coins must not be described as stranded: {err}"
         );
+        assert!(refusal(&err).rate_dependent());
     }
 
     /// Rescue must not cost the user their send. A coin worth less than it costs to spend is
@@ -1492,11 +1835,16 @@ pub(crate) mod test {
 
         let available =
             f.wallet
-                .calculate_avaliable_value(f.master_appkey, [f.recipient.clone()], 10.0, true);
-        let plan = match f
-            .wallet
-            .plan_send(f.master_appkey, [(f.recipient.clone(), None)], 10.0)
-        {
+                .calculate_avaliable_value(f.master_appkey, [f.recipient.clone()], 10.0, None);
+        let plan = match f.wallet.plan_send(
+            f.master_appkey,
+            SendRequest {
+                recipients: vec![],
+                drain: Some(f.recipient.clone()),
+            },
+            10.0,
+            None,
+        ) {
             Ok(plan) => plan,
             Err(e) => panic!("wallet advertises {available} spendable but send max fails: {e}"),
         };
@@ -1513,12 +1861,86 @@ pub(crate) mod test {
 
         let plan = f
             .wallet
-            .plan_send(f.master_appkey, [(f.recipient.clone(), None)], 1.0)
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![],
+                    drain: Some(f.recipient.clone()),
+                },
+                1.0,
+                None,
+            )
             .unwrap();
         assert_eq!(plan.change_value, None);
 
         f.wallet.commit_send(&plan, []).unwrap();
         assert_eq!(f.last_revealed_internal(), None);
+    }
+
+    /// The app shows the available figure as Send Max's amount, so the plan must pay exactly it,
+    /// capped or not.
+    #[test]
+    fn send_max_pays_exactly_what_is_available() {
+        let mut f = Fixture::new();
+        for (i, value) in [500_000, 20_000, 7_000, 300].into_iter().enumerate() {
+            f.fund(i as u32, value, 100 + i as u32);
+        }
+
+        for max_inputs in [None, Some(2)] {
+            let available = f.wallet.calculate_avaliable_value(
+                f.master_appkey,
+                [f.recipient.clone()],
+                10.0,
+                max_inputs,
+            );
+            let plan = f
+                .wallet
+                .plan_send(
+                    f.master_appkey,
+                    SendRequest {
+                        recipients: vec![],
+                        drain: Some(f.recipient.clone()),
+                    },
+                    10.0,
+                    max_inputs,
+                )
+                .unwrap();
+            assert_eq!(
+                plan.recipient_value(0),
+                Some(available as u64),
+                "{max_inputs:?}"
+            );
+        }
+    }
+
+    /// A drain beside fixed recipients takes what they leave, with no change of its own.
+    #[test]
+    fn a_drain_takes_what_the_fixed_recipients_leave() {
+        let mut f = Fixture::new();
+        f.fund(0, 500_000, 100);
+        f.fund(1, 20_000, 101);
+
+        let available = f.wallet.calculate_avaliable_value(
+            f.master_appkey,
+            [f.recipient.clone(), f.recipient.clone()],
+            10.0,
+            None,
+        );
+        let plan = f
+            .wallet
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![(f.recipient.clone(), 100_000)],
+                    drain: Some(f.recipient.clone()),
+                },
+                10.0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(plan.change_value, None);
+        assert_eq!(plan.recipient_value(0), Some(100_000));
+        assert_eq!(plan.recipient_value(1), Some(available as u64 - 100_000));
     }
 
     /// A send-max plan's amount is fixed when the plan is. A deposit landing while the user picks
@@ -1531,7 +1953,15 @@ pub(crate) mod test {
 
         let plan = f
             .wallet
-            .plan_send(f.master_appkey, [(f.recipient.clone(), None)], 1.0)
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![],
+                    drain: Some(f.recipient.clone()),
+                },
+                1.0,
+                None,
+            )
             .unwrap();
         let planned = plan.recipient_value(0).expect("the one recipient");
 
@@ -1632,7 +2062,7 @@ pub(crate) mod test {
                 .unwrap();
 
             assert!(
-                wallet.calculate_avaliable_value(master_appkey, [recipient.clone()], 1.0, true) > 0,
+                wallet.calculate_avaliable_value(master_appkey, [recipient.clone()], 1.0, None) > 0,
                 "the coin is spendable in the session that discovered it"
             );
         }
@@ -1647,7 +2077,7 @@ pub(crate) mod test {
             Some(far),
             "the frontier the sync established must be on disk"
         );
-        let available = wallet.calculate_avaliable_value(master_appkey, [recipient], 1.0, true);
+        let available = wallet.calculate_avaliable_value(master_appkey, [recipient], 1.0, None);
         assert!(
             available > 0,
             "balance and send max must agree across a restart; send max saw {available}"
@@ -1770,7 +2200,15 @@ pub(crate) mod test {
 
         let plan = f
             .wallet
-            .plan_send(f.master_appkey, [(own_address, Some(500_000))], 1.0)
+            .plan_send(
+                f.master_appkey,
+                SendRequest {
+                    recipients: vec![(own_address, 500_000)],
+                    drain: None,
+                },
+                1.0,
+                None,
+            )
             .unwrap();
         let template = f.wallet.commit_send(&plan, []).unwrap();
         let prompt = template.as_seen_by(f.master_appkey).user_prompt(NETWORK);
