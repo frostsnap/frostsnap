@@ -533,18 +533,53 @@ impl NostrSettings {
 
     /// Generate a fresh private `Generated` identity (Advanced Settings / explicit reset).
     pub fn generate_new_identity(&mut self, key: SymmetricKey, name: String) -> Result<()> {
+        self.store_generated_identity(key, Nsec::generate(), name)?;
+        tracing::info!("generated new remote coordination identity");
+        Ok(())
+    }
+
+    /// Restores a backed-up private key as a `Generated` identity under `name`. Nothing is
+    /// asked of relays, so the key stays as private as the backup.
+    pub fn restore_generated_identity(
+        &mut self,
+        key: SymmetricKey,
+        nsec: String,
+        name: String,
+    ) -> Result<()> {
+        self.store_generated_identity(key, Nsec::parse(nsec)?, name)?;
+        tracing::info!("restored a backed-up remote coordination identity");
+        Ok(())
+    }
+
+    fn store_generated_identity(
+        &mut self,
+        key: SymmetricKey,
+        nsec: Nsec,
+        name: String,
+    ) -> Result<()> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("display name must not be empty"));
         }
         let identity = NostrIdentity::Generated {
-            nsec: Nsec::generate(),
+            nsec,
             name: trimmed.to_string(),
             created_at: now_secs(),
         };
-        self.store_identity(&identity, key)?;
-        tracing::info!("generated new remote coordination identity");
-        Ok(())
+        self.store_identity(&identity, key)
+    }
+
+    /// The secret key as an `nsec`, for the user to back up. A sealed identity opens with `key`
+    /// every time, even when it's already open in memory. The app shows the result only after
+    /// the user confirms a warning, and nothing logs it.
+    pub fn backup_nsec(&mut self, key: SymmetricKey) -> Result<String> {
+        let identity = match &self.settings.identity {
+            StoredIdentity::Sealed(sealed) => sealed.open(key)?,
+            _ => self
+                .unlock(key)?
+                .ok_or_else(|| anyhow!("There's no coordination key to back up."))?,
+        };
+        Ok(identity_nsec(&identity).0)
     }
 
     /// Advanced Settings: import an existing `nsec` with optional cached profile.
@@ -2196,6 +2231,60 @@ mod tests {
             identity_row(&db, "identity_v1").as_deref(),
             Some("not json")
         );
+    }
+
+    /// A new machine has an empty database and its own keyring key. The backed-up key restores
+    /// the same identity there, privately or as a public Nostr key.
+    #[test]
+    fn a_backed_up_key_restores_the_same_identity_on_another_device() {
+        let (mut old_device, _) = working_settings();
+        let original = old_device
+            .ensure_generated_identity(KEY, Some("Alice".into()))
+            .unwrap();
+        let backup = old_device.backup_nsec(KEY).unwrap();
+        assert!(backup.starts_with("nsec1"));
+
+        let (mut new_device, new_db) = working_settings();
+        new_device
+            .restore_generated_identity(OTHER_KEY, backup.clone(), "Alice".into())
+            .unwrap();
+        assert_eq!(
+            new_device.current(),
+            Some(identity_pubkey(&original).unwrap())
+        );
+        let mut relaunched = NostrSettings::new(new_db, settings_dir());
+        match relaunched
+            .ensure_generated_identity(OTHER_KEY, None)
+            .unwrap()
+        {
+            NostrIdentity::Generated { nsec, name, .. } => {
+                assert_eq!(nsec.0, backup);
+                assert_eq!(name, "Alice");
+            }
+            other => panic!("expected a Generated identity, got {other:?}"),
+        }
+
+        let (mut public_import, _) = working_settings();
+        public_import
+            .set_imported_identity(OTHER_KEY, backup, None)
+            .unwrap();
+        assert_eq!(
+            public_import.current(),
+            Some(identity_pubkey(&original).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_backup_needs_the_platform_key() {
+        let (mut settings, db) = working_settings();
+        assert!(settings.backup_nsec(KEY).is_err());
+
+        settings.ensure_generated_identity(KEY, None).unwrap();
+        // The identity is open in memory, but the backup still checks the key.
+        assert!(settings.backup_nsec(OTHER_KEY).is_err());
+        let mut relaunched = NostrSettings::new(db, settings_dir());
+        assert!(relaunched.backup_nsec(OTHER_KEY).is_err());
+        assert!(relaunched.backup_nsec(KEY).is_ok());
     }
 
     #[test]

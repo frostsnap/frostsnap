@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/keystore.dart';
@@ -62,6 +63,23 @@ abstract class SecureKeyProvider {
   /// a genuine platform failure. A wallet that was under the old key then reads
   /// as wrong-key and drives per-wallet recovery.
   static Future<SymmetricKey> getEncryptionKey() => instance.getOrCreateKey();
+}
+
+/// Copies a secret to the clipboard. Android 13 and later mark the copy sensitive, which keeps
+/// the secret out of the clipboard preview and keyboard suggestions.
+Future<void> copySecretToClipboard(String secret) async {
+  if (defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      await AndroidSecureKeyProvider._channel.invokeMethod(
+        'copySensitiveText',
+        {'text': secret},
+      );
+      return;
+    } catch (_) {
+      // A plain copy still lets the user save the secret.
+    }
+  }
+  await Clipboard.setData(ClipboardData(text: secret));
 }
 
 /// Android implementation using the native SecureKeyManager plugin

@@ -2,8 +2,13 @@ package com.frostsnap
 
 import android.app.Activity
 import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.PersistableBundle
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
@@ -56,6 +61,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
             "requiresAuthentication" -> requiresAuthentication(result)
             "clearKey" -> clearKey(result)
             "deleteKey" -> deleteKey(result)
+            "copySensitiveText" -> copySensitiveText(call, result)
             else -> result.notImplemented()
         }
     }
@@ -281,6 +287,26 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
 
     private fun clearKey(result: Result) {
         // No-op since we don't cache authentication
+        result.success(null)
+    }
+
+    // Android 13 and later hide a clip marked sensitive from the clipboard preview and from
+    // keyboard suggestions. Older versions get a plain copy.
+    private fun copySensitiveText(call: MethodCall, result: Result) {
+        val text = call.argument<String>("text")
+        val activity = activity
+        if (text == null || activity == null) {
+            result.error("COPY_FAILED", "No text or no activity to copy from", null)
+            return
+        }
+        val clip = ClipData.newPlainText("Frostsnap", text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(clip)
         result.success(null)
     }
 

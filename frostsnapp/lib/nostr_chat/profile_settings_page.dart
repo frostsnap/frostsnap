@@ -46,6 +46,18 @@ class _ProfileSettingsPageState extends State<ProfileSettingsPage> {
                   pubkey: pubkey,
                   onCreated: () => setState(() {}),
                 ),
+              if (_canBackUp(status)) ...[
+                const SizedBox(height: 16),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.key),
+                  title: const Text('Back up key'),
+                  subtitle: const Text(
+                    'Save your coordination key to restore it on a new device',
+                  ),
+                  onTap: () => showBackupKeyDialog(context),
+                ),
+              ],
               const SizedBox(height: 28),
               const Divider(),
               const SizedBox(height: 20),
@@ -61,6 +73,10 @@ class _ProfileSettingsPageState extends State<ProfileSettingsPage> {
     );
   }
 }
+
+/// Only a stored key that this device can open has anything to back up.
+bool _canBackUp(IdentityStatus status) =>
+    status == IdentityStatus.locked || status == IdentityStatus.unlocked;
 
 /// Edits to a stored identity that's still a plaintext row from before sealing need the
 /// identity unlocked first, which seals it. Returns false when the keyring refused.
@@ -556,6 +572,8 @@ class _NetworkTransportSectionState extends State<_NetworkTransportSection> {
   }
 }
 
+enum _ClearChoice { backUp, clear }
+
 class _AdvancedIdentitySection extends StatelessWidget {
   final VoidCallback onChanged;
   const _AdvancedIdentitySection({required this.onChanged});
@@ -592,9 +610,9 @@ class _AdvancedIdentitySection extends StatelessWidget {
         const SizedBox(height: 12),
         ListTile(
           contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.key),
-          title: const Text('Import existing nsec'),
-          subtitle: const Text('Use an existing Nostr key instead'),
+          leading: const Icon(Icons.download),
+          title: const Text('Import key'),
+          subtitle: const Text('Restore a backup or use an existing Nostr key'),
           onTap: () async {
             if (await showImportIdentityDialog(context)) onChanged();
           },
@@ -623,29 +641,46 @@ class _AdvancedIdentitySection extends StatelessWidget {
   }
 
   Future<void> _clearIdentity(BuildContext context) async {
-    final confirmed = await showDialog<bool>(
+    final canBackUp = _canBackUp(
+      NostrContext.of(context).nostrSettings.identityStatus(),
+    );
+    final choice = await showDialog<_ClearChoice>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Clear stored identity?'),
-        content: const Text(
-          'This removes your coordination key and deletes cached group '
-          'messages and member profiles from this device. A fresh private '
-          'identity is created the next time you join or create a shared '
-          'wallet.',
+        content: Text(
+          [
+            'This removes your coordination key and deletes cached group '
+                'messages and member profiles from this device.',
+            if (canBackUp)
+              "Back up the key first. Without a backup, you can't sign again "
+                  'for shared wallets that list this key.',
+            'A fresh private identity is created the next time you join or '
+                'create a shared wallet.',
+          ].join(' '),
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
+            onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('Cancel'),
           ),
+          if (canBackUp)
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(_ClearChoice.backUp),
+              child: const Text('Back up key'),
+            ),
           FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
+            onPressed: () => Navigator.of(ctx).pop(_ClearChoice.clear),
             child: const Text('Clear'),
           ),
         ],
       ),
     );
-    if (confirmed != true || !context.mounted) return;
+    if (choice == _ClearChoice.backUp && context.mounted) {
+      await showBackupKeyDialog(context);
+      return;
+    }
+    if (choice != _ClearChoice.clear || !context.mounted) return;
     try {
       await NostrContext.of(context).clearIdentity();
       if (!context.mounted) return;
