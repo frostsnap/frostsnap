@@ -1673,17 +1673,32 @@ mod test {
         ffi: &Arc<FfiCoordinator>,
         call: impl FnOnce(&FfiCoordinator) + Send + 'static,
     ) {
+        let started = Arc::new(std::sync::Barrier::new(2));
         let coordinator = ffi.coordinator.lock().unwrap();
         let handle = std::thread::spawn({
             let ffi = ffi.clone();
-            move || call(&ffi)
+            let started = started.clone();
+            move || {
+                started.wait();
+                call(&ffi);
+            }
         });
-        // Give `call` time to take whatever it takes before blocking on `coordinator`.
-        std::thread::sleep(Duration::from_millis(200));
-
-        let db_free = ffi.db.try_lock().is_ok();
-        let ui_stack_free = ffi.ui_stack.try_lock().is_ok();
-        let key_event_stream_free = ffi.key_event_stream.try_lock().is_ok();
+        // Synchronize deterministically on thread entry, then yield briefly so `call`
+        // reaches its first lock acquisition without sleeping 200ms per test case.
+        started.wait();
+        let mut db_free = true;
+        let mut ui_stack_free = true;
+        let mut key_event_stream_free = true;
+        for _ in 0..20 {
+            std::thread::yield_now();
+            db_free &= ffi.db.try_lock().is_ok();
+            ui_stack_free &= ffi.ui_stack.try_lock().is_ok();
+            key_event_stream_free &= ffi.key_event_stream.try_lock().is_ok();
+            if !db_free || !ui_stack_free || !key_event_stream_free {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
         drop(coordinator);
         // `call` may fail or panic once it gets `coordinator`: the ids are made up. Only the
         // locks it held while waiting matter here.
@@ -1828,6 +1843,29 @@ mod test {
                 Box::new(move |ffi| {
                     let coord = crate::api::coordinator::Coordinator(ffi.clone());
                     drop(coord.cancel_remote_sign_session(remote_id));
+                }),
+            ),
+            (
+                "sub_remote_sign_session",
+                Box::new(move |ffi| {
+                    use frostsnap_core::schnorr_fun::binonce::Nonce;
+                    use frostsnap_core::schnorr_fun::fun::Point;
+                    let coord = crate::api::coordinator::Coordinator(ffi.clone());
+                    let binonce = crate::frb_generated::RustAutoOpaque::new(
+                        frostsnap_core::coordinator::ParticipantBinonces {
+                            share_index: frostsnap_core::schnorr_fun::frost::ShareIndex::from(
+                                core::num::NonZeroU32::new(1).unwrap(),
+                            ),
+                            binonces: vec![Nonce([Point::generator(), Point::generator()])],
+                        },
+                    );
+                    drop(coord.sub_remote_sign_session(
+                        remote_id,
+                        vec![binonce],
+                        frostsnap_core::coordinator::signing::RemoteSignRandomness([8; 32]),
+                        vec![device_id],
+                        vec![],
+                    ));
                 }),
             ),
         ];

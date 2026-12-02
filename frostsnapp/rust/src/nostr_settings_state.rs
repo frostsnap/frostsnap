@@ -15,6 +15,11 @@ pub struct NostrSettingsState {
     pub relay_urls: Vec<String>,
     /// Optional SOCKS5 proxy (`host:port`, e.g. `127.0.0.1:9050` for Tor/Orbot).
     pub socks5_proxy: Option<String>,
+    /// Set when persisted relay or proxy rows failed validation on load; blocks
+    /// network connections fail-closed instead of silently falling back to clearnet.
+    pub config_error: Option<String>,
+    relay_urls_corrupt: bool,
+    socks5_proxy_corrupt: bool,
     pub access_structure_settings: HashMap<AccessStructureId, AccessStructureSettings>,
 }
 
@@ -24,6 +29,7 @@ impl std::fmt::Debug for NostrSettingsState {
             .field("has_identity", &self.identity.is_some())
             .field("relay_count", &self.relay_urls.len())
             .field("has_socks5_proxy", &self.socks5_proxy.is_some())
+            .field("has_config_error", &self.config_error.is_some())
             .field(
                 "access_structure_count",
                 &self.access_structure_settings.len(),
@@ -189,6 +195,29 @@ impl NostrSettingsState {
             .is_some_and(|s| s.coordination_ui_enabled)
     }
 
+    fn refresh_config_error(&mut self) {
+        self.config_error = match (self.relay_urls_corrupt, self.socks5_proxy_corrupt) {
+            (true, true) => Some(
+                "Saved relay URLs and SOCKS5 proxy settings are corrupted. Refusing to connect directly — repair or reset them in Settings -> Advanced -> Network & relay settings."
+                    .into(),
+            ),
+            (true, false) => Some(
+                "Saved relay URL settings are corrupted. Refusing to fall back to default relays — repair or reset them in Settings -> Advanced -> Network & relay settings."
+                    .into(),
+            ),
+            (false, true) => Some(
+                "Saved SOCKS5 proxy setting is corrupted. Refusing to connect directly without your proxy — repair or reset it in Settings -> Advanced -> Network & relay settings."
+                    .into(),
+            ),
+            (false, false) => None,
+        };
+    }
+
+    pub fn reset_network_settings(&mut self, mutations: &mut Vec<Mutation>) {
+        self.mutate(Mutation::SetRelayUrls { relay_urls: vec![] }, mutations);
+        self.mutate(Mutation::SetSocks5Proxy { socks5_proxy: None }, mutations);
+    }
+
     fn mutate(&mut self, mutation: Mutation, mutations: &mut Vec<Mutation>) {
         self.apply_mutation(mutation.clone());
         mutations.push(mutation);
@@ -201,9 +230,13 @@ impl NostrSettingsState {
             }
             Mutation::SetRelayUrls { relay_urls } => {
                 self.relay_urls = relay_urls;
+                self.relay_urls_corrupt = false;
+                self.refresh_config_error();
             }
             Mutation::SetSocks5Proxy { socks5_proxy } => {
                 self.socks5_proxy = socks5_proxy;
+                self.socks5_proxy_corrupt = false;
+                self.refresh_config_error();
             }
             Mutation::SetCoordinationUiEnabled {
                 access_structure_id,
@@ -290,8 +323,10 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
             {
                 Some(urls) => urls,
                 None => {
-                    tracing::warn!("stored nostr relay_urls row is invalid; clearing");
-                    tx.execute("DELETE FROM nostr_settings WHERE key = 'relay_urls'", [])?;
+                    tracing::error!(
+                        "stored nostr relay_urls row is invalid; refusing to fall back to defaults"
+                    );
+                    state.relay_urls_corrupt = true;
                     Vec::new()
                 }
             },
@@ -309,13 +344,16 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
             Some(s) => match validate_socks5_proxy(Some(&s)) {
                 Ok(proxy) => proxy,
                 Err(_) => {
-                    tracing::warn!("stored nostr socks5_proxy row is invalid; clearing");
-                    tx.execute("DELETE FROM nostr_settings WHERE key = 'socks5_proxy'", [])?;
+                    tracing::error!(
+                        "stored nostr socks5_proxy row is invalid; refusing to fall back to direct clearnet"
+                    );
+                    state.socks5_proxy_corrupt = true;
                     None
                 }
             },
             None => None,
         };
+        state.refresh_config_error();
         tx.commit()?;
 
         let mut stmt = conn.prepare(
@@ -606,5 +644,47 @@ mod tests {
                 .key_id,
             as_ref.key_id
         );
+    }
+
+    #[test]
+    fn corrupt_proxy_or_relays_fail_closed_without_deleting_rows() {
+        let mut conn = conn_with_schema();
+        insert_row(&mut conn, "socks5_proxy", "not-a-valid-proxy");
+        insert_row(&mut conn, "relay_urls", "not-valid-json");
+
+        let mut state = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert!(
+            state.config_error.is_some(),
+            "corrupt transport settings must set config_error fail-closed"
+        );
+        assert!(
+            row_exists(&conn, "socks5_proxy"),
+            "corrupt socks5_proxy row must not be silently deleted"
+        );
+        assert!(
+            row_exists(&conn, "relay_urls"),
+            "corrupt relay_urls row must not be silently deleted"
+        );
+
+        // Repairing only the proxy keeps config_error set while relay_urls is still corrupt.
+        let mut mutations = Vec::new();
+        state
+            .set_socks5_proxy(Some("127.0.0.1:9050".into()), &mut mutations)
+            .unwrap();
+        state.persist_update(&mut conn, mutations).unwrap();
+        assert!(state.config_error.is_some());
+
+        // Repairing relay_urls clears config_error.
+        let mut mutations = Vec::new();
+        state
+            .set_relay_urls(vec!["wss://relay.example.com".into()], &mut mutations)
+            .unwrap();
+        state.persist_update(&mut conn, mutations).unwrap();
+        assert!(state.config_error.is_none());
+
+        let reloaded = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert!(reloaded.config_error.is_none());
+        assert_eq!(reloaded.socks5_proxy.as_deref(), Some("127.0.0.1:9050"));
+        assert_eq!(reloaded.relay_urls, vec!["wss://relay.example.com"]);
     }
 }

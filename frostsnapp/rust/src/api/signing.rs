@@ -626,8 +626,8 @@ impl Coordinator {
             .collect();
         validate_binonces(&binonces)?;
 
-        let coordinator = self.0.coordinator.lock().unwrap();
         let (access_structure_ref, sign_task) = {
+            let coordinator = self.0.coordinator.lock().unwrap();
             let mut iter = coordinator.remote_sign_sessions_by_id(remote_sign_session_id);
             let (_, session) = iter
                 .next()
@@ -654,7 +654,8 @@ impl Coordinator {
             got_signatures_set,
             Box::new(self.0.with_signing_signal(key_id, state.clone())),
         );
-        // Installed while holding `coordinator` so no racing `GotShare` misses this dispatcher.
+        // `coordinator` is already released before `install` acquires `ui_stack`,
+        // matching `start_signing_task` and avoiding any lock-order inversion.
         let handle = SigningSessionHandle::install(
             &self.0,
             dispatcher,
@@ -666,7 +667,6 @@ impl Coordinator {
                 randomness,
             }),
         );
-        drop(coordinator);
         Ok(handle)
     }
 

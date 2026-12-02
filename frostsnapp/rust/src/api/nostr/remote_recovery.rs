@@ -18,9 +18,18 @@ pub use frostsnap_nostr::recovery::{
 };
 use frostsnap_nostr::{Client, EventId, PublicKey};
 use frostsnapp_macros::broadcast_handle;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
+
+#[frb(non_opaque)]
+#[derive(Clone, Debug)]
+pub enum RecoveryAwaitOutcome {
+    Finished(FinishedRecovery),
+    Cancelled,
+    Closed,
+}
 
 #[frb(ignore)]
 pub(crate) struct FinishedSlotInner {
@@ -116,6 +125,7 @@ pub(crate) struct RecoveryBridge {
     pub broadcast: Arc<Mutex<Option<BehaviorBroadcast<RecoveryLobbySnapshot>>>>,
     pub finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
     pub verification_failed: Arc<Mutex<bool>>,
+    pub cancelled: Arc<AtomicBool>,
     pub cancelled_pre_state: Arc<Mutex<bool>>,
     pub ready: Arc<Notify>,
     pub state_changed: Arc<Notify>,
@@ -127,6 +137,7 @@ impl RecoveryBridge {
             broadcast: Arc::new(Mutex::new(None)),
             finished_slot: Arc::new(Mutex::new(None)),
             verification_failed: Arc::new(Mutex::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
             cancelled_pre_state: Arc::new(Mutex::new(false)),
             ready: Arc::new(Notify::new()),
             state_changed: Arc::new(Notify::new()),
@@ -138,6 +149,7 @@ impl RecoveryBridge {
             broadcast: self.broadcast.clone(),
             finished_slot: self.finished_slot.clone(),
             verification_failed: self.verification_failed.clone(),
+            cancelled: self.cancelled.clone(),
             cancelled_pre_state: self.cancelled_pre_state.clone(),
             ready: self.ready.clone(),
             state_changed: self.state_changed.clone(),
@@ -150,6 +162,7 @@ pub(crate) struct RecoveryBridgeSink {
     broadcast: Arc<Mutex<Option<BehaviorBroadcast<RecoveryLobbySnapshot>>>>,
     finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
     verification_failed: Arc<Mutex<bool>>,
+    cancelled: Arc<AtomicBool>,
     cancelled_pre_state: Arc<Mutex<bool>>,
     ready: Arc<Notify>,
     state_changed: Arc<Notify>,
@@ -159,6 +172,9 @@ impl Sink<RecoveryLobbyEvent> for RecoveryBridgeSink {
     fn send(&self, event: RecoveryLobbyEvent) {
         match event {
             RecoveryLobbyEvent::StateChanged(state) => {
+                if state.state.cancelled {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                }
                 let mut slot = self.broadcast.lock().unwrap();
                 match slot.as_ref() {
                     Some(bcast) => {
@@ -189,6 +205,7 @@ impl Sink<RecoveryLobbyEvent> for RecoveryBridgeSink {
                 self.state_changed.notify_waiters();
             }
             RecoveryLobbyEvent::Cancelled { .. } => {
+                self.cancelled.store(true, Ordering::SeqCst);
                 let bcast_present = self.broadcast.lock().unwrap().is_some();
                 if !bcast_present {
                     *self.cancelled_pre_state.lock().unwrap() = true;
@@ -211,6 +228,8 @@ pub struct RemoteRecoveryLobbyHandle {
     client: Client,
     finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
     verification_failed: Arc<Mutex<bool>>,
+    cancelled: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     state_changed: Arc<Notify>,
 }
 
@@ -230,6 +249,8 @@ impl RemoteRecoveryLobbyHandle {
             client,
             finished_slot: bridge.finished_slot.clone(),
             verification_failed: bridge.verification_failed.clone(),
+            cancelled: bridge.cancelled.clone(),
+            closed: Arc::new(AtomicBool::new(false)),
             state_changed: bridge.state_changed.clone(),
         }
     }
@@ -284,17 +305,30 @@ impl RemoteRecoveryLobbyHandle {
         require_relay_success(&outcome, "cancel")
     }
 
-    pub async fn await_finished(&self) -> Result<FinishedRecovery> {
+    #[frb(sync)]
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.inner.runner_handle().shutdown();
+        self.state_changed.notify_waiters();
+    }
+
+    pub async fn await_finished(&self) -> Result<RecoveryAwaitOutcome> {
         loop {
             let notified = self.state_changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            if self.closed.load(Ordering::SeqCst) {
+                return Ok(RecoveryAwaitOutcome::Closed);
+            }
+            if self.cancelled.load(Ordering::SeqCst) {
+                return Ok(RecoveryAwaitOutcome::Cancelled);
+            }
             if *self.verification_failed.lock().unwrap() {
                 return Err(anyhow!("finish verification failed"));
             }
             if let Some(slot) = self.finished_slot.lock().unwrap().as_ref() {
-                return Ok(slot.finished.clone());
+                return Ok(RecoveryAwaitOutcome::Finished(slot.finished.clone()));
             }
             notified.await;
         }
@@ -324,12 +358,12 @@ impl RemoteRecoveryLobbyHandle {
             .signing_keys()
             .public_key()
             .into();
-        let my_local_devices = self
+        let latest = self
             .state_broadcast
             .latest()
-            .as_ref()
-            .map(|snapshot| frostsnap_nostr::recovery::my_local_devices(&snapshot.state, me))
-            .unwrap_or_default();
+            .ok_or_else(|| anyhow!("no recovery lobby snapshot available"))?;
+        let my_local_devices =
+            verified_local_recovery_devices(&slot.ras, &latest.state.shares, me)?;
 
         let mut rng = rand::thread_rng();
         coord
@@ -345,6 +379,41 @@ impl RemoteRecoveryLobbyHandle {
     }
 }
 
+/// Fail-closed F4 wallet-swap & F3 first-owner `DeviceId` verification at the
+/// app persistence boundary: only locally authored shares whose `DeviceId` was
+/// first claimed by `me` and whose `ShareImage` cryptographically evaluates on
+/// the recovered `SharedKey` qualify. Refuses persistence if none qualify.
+pub(crate) fn verified_local_recovery_devices(
+    ras: &RecoveringAccessStructure,
+    shares: &[ObservedShare],
+    me: PublicKey,
+) -> Result<BTreeSet<DeviceId>> {
+    let root_shared_key = ras
+        .shared_key
+        .as_ref()
+        .ok_or_else(|| anyhow!("recovered access structure is missing its shared key"))?;
+
+    let mut first_owner: HashMap<DeviceId, PublicKey> = HashMap::new();
+    let mut verified_local_devices = BTreeSet::new();
+
+    for obs in shares {
+        let owner = *first_owner.entry(obs.post.device_id).or_insert(obs.author);
+        if obs.author == me
+            && owner == me
+            && root_shared_key.share_image(obs.post.share_image.index) == obs.post.share_image
+        {
+            verified_local_devices.insert(obs.post.device_id);
+        }
+    }
+
+    if verified_local_devices.is_empty() {
+        return Err(anyhow!(
+            "refusing to save recovered wallet: none of your local key shares match the recovered wallet"
+        ));
+    }
+    Ok(verified_local_devices)
+}
+
 fn require_relay_success(
     outcome: &frostsnap_nostr::channel_runner::SendOutcome,
     label: &str,
@@ -356,5 +425,121 @@ fn require_relay_success(
             "{label}: no relay accepted publish: {:?}",
             outcome.relay_failed
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU32;
+    use frostsnap_core::schnorr_fun::frost::{ShareIndex, SharedKey};
+    use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+
+    fn test_shared_key(a0: u32, a1: u32) -> SharedKey {
+        let s0 = Scalar::<Public, NonZero>::from(NonZeroU32::new(a0).unwrap());
+        let s1 = Scalar::<Public, NonZero>::from(NonZeroU32::new(a1).unwrap());
+        let c0 = g!(s0 * G).normalize().mark_zero();
+        let c1 = g!(s1 * G).normalize().mark_zero();
+        SharedKey::from_poly(vec![c0, c1]).non_zero().unwrap()
+    }
+
+    fn pk(byte: u8) -> PublicKey {
+        PublicKey([byte; 32])
+    }
+
+    fn did(byte: u8) -> DeviceId {
+        DeviceId([byte; 33])
+    }
+
+    fn eid(byte: u8) -> EventId {
+        EventId([byte; 32])
+    }
+
+    fn share_idx(i: u32) -> ShareIndex {
+        ShareIndex::from(NonZeroU32::new(i).unwrap())
+    }
+
+    fn obs(
+        event_byte: u8,
+        author: PublicKey,
+        device_id: DeviceId,
+        share_image: ShareImage,
+    ) -> ObservedShare {
+        ObservedShare {
+            event_id: eid(event_byte),
+            author,
+            post: SharePost {
+                device_id,
+                device_name: "dev".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image,
+                needs_consolidation: true,
+                third_party: None,
+            },
+        }
+    }
+
+    fn ras_with_key(shared_key: SharedKey) -> RecoveringAccessStructure {
+        RecoveringAccessStructure {
+            starting_threshold: Some(2),
+            held_shares: vec![],
+            shared_key: Some(shared_key),
+        }
+    }
+
+    #[test]
+    fn persist_verification_rejects_wallet_swap_without_local_share() {
+        let attacker_key = test_shared_key(11, 13);
+        let ras = ras_with_key(attacker_key.clone());
+        let me = pk(1);
+        let attacker = pk(2);
+        let shares = vec![
+            obs(1, attacker, did(1), attacker_key.share_image(share_idx(1))),
+            obs(2, attacker, did(2), attacker_key.share_image(share_idx(2))),
+        ];
+        assert!(verified_local_recovery_devices(&ras, &shares, me).is_err());
+    }
+
+    #[test]
+    fn persist_verification_rejects_mismatched_local_share_image() {
+        let attacker_key = test_shared_key(11, 13);
+        let victim_key = test_shared_key(7, 19);
+        let ras = ras_with_key(attacker_key.clone());
+        let me = pk(1);
+        let attacker = pk(2);
+        let shares = vec![
+            obs(1, attacker, did(1), attacker_key.share_image(share_idx(1))),
+            obs(2, attacker, did(2), attacker_key.share_image(share_idx(2))),
+            obs(3, me, did(3), victim_key.share_image(share_idx(1))),
+        ];
+        assert!(verified_local_recovery_devices(&ras, &shares, me).is_err());
+    }
+
+    #[test]
+    fn persist_verification_blocks_first_owner_device_id_spoofing() {
+        let key = test_shared_key(5, 7);
+        let ras = ras_with_key(key.clone());
+        let me = pk(1);
+        let attacker = pk(2);
+        // Attacker posts a share claiming `did(3)` first, then victim posts with `did(3)`.
+        let shares = vec![
+            obs(1, attacker, did(3), key.share_image(share_idx(1))),
+            obs(2, me, did(3), key.share_image(share_idx(2))),
+        ];
+        assert!(verified_local_recovery_devices(&ras, &shares, me).is_err());
+    }
+
+    #[test]
+    fn persist_verification_accepts_first_owned_matching_local_share() {
+        let key = test_shared_key(5, 7);
+        let ras = ras_with_key(key.clone());
+        let me = pk(1);
+        let peer = pk(2);
+        let shares = vec![
+            obs(1, me, did(1), key.share_image(share_idx(1))),
+            obs(2, peer, did(2), key.share_image(share_idx(2))),
+        ];
+        let verified = verified_local_recovery_devices(&ras, &shares, me).unwrap();
+        assert_eq!(verified, BTreeSet::from([did(1)]));
     }
 }

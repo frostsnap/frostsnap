@@ -100,6 +100,7 @@ struct RemoteKeygenSession {
     keys: Keys,
     local_devices: BTreeSet<DeviceId>,
     participants: Vec<SelectedParticipant>,
+    state_broadcast: BehaviorBroadcast<KeyGenState>,
 }
 
 impl RemoteKeygenSession {
@@ -298,6 +299,7 @@ impl Coordinator {
             keys: keys.clone(),
             local_devices,
             participants: resolved.participants.clone(),
+            state_broadcast: state_broadcast.clone(),
         };
         ctx.drain_outgoing(&outbound_tx, initial);
 
@@ -366,17 +368,70 @@ async fn run_session(
             }
 
             Some((from, payload)) = outbound_rx.recv() => {
-                if let Err(e) = protocol_handle
-                    .send_keygen_payload(&ctx.keys, from, payload)
-                    .await
+                if let Err(e) = send_payload_with_retry(
+                    &protocol_handle,
+                    &ctx.keys,
+                    from,
+                    payload,
+                    &cancel,
+                )
+                .await
                 {
-                    event!(Level::ERROR, error = %e, "send_keygen_payload failed");
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    event!(Level::ERROR, error = %e, "send_keygen_payload failed after retries; aborting ceremony");
+                    let mut aborted_state = ctx.state_broadcast.latest().unwrap_or_default();
+                    aborted_state.aborted = Some(format!(
+                        "Failed to send key generation message to relays: {e}"
+                    ));
+                    ctx.state_broadcast.add(&aborted_state);
+                    break;
                 }
             }
         }
     }
 
     ctx.cleanup(finalized);
+}
+
+async fn send_payload_with_retry(
+    protocol_handle: &frostsnap_nostr::keygen::ProtocolHandle,
+    keys: &Keys,
+    from: DeviceId,
+    payload: RemoteKeygenPayload,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    const BACKOFFS_MS: [u64; 3] = [250, 750, 1500];
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 0..=BACKOFFS_MS.len() {
+        let send_fut = protocol_handle.send_keygen_payload(keys, from, payload.clone());
+        let res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(anyhow!("keygen cancelled")),
+            r = send_fut => r,
+        };
+        match res {
+            Ok(outcome) if outcome.any_relay_success() => return Ok(()),
+            Ok(outcome) => {
+                last_err = Some(anyhow!(
+                    "no relay accepted keygen payload: {:?}",
+                    outcome.relay_failed
+                ));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+        if let Some(&delay_ms) = BACKOFFS_MS.get(attempt) {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(anyhow!("keygen cancelled")),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("send_keygen_payload failed")))
 }
 
 #[derive(Clone)]

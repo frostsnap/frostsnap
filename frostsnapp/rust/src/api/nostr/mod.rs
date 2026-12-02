@@ -26,13 +26,16 @@ use frostsnap_nostr::{
 };
 use frostsnapp_macros::broadcast_handle;
 use nostr_lmdb::NostrLMDB;
-use nostr_sdk::client::{ClientOptions, Connection};
+use nostr_sdk::client::{ClientOptions, Connection, ConnectionTarget};
 use rusqlite::Connection as SqliteConnection;
 use std::{
     collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -396,6 +399,24 @@ impl NostrSettings {
         Ok(())
     }
 
+    /// Non-null when persisted relay/proxy settings were corrupted on load.
+    /// Blocks network client creation fail-closed until repaired or reset.
+    #[frb(sync)]
+    pub fn config_error(&self) -> Option<String> {
+        self.settings.config_error.clone()
+    }
+
+    /// Atomically reset relay URLs and SOCKS5 proxy back to defaults, clearing
+    /// any fail-closed transport `config_error`.
+    pub fn reset_network_settings(&mut self) -> Result<()> {
+        let mut conn = self.db.lock().unwrap();
+        self.settings.mutate2(&mut *conn, |st, update| {
+            st.reset_network_settings(update);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     #[frb(sync)]
     pub fn is_coordination_ui_enabled(&self, access_structure_id: AccessStructureId) -> bool {
         self.settings
@@ -430,6 +451,7 @@ pub struct ChannelHandle {
     identity: NostrIdentity,
     pending: tokio::sync::Mutex<Option<ChannelClient>>,
     inner: tokio::sync::OnceCell<InnerChannelHandle>,
+    closed: AtomicBool,
 }
 
 impl ChannelHandle {
@@ -439,10 +461,14 @@ impl ChannelHandle {
     }
 
     pub async fn start(&self) -> Result<()> {
-        if self.inner.initialized() {
+        if self.closed.load(Ordering::SeqCst) || self.inner.initialized() {
             return Ok(());
         }
         let mut pending = self.pending.lock().await;
+        if self.closed.load(Ordering::SeqCst) {
+            let _ = pending.take();
+            return Ok(());
+        }
         if self.inner.initialized() {
             return Ok(());
         }
@@ -459,7 +485,18 @@ impl ChannelHandle {
                 tracing::error!(error = %e, "failed to start channel runner");
                 e
             })?;
+        if self.closed.load(Ordering::SeqCst) {
+            inner.runner_handle.shutdown();
+            return Ok(());
+        }
         let _ = self.inner.set(inner);
+        // Re-check after publishing into `OnceCell` so a concurrent `close()`
+        // that raced before `set()` cannot miss shutting down the runner.
+        if self.closed.load(Ordering::SeqCst) {
+            if let Some(started) = self.inner.get() {
+                started.runner_handle.shutdown();
+            }
+        }
         Ok(())
     }
 
@@ -584,6 +621,13 @@ impl ChannelHandle {
         let owned_binonces: Vec<ParticipantBinonces> =
             binonces.iter().map(|b| b.blocking_read().clone()).collect();
         validate_binonces(&owned_binonces)?;
+        // Validate binonce counts against the sign task immediately (F12 fail-closed).
+        let _ = frostsnap_core::message::GroupSignReq::from_binonces(
+            sign_task.clone(),
+            self.key_context.access_structure_id(),
+            &owned_binonces,
+            &randomness,
+        )?;
         Ok(SealedSigningData {
             request_id,
             sign_task: sign_task.clone(),
@@ -595,6 +639,7 @@ impl ChannelHandle {
 
     #[frb(sync)]
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         if let Some(inner) = self.inner.get() {
             inner.runner_handle.shutdown();
         }
@@ -610,6 +655,15 @@ pub struct NostrClient {
 }
 
 impl NostrClient {
+    /// Connect using persisted `NostrSettings`, failing closed if transport
+    /// settings were corrupted on load (`config_error.is_some()`).
+    pub async fn connect_from_settings(settings: &NostrSettings) -> Result<Self> {
+        if let Some(err) = settings.config_error() {
+            return Err(anyhow!("{err}"));
+        }
+        Self::connect_with_config(settings.effective_relay_urls(), settings.socks5_proxy()).await
+    }
+
     /// Connect using explicit relay URLs (falling back to defaults if empty) and
     /// optional SOCKS5 proxy (`ip:port`, e.g. `127.0.0.1:9050`). Fails closed on
     /// malformed relay URLs or proxy addresses.
@@ -629,7 +683,8 @@ impl NostrClient {
         let database = get_nostr_lmdb()?;
         let mut builder = Client::builder().database(database);
         if let Some(addr) = proxy_addr {
-            let opts = ClientOptions::new().connection(Connection::new().proxy(addr));
+            let opts = ClientOptions::new()
+                .connection(Connection::new().proxy(addr).target(ConnectionTarget::All));
             builder = builder.opts(opts);
         }
         let client = builder.build();
@@ -649,9 +704,9 @@ impl NostrClient {
         Ok(Self { client })
     }
 
-    /// Connect using default relay URLs without a proxy.
-    pub async fn connect() -> Result<Self> {
-        Self::connect_with_config(default_relay_urls(), None).await
+    /// Explicitly shut down all relay connections and background tasks for this client.
+    pub async fn shutdown(&self) {
+        self.client.shutdown().await;
     }
 
     /// Cache-only profile lookup from local LMDB. Never issues plaintext
@@ -727,6 +782,7 @@ impl NostrClient {
             identity,
             pending: tokio::sync::Mutex::new(Some(channel_client)),
             inner: tokio::sync::OnceCell::new(),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -1255,6 +1311,16 @@ pub fn offer_share_indices(binonces: Vec<RustAutoOpaque<ParticipantBinonces>>) -
             Ok(raw)
         })
         .collect()
+}
+
+/// Extract the `u32` share index from a borrowed `ParticipantSignatureShares`
+/// handle so multi-device coordinators can key partial signatures per share.
+#[frb(sync)]
+pub fn partial_share_index(shares: &ParticipantSignatureShares) -> Result<u32> {
+    let raw = u32::try_from(shares.share_index)
+        .map_err(|_| anyhow!("share index in partial exceeds u32 range"))?;
+    anyhow::ensure!(raw > 0, "share index in partial must be non-zero");
+    Ok(raw)
 }
 
 /// Opaque bundle of round data needed to combine signatures and build a signed
