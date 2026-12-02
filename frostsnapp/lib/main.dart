@@ -14,8 +14,10 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/serialport.dart';
 import 'package:frostsnap/settings.dart';
+import 'package:frostsnap/wallet_add.dart';
 import 'package:frostsnap/wallet_key_mismatch.dart';
 import 'package:frostsnap/stream_ext.dart';
 import 'package:frostsnap/theme.dart';
@@ -165,26 +167,44 @@ Future<void> main(List<String> args) async {
       SystemUiOverlayStyle(systemNavigationBarColor: Colors.transparent),
     );
 
-    final mainWidget = buildMainWidget(appCtx!, logStream);
+    final initialLink = args
+        .where((arg) => arg.startsWith('frostsnap://'))
+        .firstOrNull;
+    final mainWidget = buildMainWidget(
+      appCtx!,
+      logStream,
+      initialLink: initialLink,
+    );
     runApp(mainWidget);
   }
 }
 
-Widget buildMainWidget(AppCtx appCtx, Stream<String> logStream) {
+Widget buildMainWidget(
+  AppCtx appCtx,
+  Stream<String> logStream, {
+  String? initialLink,
+}) {
   return FrostsnapContext(
     appCtx: appCtx,
     logStream: logStream,
     child: SettingsContext(
       settings: appCtx.settings,
-      child: SuperWalletContext(appCtx: appCtx, child: MyApp()),
+      child: NostrContext(
+        nostrSettings: appCtx.nostrSettings,
+        child: SuperWalletContext(
+          appCtx: appCtx,
+          child: MyApp(initialLink: initialLink),
+        ),
+      ),
     ),
   );
 }
 
 class MyApp extends StatefulWidget {
   final String? startupError;
+  final String? initialLink;
 
-  const MyApp({super.key, this.startupError});
+  const MyApp({super.key, this.startupError, this.initialLink});
 
   @override
   State<MyApp> createState() => _MyAppState();
@@ -237,7 +257,7 @@ class _MyAppState extends State<MyApp> {
             textTheme: textTheme,
           ),
           home: widget.startupError == null
-              ? const MyHomePage()
+              ? MyHomePage(initialLink: widget.initialLink)
               : StartupErrorWidget(error: widget.startupError!),
           debugShowCheckedModeBanner: false,
         );
@@ -247,13 +267,15 @@ class _MyAppState extends State<MyApp> {
 }
 
 class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key});
+  final String? initialLink;
+
+  const MyHomePage({super.key, this.initialLink});
 
   @override
   State<MyHomePage> createState() => _MyHomePageState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
+class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   late final GlobalKey<ScaffoldState> scaffoldKey;
   late final WalletListController walletListController;
   late final ConfettiController confettiController;
@@ -261,15 +283,42 @@ class _MyHomePageState extends State<MyHomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     scaffoldKey = GlobalKey();
     walletListController = WalletListController(
       keyStream: GlobalStreams.keyStateSubject,
     );
     confettiController = ConfettiController(duration: Duration(seconds: 4));
+
+    final initial =
+        widget.initialLink ??
+        WidgetsBinding.instance.platformDispatcher.defaultRouteName;
+    _maybeHandleDeepLink(initial);
+  }
+
+  @override
+  Future<bool> didPushRouteInformation(
+    RouteInformation routeInformation,
+  ) async {
+    if (_maybeHandleDeepLink(routeInformation.uri.toString())) {
+      return true;
+    }
+    return super.didPushRouteInformation(routeInformation);
+  }
+
+  bool _maybeHandleDeepLink(String raw) {
+    final trimmed = raw.trim();
+    if (!trimmed.startsWith('frostsnap://')) return false;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      WalletAddColumn.showJoinFromLinkDialog(context, initialLink: trimmed);
+    });
+    return true;
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     confettiController.dispose();
     walletListController.dispose();
     super.dispose();

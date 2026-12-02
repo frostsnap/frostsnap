@@ -5,9 +5,11 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/sign_message.dart';
+import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet_stranded_coins.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
@@ -209,6 +211,13 @@ class _WalletMoreState extends State<WalletMore> {
                     );
                   },
           ),
+          if (frostKey != null)
+            _SharedWalletTile(
+              frostKey: frostKey,
+              tileColor: tileColor,
+              shape: tileShape,
+              contentPadding: contentPadding,
+            ),
           ListTile(
             contentPadding: contentPadding,
             tileColor: tileColor,
@@ -293,6 +302,51 @@ class _WalletMoreState extends State<WalletMore> {
       ),
       trailing: trailing,
       onTap: onTap,
+    );
+  }
+}
+
+/// Local-mode promotion entry on the More sheet. Hidden when the wallet
+/// is already in shared mode.
+class _SharedWalletTile extends StatelessWidget {
+  const _SharedWalletTile({
+    required this.frostKey,
+    required this.tileColor,
+    required this.shape,
+    required this.contentPadding,
+  });
+
+  final FrostKey frostKey;
+  final Color tileColor;
+  final ShapeBorder shape;
+  final EdgeInsetsGeometry contentPadding;
+
+  @override
+  Widget build(BuildContext context) {
+    final devMode =
+        SettingsContext.of(context)?.settings.isInDeveloperMode() ?? false;
+    if (!devMode) return const SizedBox.shrink();
+    final nostr = NostrContext.maybeOf(context);
+    if (nostr == null) return const SizedBox.shrink();
+    final asRef = frostKey.accessStructures()[0].accessStructureRef();
+    if (nostr.isCoordinationUiEnabled(asRef)) {
+      return const SizedBox.shrink();
+    }
+    return ListTile(
+      contentPadding: contentPadding,
+      tileColor: tileColor,
+      shape: shape,
+      title: const Text('Shared wallet'),
+      subtitle: const Text('Co-sign remotely with other key holders'),
+      leading: const Icon(Icons.groups_rounded),
+      onTap: () async {
+        await nostr.nostrSettings.setCoordinationUiEnabled(
+          accessStructureRef: asRef,
+          enabled: true,
+        );
+        if (!context.mounted) return;
+        Navigator.pop(context);
+      },
     );
   }
 }

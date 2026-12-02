@@ -124,6 +124,7 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
       Navigator.of(context).pop(switch (outcome) {
         RecoveryFlowFinished(:final restorationId) => restorationId,
         RecoveryFlowDismissed() => null,
+        RecoveryFlowRemoteShare(:final result) => result,
       });
     }
   }
@@ -333,17 +334,27 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
   );
 
   MultiStepDialogScaffold _candidateReadyStep(RecoverShare candidate) {
-    final addingToExisting = _ctrl.recoveryContext is! NewRestorationContext;
+    final addingToExisting = switch (_ctrl.recoveryContext) {
+      ContinuingRestorationContext() => true,
+      AddingToWalletContext() => true,
+      NewRestorationContext() => false,
+      RemoteLobbyContext() => false,
+    };
+    final isRemote = _ctrl.recoveryContext is RemoteLobbyContext;
     return _step(
       stepKey: 'candidateReady',
-      title: 'Restore with existing key',
+      title: isRemote
+          ? 'Found a key on this device'
+          : 'Restore with existing key',
       canGoBack: true,
       body: CandidateReadyView(
         candidate: candidate,
         addingToExisting: addingToExisting,
       ),
       footer: _primaryButton(
-        addingToExisting ? 'Add to wallet' : 'Restore',
+        isRemote
+            ? 'Load key share'
+            : (addingToExisting ? 'Add to wallet' : 'Restore'),
         _ctrl.confirmCandidate,
       ),
     );

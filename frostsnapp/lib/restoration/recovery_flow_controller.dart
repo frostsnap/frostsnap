@@ -83,6 +83,11 @@ final class RecoveryFlowDismissed extends RecoveryFlowOutcome {
   const RecoveryFlowDismissed();
 }
 
+final class RecoveryFlowRemoteShare extends RecoveryFlowOutcome {
+  const RecoveryFlowRemoteShare(this.result);
+  final RemoteShareResult result;
+}
+
 sealed class BackupEntryResult {
   const BackupEntryResult();
 }
@@ -322,6 +327,7 @@ class RecoveryFlowController extends ChangeNotifier {
     NewRestorationContext(:final restorationId) => restorationId,
     ContinuingRestorationContext(:final restorationId) => restorationId,
     AddingToWalletContext() => null,
+    RemoteLobbyContext() => null,
   };
 
   /// The user's back gesture. Stages with protocol work in flight ignore it.
@@ -586,6 +592,19 @@ class RecoveryFlowController extends ChangeNotifier {
             RecoveryFlowStage.physicalBackupSuccess(deviceName: deviceName),
             forward: true,
           );
+
+        case RemoteLobbyContext():
+          // No coordinator write and no local validation — the lobby fold
+          // verifies share compatibility at Finish. The device stays in
+          // recovery mode holding the backup until post-finalize consolidation.
+          _end(
+            RecoveryFlowRemoteShare(
+              RemoteShareResultPhysicalBackup(
+                phase: phase,
+                deviceName: deviceName,
+              ),
+            ),
+          );
       }
     } catch (e, stackTrace) {
       if (!current()) return;
@@ -635,6 +654,15 @@ class RecoveryFlowController extends ChangeNotifier {
             recoverShare: candidate,
           );
           if (current()) _end(RecoveryFlowFinished(restorationId));
+        case RemoteLobbyContext():
+          // No local enrollment — the share goes to the shared recovery lobby.
+          if (current()) {
+            _end(
+              RecoveryFlowRemoteShare(
+                RemoteShareResultDeviceShare(share: candidate),
+              ),
+            );
+          }
       }
     } catch (e, stackTrace) {
       if (!current()) return;

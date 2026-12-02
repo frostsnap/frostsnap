@@ -1,7 +1,8 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart' hide ConnectionState;
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_list.dart';
 import 'package:frostsnap/firmware_upgrade_bubble.dart';
 import 'package:frostsnap/global.dart';
@@ -9,12 +10,16 @@ import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/keygen.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/nonce_replenish.dart';
+import 'package:frostsnap/nostr_chat/chat_page.dart';
+import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/restoration/wallet_recovery_page.dart';
+import 'package:frostsnap/secure_key_provider.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/backup_run.dart';
 import 'package:frostsnap/bitcoin_network_ext.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/nostr.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -106,20 +111,6 @@ class WalletHome extends StatelessWidget {
     final walletListController = homeCtx.walletListController;
     final scaffoldKey = homeCtx.scaffoldKey;
 
-    final bottomBar = ListenableBuilder(
-      listenable: walletListController,
-      builder: (context, _) {
-        final bar = WalletBottomBar();
-        return switch (walletListController.selected) {
-          WalletItemKey item => item.tryWrapInWalletContext(
-            context: context,
-            child: bar,
-          ),
-          _ => bar,
-        };
-      },
-    );
-
     final mediaSize = MediaQuery.sizeOf(context);
     final isNarrowDisplay = mediaSize.width < 840;
     final drawer = WalletDrawer(
@@ -139,10 +130,9 @@ class WalletHome extends StatelessWidget {
             body = buildNoWalletBody(context);
           } else {
             body = switch (selected) {
-              WalletItemKey item => item.tryWrapInWalletContext(
-                key: Key('wrapped-${item.frostKey.keyId().toHex()}'),
-                context: context,
-                child: TxList(key: Key(item.frostKey.keyId().toHex())),
+              WalletItemKey item => WalletModeShell(
+                key: Key('shell-${item.frostKey.keyId().toHex()}'),
+                walletItem: item,
               ),
               WalletItemRestoration item => WalletRecoveryPage(
                 key: Key(item.restorationState.restorationId.toHex()),
@@ -212,11 +202,11 @@ class WalletHome extends StatelessWidget {
               const FirmwareUpgradeBubble(),
             ],
           ),
-          bottomNavigationBar: bottomBar,
         );
       },
     );
 
+    final theme = Theme.of(context);
     return Row(
       children: [
         AnimatedSize(
@@ -224,6 +214,12 @@ class WalletHome extends StatelessWidget {
           curve: Curves.easeInOutCubicEmphasized,
           child: isNarrowDisplay ? const SizedBox.shrink() : drawer,
         ),
+        if (!isNarrowDisplay)
+          VerticalDivider(
+            width: 1,
+            thickness: 1,
+            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.6),
+          ),
         Flexible(child: scaffold),
       ],
     );
@@ -288,6 +284,508 @@ class _FloatingProgress extends State<FloatingProgress>
   }
 }
 
+/// Per-wallet shell: decides between local mode (flat TxList + bottom bar) and
+/// shared mode (encrypted chat + slide-over tx-history tray).
+class WalletModeShell extends StatelessWidget {
+  const WalletModeShell({super.key, required this.walletItem});
+
+  final WalletItemKey walletItem;
+
+  @override
+  Widget build(BuildContext context) {
+    final keyHex = walletItem.frostKey.keyId().toHex();
+    final asRef = walletItem.frostKey
+        .accessStructures()[0]
+        .accessStructureRef();
+    final nostr = NostrContext.maybeOf(context);
+    if (nostr == null) {
+      return walletItem.tryWrapInWalletContext(
+        key: Key('shell-context-$keyHex'),
+        context: context,
+        child: _LocalWalletShell(
+          key: Key('local-$keyHex'),
+          walletItem: walletItem,
+        ),
+      );
+    }
+    return walletItem.tryWrapInWalletContext(
+      key: Key('shell-context-$keyHex'),
+      context: context,
+      child: StreamBuilder<bool>(
+        stream: nostr.watchCoordinationUi(asRef),
+        initialData: nostr.isCoordinationUiEnabled(asRef),
+        builder: (context, snap) {
+          final isRemote = snap.data ?? false;
+          if (isRemote) {
+            return _RemoteWalletShell(
+              key: Key('remote-$keyHex'),
+              walletItem: walletItem,
+              accessStructureRef: asRef,
+            );
+          }
+          return _LocalWalletShell(
+            key: Key('local-$keyHex'),
+            walletItem: walletItem,
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _LocalWalletShell extends StatelessWidget {
+  const _LocalWalletShell({super.key, required this.walletItem});
+  final WalletItemKey walletItem;
+
+  @override
+  Widget build(BuildContext context) {
+    final keyHex = walletItem.frostKey.keyId().toHex();
+    return Scaffold(
+      extendBody: true,
+      resizeToAvoidBottomInset: true,
+      body: TxList(key: Key('txlist-$keyHex')),
+      bottomNavigationBar: WalletBottomBar(),
+    );
+  }
+}
+
+class _RemoteWalletShell extends StatefulWidget {
+  const _RemoteWalletShell({
+    super.key,
+    required this.walletItem,
+    required this.accessStructureRef,
+  });
+
+  final WalletItemKey walletItem;
+  final AccessStructureRef accessStructureRef;
+
+  @override
+  State<_RemoteWalletShell> createState() => _RemoteWalletShellState();
+}
+
+class _RemoteWalletShellState extends State<_RemoteWalletShell> {
+  late final ChatChromeController _chrome;
+  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
+  Future<ChannelConnectionParams>? _channelParams;
+
+  @override
+  void initState() {
+    super.initState();
+    _chrome = ChatChromeController();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        setState(() {
+          _channelParams = _ensureIdentityThenConnect();
+        });
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _chrome.dispose();
+    super.dispose();
+  }
+
+  Future<ChannelConnectionParams> _ensureIdentityThenConnect() async {
+    final identity = await NostrContext.of(context).ensureIdentity(context);
+    if (identity == null) {
+      if (mounted) {
+        await NostrContext.of(context).nostrSettings.setCoordinationUiEnabled(
+          accessStructureRef: widget.accessStructureRef,
+          enabled: false,
+        );
+      }
+      throw StateError('coordination identity required for shared wallet');
+    }
+    final encryptionKey = await SecureKeyProvider.getEncryptionKey();
+    return coord.connectToChannel(
+      accessStructureRef: widget.accessStructureRef,
+      encryptionKey: encryptionKey,
+    );
+  }
+
+  Widget _buildConnectionIndicator(ConnectionState state) {
+    final (color, tooltip) = switch (state) {
+      ConnectionState_Connecting() => (Colors.orange, 'Connecting…'),
+      ConnectionState_Connected() => (Colors.green, 'Connected'),
+      ConnectionState_Disconnected(:final reason) => (
+        Colors.red,
+        'Offline${reason != null ? ': $reason' : ''}',
+      ),
+    };
+    return Tooltip(
+      message: tooltip,
+      child: Container(
+        width: 12,
+        height: 12,
+        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+      ),
+    );
+  }
+
+  void _openTxHistoryTray() {
+    _scaffoldKey.currentState?.openEndDrawer();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final walletCtx = WalletContext.of(context);
+    if (walletCtx == null) return const SizedBox.shrink();
+    final homeCtx = HomeContext.of(context);
+    final mediaSize = MediaQuery.sizeOf(context);
+    final isNarrowDisplay = mediaSize.width < 840;
+    final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
+    final walletName = frostKey?.keyName() ?? 'Unknown';
+    final drawerWidth = mediaSize.width < 480 ? mediaSize.width * 0.9 : 420.0;
+
+    return Scaffold(
+      key: _scaffoldKey,
+      extendBody: true,
+      resizeToAvoidBottomInset: true,
+      endDrawer: Drawer(
+        width: drawerWidth,
+        child: walletCtx.wrap(const _TxHistoryTray()),
+      ),
+      appBar: AppBar(
+        leading: isNarrowDisplay
+            ? IconButton(
+                icon: const Icon(Icons.menu),
+                onPressed: () =>
+                    homeCtx?.scaffoldKey.currentState?.openDrawer(),
+                tooltip: 'Open menu',
+              )
+            : null,
+        title: Text(walletName),
+        actions: [
+          ListenableBuilder(
+            listenable: _chrome,
+            builder: (context, _) => Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildConnectionIndicator(_chrome.connectionState),
+                const SizedBox(width: 8),
+                IconButton(
+                  icon: const Icon(Icons.receipt_long),
+                  tooltip: 'Transaction history',
+                  onPressed: _openTxHistoryTray,
+                ),
+                IconButton(
+                  icon: const Icon(Icons.group),
+                  tooltip: 'Group Info',
+                  onPressed: _chrome.openGroupInfo,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          if (frostKey != null)
+            BackupWarningBanner(frostKey: frostKey, shrink: false),
+          Expanded(
+            child: FutureBuilder<ChannelConnectionParams>(
+              future: _channelParams,
+              builder: (context, snap) {
+                if (snap.hasError) {
+                  return _ChatLoadFailed(
+                    error: snap.error!,
+                    onRetry: () => setState(() {
+                      _channelParams = _ensureIdentityThenConnect();
+                    }),
+                  );
+                }
+                if (!snap.hasData) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                return ChatPageBody(
+                  accessStructureRef: widget.accessStructureRef,
+                  walletName: walletName,
+                  channelParams: snap.data!,
+                  chrome: _chrome,
+                  autofocus: false,
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+      backgroundColor: theme.colorScheme.surface,
+    );
+  }
+}
+
+class _TxHistoryTray extends StatefulWidget {
+  const _TxHistoryTray();
+
+  @override
+  State<_TxHistoryTray> createState() => _TxHistoryTrayState();
+}
+
+class _TxHistoryTrayState extends State<_TxHistoryTray> {
+  final _scrollController = ScrollController();
+  final _atTopNotifier = ValueNotifier<bool>(true);
+
+  static const _atTopThreshold = 48.0;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(() {
+      if (!mounted) return;
+      _atTopNotifier.value = _scrollController.offset <= _atTopThreshold;
+    });
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    _atTopNotifier.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final walletCtx = WalletContext.of(context)!;
+    final settingsCtx = SettingsContext.of(context)!;
+    final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
+    final walletName = frostKey?.keyName() ?? 'Unknown';
+    return Scaffold(
+      body: CustomScrollView(
+        controller: _scrollController,
+        physics: const ClampingScrollPhysics(),
+        slivers: [
+          SliverAppBar.medium(
+            pinned: true,
+            elevation: 0,
+            surfaceTintColor: Colors.transparent,
+            automaticallyImplyLeading: false,
+            leading: IconButton(
+              icon: const Icon(Icons.close),
+              onPressed: () => Navigator.of(context).maybePop(),
+              tooltip: 'Close',
+            ),
+            title: Text(walletName),
+            actionsPadding: const EdgeInsets.only(right: 8),
+            actions: [
+              StreamBuilder(
+                stream: settingsCtx.chainStatusStream(walletCtx.network),
+                builder: (context, snap) {
+                  if (!snap.hasData) return const SizedBox();
+                  return ChainStatusIcon(chainStatus: snap.data!);
+                },
+              ),
+            ],
+          ),
+          ...walletTxSlivers(
+            context: context,
+            atTopNotifier: _atTopNotifier,
+            showBackupBanner: false,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ChatLoadFailed extends StatelessWidget {
+  const _ChatLoadFailed({required this.error, required this.onRetry});
+
+  final Object error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.error_outline, size: 48, color: theme.colorScheme.error),
+            const SizedBox(height: 12),
+            Text(
+              'Couldn\'t open shared wallet',
+              style: theme.textTheme.titleMedium,
+            ),
+            const SizedBox(height: 8),
+            SelectableText(
+              '$error',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              spacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: onRetry,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Retry'),
+                ),
+                IconButton(
+                  onPressed: () => copyToClipboard('$error'),
+                  icon: const Icon(Icons.copy),
+                  tooltip: 'Copy error',
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+List<Widget> walletTxSlivers({
+  required BuildContext context,
+  required ValueNotifier<bool> atTopNotifier,
+  double scrolledUnderElevation = 1.0,
+  bool showBackupBanner = true,
+}) {
+  final walletCtx = WalletContext.of(context)!;
+  final fsCtx = FrostsnapContext.of(context)!;
+  final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
+  return <Widget>[
+    PinnedHeaderSliver(
+      child: UpdatingBalance(
+        txStream: walletCtx.txStream,
+        atTopNotifier: atTopNotifier,
+        scrolledUnderElevation: scrolledUnderElevation,
+        expandedHeight: 144.0,
+        frostKey: frostKey,
+        showBackupBanner: showBackupBanner,
+      ),
+    ),
+    const SliverToBoxAdapter(child: StrandedCoinsBanner()),
+    StreamBuilder(
+      stream: MergeStream<void>([
+        walletCtx.signingSessionSignals,
+        walletCtx.txStream.map((_) => {}),
+      ]),
+      builder: (context, _) {
+        final now = DateTime.now();
+        final unbroadcastedTiles = coord
+            .unbroadcastedTxs(
+              sWallet: walletCtx.wallet.superWallet,
+              masterAppkey: walletCtx.masterAppkey,
+            )
+            .map((unbroadcastedTx) {
+              final txDetails = TxDetailsModel(
+                tx: unbroadcastedTx.tx,
+                now: now,
+              );
+              final session = unbroadcastedTx.activeSession;
+              if (session != null) {
+                final signingState = session.state();
+                return TxSentOrReceivedTile(
+                  onTap: () => showBottomSheetOrDialog(
+                    context,
+                    title: const Text('Transaction Details'),
+                    builder: (context, scrollController) => walletCtx.wrap(
+                      TxDetailsPage(
+                        scrollController: scrollController,
+                        txStates: walletCtx.txStream,
+                        txDetails: txDetails,
+                        psbtMan: fsCtx.psbtManager,
+                        signingParams: RestoreSigning.of(
+                          sessionId: signingState.sessionId,
+                          masterAppkey: walletCtx.masterAppkey,
+                        ),
+                      ),
+                    ),
+                  ),
+                  txDetails: txDetails,
+                  signingState: signingState,
+                );
+              } else {
+                return TxSentOrReceivedTile(
+                  onTap: () => showBottomSheetOrDialog(
+                    context,
+                    title: const Text('Transaction Details'),
+                    builder: (context, scrollController) {
+                      final params = SigningFinished.of(
+                        sessionId: unbroadcastedTx.sessionId,
+                        masterAppkey: walletCtx.masterAppkey,
+                      );
+                      return walletCtx.wrap(
+                        params == null
+                            ? TxDetailsPage(
+                                scrollController: scrollController,
+                                txStates: walletCtx.txStream,
+                                txDetails: txDetails,
+                                psbtMan: fsCtx.psbtManager,
+                              )
+                            : TxDetailsPage.needsBroadcast(
+                                scrollController: scrollController,
+                                txStates: walletCtx.txStream,
+                                txDetails: txDetails,
+                                signingParams: params,
+                                psbtMan: fsCtx.psbtManager,
+                              ),
+                      );
+                    },
+                  ),
+                  txDetails: txDetails,
+                );
+              }
+            });
+
+        return SliverVisibility(
+          visible: unbroadcastedTiles.isNotEmpty,
+          sliver: SliverList.list(children: unbroadcastedTiles.toList()),
+        );
+      },
+    ),
+    SliverSafeArea(
+      top: false,
+      sliver: StreamBuilder(
+        stream: walletCtx.txStream,
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) {
+            return const SliverToBoxAdapter(
+              child: Center(child: CircularProgressIndicator()),
+            );
+          }
+          final txState = snapshot.data!;
+          final transactions = txState.txs;
+          final now = DateTime.now();
+          return SliverList.builder(
+            itemCount: transactions.length,
+            itemBuilder: (context, index) {
+              final txDetails = TxDetailsModel(
+                tx: transactions[index],
+                now: now,
+              );
+              return TxSentOrReceivedTile(
+                txDetails: txDetails,
+                onTap: () => showBottomSheetOrDialog(
+                  context,
+                  title: const Text('Transaction Details'),
+                  builder: (context, scrollController) => walletCtx.wrap(
+                    TxDetailsPage(
+                      scrollController: scrollController,
+                      txStates: walletCtx.txStream,
+                      txDetails: txDetails,
+                      psbtMan: fsCtx.psbtManager,
+                    ),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    ),
+  ];
+}
+
 class TxList extends StatefulWidget {
   const TxList({super.key});
   @override
@@ -335,17 +833,16 @@ class _TxListState extends State<TxList> {
     final walletCtx = WalletContext.of(context);
     if (walletCtx == null) return SizedBox();
     final settingsCtx = SettingsContext.of(context)!;
-    final fsCtx = FrostsnapContext.of(context)!;
     final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
 
-    // TODO: This is a hack to scroll to top every time we switch wallets.
-    // There are better ways to do this but requires more involved changes.
     if (prevKey == null || walletCtx.keyId != prevKey) {
       prevKey = walletCtx.keyId;
       if (scrollController.hasClients) scrollController.jumpTo(0.0);
     }
 
     const scrolledUnderElevation = 1.0;
+    final homeCtx = HomeContext.of(context);
+    final isNarrowDisplay = MediaQuery.sizeOf(context).width < 840;
 
     return CustomScrollView(
       controller: scrollController,
@@ -355,6 +852,15 @@ class _TxListState extends State<TxList> {
           pinned: true,
           elevation: 0,
           surfaceTintColor: Colors.transparent,
+          leading: isNarrowDisplay
+              ? IconButton(
+                  icon: const Icon(Icons.menu),
+                  tooltip: 'Open menu',
+                  onPressed: () =>
+                      homeCtx?.scaffoldKey.currentState?.openDrawer(),
+                )
+              : null,
+          automaticallyImplyLeading: false,
           title: Text(frostKey?.keyName() ?? 'Unknown'),
           scrolledUnderElevation: scrolledUnderElevation,
           actionsPadding: EdgeInsets.only(right: 8),
@@ -371,139 +877,10 @@ class _TxListState extends State<TxList> {
             ),
           ],
         ),
-        PinnedHeaderSliver(
-          child: UpdatingBalance(
-            txStream: walletCtx.txStream,
-            atTopNotifier: atTopNotifier,
-            scrolledUnderElevation: scrolledUnderElevation,
-            expandedHeight: 144.0,
-            frostKey: frostKey,
-          ),
-        ),
-        SliverToBoxAdapter(child: StrandedCoinsBanner()),
-        StreamBuilder(
-          stream: MergeStream<void>([
-            walletCtx.signingSessionSignals,
-            // Also rebuild on canonical tx list changes since `unbroadcastedTxs` excludes from the
-            // canonical tx list.
-            walletCtx.txStream.map((_) => {}),
-          ]),
-          builder: (context, _) {
-            final now = DateTime.now();
-            final unbroadcastedTiles = coord
-                .unbroadcastedTxs(
-                  sWallet: walletCtx.wallet.superWallet,
-                  masterAppkey: walletCtx.masterAppkey,
-                )
-                .map((unbroadcastedTx) {
-                  final txDetails = TxDetailsModel(
-                    tx: unbroadcastedTx.tx,
-                    now: now,
-                  );
-                  final session = unbroadcastedTx.activeSession;
-                  if (session != null) {
-                    final signingState = session.state();
-                    return TxSentOrReceivedTile(
-                      onTap: () => showBottomSheetOrDialog(
-                        context,
-                        title: Text('Transaction Details'),
-                        builder: (context, scrollController) => walletCtx.wrap(
-                          TxDetailsPage(
-                            scrollController: scrollController,
-                            txStates: walletCtx.txStream,
-                            txDetails: txDetails,
-                            psbtMan: fsCtx.psbtManager,
-                            signingParams: RestoreSigning.of(
-                              sessionId: signingState.sessionId,
-                              masterAppkey: walletCtx.masterAppkey,
-                            ),
-                          ),
-                        ),
-                      ),
-                      txDetails: txDetails,
-                      signingState: signingState,
-                    );
-                  } else {
-                    return TxSentOrReceivedTile(
-                      onTap: () => showBottomSheetOrDialog(
-                        context,
-                        title: Text('Transaction Details'),
-                        builder: (context, scrollController) {
-                          // Null only if the session was forgotten between listing this
-                          // tile and tapping it; then there is nothing to broadcast and
-                          // the plain view is the honest screen.
-                          final params = SigningFinished.of(
-                            sessionId: unbroadcastedTx.sessionId,
-                            masterAppkey: walletCtx.masterAppkey,
-                          );
-                          return walletCtx.wrap(
-                            params == null
-                                ? TxDetailsPage(
-                                    scrollController: scrollController,
-                                    txStates: walletCtx.txStream,
-                                    txDetails: txDetails,
-                                    psbtMan: fsCtx.psbtManager,
-                                  )
-                                : TxDetailsPage.needsBroadcast(
-                                    scrollController: scrollController,
-                                    txStates: walletCtx.txStream,
-                                    txDetails: txDetails,
-                                    signingParams: params,
-                                    psbtMan: fsCtx.psbtManager,
-                                  ),
-                          );
-                        },
-                      ),
-                      txDetails: txDetails,
-                    );
-                  }
-                });
-
-            return SliverVisibility(
-              visible: unbroadcastedTiles.isNotEmpty,
-              sliver: SliverList.list(children: unbroadcastedTiles.toList()),
-            );
-          },
-        ),
-        SliverSafeArea(
-          top: false,
-          sliver: StreamBuilder(
-            stream: walletCtx.txStream,
-            builder: (context, snapshot) {
-              if (!snapshot.hasData) {
-                return SliverToBoxAdapter(
-                  child: Center(child: CircularProgressIndicator()),
-                );
-              }
-              final txState = snapshot.data!;
-              final transactions = txState.txs;
-              final now = DateTime.now();
-              return SliverList.builder(
-                itemCount: transactions.length,
-                itemBuilder: (context, index) {
-                  final txDetails = TxDetailsModel(
-                    tx: transactions[index],
-                    now: now,
-                  );
-                  return TxSentOrReceivedTile(
-                    txDetails: txDetails,
-                    onTap: () => showBottomSheetOrDialog(
-                      context,
-                      title: Text('Transaction Details'),
-                      builder: (context, scrollController) => walletCtx.wrap(
-                        TxDetailsPage(
-                          scrollController: scrollController,
-                          txStates: walletCtx.txStream,
-                          txDetails: txDetails,
-                          psbtMan: fsCtx.psbtManager,
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              );
-            },
-          ),
+        ...walletTxSlivers(
+          context: context,
+          atTopNotifier: atTopNotifier,
+          scrolledUnderElevation: scrolledUnderElevation,
         ),
       ],
     );
@@ -980,6 +1357,7 @@ class UpdatingBalance extends StatefulWidget {
   final FrostKey? frostKey;
   final double? scrolledUnderElevation;
   final double expandedHeight;
+  final bool showBackupBanner;
 
   const UpdatingBalance({
     super.key,
@@ -988,6 +1366,7 @@ class UpdatingBalance extends StatefulWidget {
     this.frostKey,
     this.scrolledUnderElevation,
     this.expandedHeight = 180.0,
+    this.showBackupBanner = true,
   });
 
   @override
@@ -1112,7 +1491,7 @@ class _UpdatingBalanceState extends State<UpdatingBalance> {
               ),
             ),
           ),
-          if (frostKey != null)
+          if (widget.showBackupBanner && frostKey != null)
             Align(
               alignment: Alignment.topLeft,
               child: BackupWarningBanner(frostKey: frostKey, shrink: !atTop),

@@ -8,6 +8,7 @@ import 'package:frostsnap/src/rust/api/name.dart';
 class EnterWalletNameView extends StatefulWidget {
   final String? initialWalletName;
   final BitcoinNetwork? initialBitcoinNetwork;
+  final String? intro;
   final ValueChanged<bool>? onChanged;
   final void Function(String walletName, BitcoinNetwork network) onSubmit;
 
@@ -17,6 +18,7 @@ class EnterWalletNameView extends StatefulWidget {
     this.onChanged,
     this.initialWalletName,
     this.initialBitcoinNetwork,
+    this.intro,
   });
 
   @override
@@ -81,7 +83,8 @@ class EnterWalletNameViewState extends State<EnterWalletNameView> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(
-            "Enter the wallet name from your physical backup. If it\'s missing or unreadable, choose another name.",
+            widget.intro ??
+                "Enter the wallet name from your physical backup. If it's missing or unreadable, choose another name.",
             style: theme.textTheme.bodyMedium,
           ),
           const SizedBox(height: 24),

@@ -27,12 +27,17 @@ class WalletSendPage extends StatefulWidget {
   final MasterAppkey masterAppkey;
   final double initialFeerate;
   final ScrollController? scrollController;
+  final void Function(UnsignedTx unsignedTx, List<DeviceId> selectedDevices)?
+  onTxReady;
+  final bool remoteSigning;
   const WalletSendPage({
     super.key,
     required this.superWallet,
     required this.masterAppkey,
     this.initialFeerate = 3.0,
     this.scrollController,
+    this.onTxReady,
+    this.remoteSigning = false,
   });
 
   BuildTxState buildTx() {
@@ -630,10 +635,11 @@ class _WalletSendPageState extends State<WalletSendPage> {
   }
 
   void amountDone(BuildContext context) {
+    final SendPlan builtPlan;
     try {
-      final plan = state.tryFinish();
-      selection.requireNonces(nonces: plan.inputCount());
-      this.plan = plan;
+      builtPlan = state.tryFinish();
+      selection.requireNonces(nonces: builtPlan.inputCount());
+      plan = builtPlan;
     } on TryFinishTxError catch (e) {
       final why = switch (e) {
         TryFinishTxError.missingFeerate => 'No feerate',
@@ -641,6 +647,21 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.insufficientBalance => 'Insufficient Balance',
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
+      return;
+    }
+    if (widget.remoteSigning) {
+      final UnsignedTx unsignedTx;
+      try {
+        unsignedTx = widget.superWallet.commitSend(
+          coord: coord,
+          plan: builtPlan,
+        );
+      } catch (e) {
+        showErrorSnackbar(context, 'Wallet changed while building: $e');
+        return;
+      }
+      widget.onTxReady?.call(unsignedTx, const []);
+      Navigator.pop(context);
       return;
     }
     nextPageOrPop(null);

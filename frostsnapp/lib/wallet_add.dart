@@ -1,12 +1,24 @@
 import 'package:flutter/material.dart';
+import 'package:frostsnap/animated_check.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/fullscreen_dialog_scaffold.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/invite_link_input.dart';
+import 'package:frostsnap/join_link.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/nostr_chat/nostr_state.dart';
+import 'package:frostsnap/org_keygen_page.dart';
+import 'package:frostsnap/recovery/remote_recovery_page.dart';
+import 'package:frostsnap/recovery/restore_chooser.dart';
 import 'package:frostsnap/restoration.dart';
+import 'package:frostsnap/secure_key_provider.dart';
+import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/nostr.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/wallet_create.dart';
 
-enum AddType { newWallet, recoverWallet }
+enum AddType { newWallet, recoverWallet, joinFromLink }
 
 enum VerticalButtonGroupPosition { top, bottom, middle, single }
 
@@ -40,29 +52,51 @@ class WalletAddColumn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (showNewToFrostsnap) buildTitle(context, text: 'Create wallet'),
-        buildCard(
-          context,
-          action: () => onPressed(AddType.newWallet),
-          emphasize: true,
-          isThreeLine: true,
-          icon: Icon(Icons.add_rounded, size: iconSize),
-          title: 'Create a multi-sig wallet',
-          subtitle: 'Set up a secure wallet using multiple Frostsnap devices',
-        ),
-        buildTitle(context, text: 'Restore wallet'),
-        buildCard(
-          context,
-          action: () => onPressed(AddType.recoverWallet),
-          isThreeLine: true,
-          icon: Icon(Icons.restore_rounded, size: iconSize),
-          title: 'Restore wallet',
-          subtitle: 'Use an existing device key or load a physical backup',
-        ),
-      ],
+    final settingsCtx = SettingsContext.of(context);
+    return StreamBuilder<DeveloperSettings>(
+      stream: settingsCtx?.developerSettings,
+      initialData: DeveloperSettings(
+        developerMode: settingsCtx?.settings.isInDeveloperMode() ?? false,
+      ),
+      builder: (context, snap) {
+        final devMode = snap.data?.developerMode ?? false;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (showNewToFrostsnap) buildTitle(context, text: 'Add a wallet'),
+            buildCard(
+              context,
+              action: () => onPressed(AddType.newWallet),
+              emphasize: true,
+              isThreeLine: true,
+              icon: const Icon(Icons.add_rounded, size: iconSize),
+              title: 'Create a multi-sig wallet',
+              subtitle:
+                  'Set up a secure wallet using multiple Frostsnap devices',
+            ),
+            buildCard(
+              context,
+              action: () => onPressed(AddType.recoverWallet),
+              isThreeLine: true,
+              icon: const Icon(Icons.restore_rounded, size: iconSize),
+              title: 'Restore a wallet',
+              subtitle: devMode
+                  ? 'Bring a wallet back from keys, backups, or other people'
+                  : 'Use an existing device key or load a physical backup',
+            ),
+            if (devMode)
+              buildCard(
+                context,
+                action: () => onPressed(AddType.joinFromLink),
+                isThreeLine: true,
+                icon: const Icon(Icons.link_rounded, size: iconSize),
+                title: 'Join with invite link',
+                subtitle:
+                    'Wallet, keygen, or recovery — the link tells us which',
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -76,13 +110,15 @@ class WalletAddColumn extends StatelessWidget {
     final theme = Theme.of(context);
     return ListTile(
       dense: true,
-      contentPadding: EdgeInsets.symmetric(horizontal: 16).copyWith(top: 12),
+      contentPadding: const EdgeInsets.symmetric(
+        horizontal: 16,
+      ).copyWith(top: 12),
       title: Text.rich(
         TextSpan(
           text: text,
           children: showInfoIcon
               ? [
-                  TextSpan(text: ' '),
+                  const TextSpan(text: ' '),
                   WidgetSpan(
                     child: Icon(
                       Icons.info_outline_rounded,
@@ -127,9 +163,9 @@ class WalletAddColumn extends StatelessWidget {
       textColor: emphasize ? onEmphasisColor : onColor,
       iconColor: emphasize ? onEmphasisColor : onColor,
       onTap: action,
-      contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       leading: icon,
-      trailing: Icon(Icons.chevron_right_rounded),
+      trailing: const Icon(Icons.chevron_right_rounded),
       title: Text(title),
       isThreeLine: isThreeLine,
       subtitle: Text.rich(
@@ -138,7 +174,7 @@ class WalletAddColumn extends StatelessWidget {
           children: subsubtitle == null
               ? null
               : [
-                  TextSpan(text: '\n'),
+                  const TextSpan(text: '\n'),
                   TextSpan(
                     text: subsubtitle,
                     style: TextStyle(
@@ -175,19 +211,63 @@ class WalletAddColumn extends StatelessWidget {
 
   static void showWalletCreateDialog(BuildContext context) async {
     final homeCtx = HomeContext.of(context)!;
+    final devMode =
+        SettingsContext.of(context)?.settings.isInDeveloperMode() ?? false;
 
-    final asRef = await MaybeFullscreenDialog.show<AccessStructureRef>(
-      context: context,
-      barrierDismissible: false,
-      child: WalletCreatePage(),
-    );
+    AccessStructureRef? asRef;
+    if (!devMode) {
+      asRef = await MaybeFullscreenDialog.show<AccessStructureRef>(
+        context: context,
+        barrierDismissible: false,
+        child: WalletCreatePage(),
+      );
+    } else {
+      final nostrClient = await NostrContext.of(context).nostrClient;
+      if (!context.mounted) return;
+      final choice = await MaybeFullscreenDialog.show<WalletTypeChoice>(
+        context: context,
+        barrierDismissible: false,
+        child: OrgKeygenPage(nostrClient: nostrClient),
+      );
+      if (!context.mounted || choice == null) return;
+
+      switch (choice) {
+        case WalletTypeChoicePersonal():
+          asRef = await MaybeFullscreenDialog.show<AccessStructureRef>(
+            context: context,
+            barrierDismissible: false,
+            child: WalletCreatePage(),
+          );
+        case WalletTypeChoiceOrganisation(:final accessStructureRef):
+          asRef = accessStructureRef;
+      }
+    }
 
     if (!context.mounted || asRef == null) return;
-    // Wallet-create page has popped. Wait for the user to unplug the
-    // devices (no-op if nothing is connected) before opening the new wallet.
     await showUnplugDevicesDialog(context);
     if (!context.mounted) return;
     homeCtx.openNewlyCreatedWallet(asRef.keyId);
+  }
+
+  static Future<void> showRestoreChooserDialog(BuildContext context) async {
+    final devMode =
+        SettingsContext.of(context)?.settings.isInDeveloperMode() ?? false;
+    if (!devMode) {
+      showWalletRecoverDialog(context);
+      return;
+    }
+    final choice = await MaybeFullscreenDialog.show<RestoreChoice>(
+      context: context,
+      barrierDismissible: true,
+      child: const RestoreChooser(),
+    );
+    if (choice == null || !context.mounted) return;
+    switch (choice) {
+      case RestoreChoice.local:
+        showWalletRecoverDialog(context);
+      case RestoreChoice.remote:
+        await showRemoteRecoveryDialog(context);
+    }
   }
 
   static void showWalletRecoverDialog(BuildContext context) async {
@@ -204,6 +284,35 @@ class WalletAddColumn extends StatelessWidget {
     await coord.cancelProtocol();
     if (restorationId == null) return;
     homeCtx.walletListController.selectRecoveringWallet(restorationId);
+  }
+
+  static Future<void> showRemoteRecoveryDialog(BuildContext context) async {
+    final homeCtx = HomeContext.of(context)!;
+    final nostrClient = await NostrContext.of(context).nostrClient;
+    if (!context.mounted) return;
+    final asRef = await MaybeFullscreenDialog.show<AccessStructureRef>(
+      context: context,
+      barrierDismissible: false,
+      child: RemoteRecoveryPage.create(coord: coord, nostrClient: nostrClient),
+    );
+    if (asRef == null || !context.mounted) return;
+    await showUnplugDevicesDialog(context);
+    if (!context.mounted) return;
+    homeCtx.openNewlyCreatedWallet(asRef.keyId);
+  }
+
+  static void showJoinFromLinkDialog(
+    BuildContext context, {
+    String? initialLink,
+  }) async {
+    final homeCtx = HomeContext.of(context)!;
+    final keyId = await MaybeFullscreenDialog.show<KeyId>(
+      context: context,
+      child: JoinLinkPage(initialLink: initialLink),
+    );
+    if (keyId != null && context.mounted) {
+      homeCtx.openNewlyCreatedWallet(keyId);
+    }
   }
 
   static void showAddKeyDialog(
@@ -228,7 +337,302 @@ Function(AddType) makeOnPressed(BuildContext context) {
       case AddType.newWallet:
         WalletAddColumn.showWalletCreateDialog(context);
       case AddType.recoverWallet:
-        WalletAddColumn.showWalletRecoverDialog(context);
+        WalletAddColumn.showRestoreChooserDialog(context);
+      case AddType.joinFromLink:
+        WalletAddColumn.showJoinFromLinkDialog(context);
     }
   };
+}
+
+enum _JoinState { input, loading, success, error }
+
+/// Universal join-via-link entry point accepting any `frostsnap://…` invite.
+class JoinLinkPage extends StatefulWidget {
+  final String? initialLink;
+
+  const JoinLinkPage({super.key, this.initialLink});
+
+  @override
+  State<JoinLinkPage> createState() => _JoinLinkPageState();
+}
+
+class _JoinLinkPageState extends State<JoinLinkPage> {
+  late final TextEditingController _controller;
+  _JoinState _state = _JoinState.input;
+  String? _error;
+  String? _walletName;
+  KeyId? _keyId;
+  String? _invalidLinkError;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialLink ?? '');
+    if (widget.initialLink != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _submit());
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final link = _controller.text.trim();
+    if (link.isEmpty) return;
+
+    final kind = classifyJoinLink(link);
+    if (kind == LinkKind.unknown) {
+      setState(
+        () => _invalidLinkError = 'Not a valid frostsnap:// invite link',
+      );
+      return;
+    }
+
+    setState(() {
+      _state = _JoinState.loading;
+      _error = null;
+      _invalidLinkError = null;
+    });
+
+    try {
+      final KeyId? keyId;
+      switch (kind) {
+        case LinkKind.channel:
+          keyId = await _joinChannel(link);
+        case LinkKind.keygen:
+          keyId = await _joinKeygen(link);
+        case LinkKind.recovery:
+          keyId = await _joinRecovery(link);
+        case LinkKind.unknown:
+          throw StateError('unreachable — filtered above');
+      }
+      if (keyId == null) {
+        if (mounted) setState(() => _state = _JoinState.input);
+        return;
+      }
+      _keyId = keyId;
+      _walletName = coord.getFrostKey(keyId: keyId)?.keyName() ?? 'Wallet';
+      if (!mounted) return;
+      setState(() => _state = _JoinState.success);
+      await Future.delayed(const Duration(milliseconds: 1200));
+      if (mounted) Navigator.pop(context, _keyId);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _state = _JoinState.error;
+        _error = e.toString();
+      });
+    }
+  }
+
+  Future<KeyId?> _joinChannel(String link) async {
+    final nostr = NostrContext.of(context);
+    final identity = await nostr.ensureIdentity(context);
+    if (identity == null || !mounted) return null;
+    final encryptionKey = await SecureKeyProvider.getEncryptionKey();
+    if (!mounted) return null;
+    final client = await nostr.nostrClient;
+    if (!mounted) return null;
+    final keyId = await client.joinFromLink(
+      coord: coord,
+      channelSecret: parseFrostsnapLink(link: link).secret,
+      encryptionKey: encryptionKey,
+    );
+    if (!mounted) return keyId;
+    final frostKey = coord.getFrostKey(keyId: keyId);
+    if (frostKey != null) {
+      final asRef = frostKey.accessStructures().first.accessStructureRef();
+      await nostr.nostrSettings.setCoordinationUiEnabled(
+        accessStructureRef: asRef,
+        enabled: true,
+      );
+    }
+    return keyId;
+  }
+
+  Future<KeyId?> _joinKeygen(String link) async {
+    final client = await NostrContext.of(context).nostrClient;
+    if (!mounted) return null;
+    final asRef = await OrgKeygenPage.dispatchKeygenJoin(
+      context: context,
+      nostrClient: client,
+      link: link,
+    );
+    return asRef?.keyId;
+  }
+
+  Future<KeyId?> _joinRecovery(String link) async {
+    final client = await NostrContext.of(context).nostrClient;
+    if (!mounted) return null;
+    final asRef = await RemoteRecoveryPage.dispatchJoin(
+      context: context,
+      coord: coord,
+      nostrClient: client,
+      link: link,
+    );
+    return asRef?.keyId;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return switch (_state) {
+      _JoinState.input => _buildInputStep(context),
+      _JoinState.loading => _buildLoadingStep(context),
+      _JoinState.success => _buildSuccessStep(context),
+      _JoinState.error => _buildErrorStep(context),
+    };
+  }
+
+  MultiStepDialogScaffold _buildInputStep(BuildContext context) {
+    final theme = Theme.of(context);
+    return MultiStepDialogScaffold(
+      stepKey: _JoinState.input,
+      title: const Text('Join with invite link'),
+      showClose: true,
+      body: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.link_rounded,
+              size: 64,
+              color: theme.colorScheme.primary,
+            ),
+            const SizedBox(height: 24),
+            Text(
+              'Paste or scan any Frostsnap invite — a shared wallet, a keygen '
+              'session, or a recovery lobby.',
+              style: theme.textTheme.bodyLarge,
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 24),
+            InviteLinkInput(
+              controller: _controller,
+              onSubmit: _submit,
+              errorText: _invalidLinkError,
+              hintText: 'frostsnap://…',
+            ),
+          ],
+        ),
+      ),
+      footer: Align(
+        alignment: Alignment.centerRight,
+        child: FilledButton.icon(
+          onPressed: _submit,
+          icon: const Icon(Icons.login_rounded),
+          label: const Text('Join'),
+        ),
+      ),
+    );
+  }
+
+  MultiStepDialogScaffold _buildLoadingStep(BuildContext context) {
+    final theme = Theme.of(context);
+    return MultiStepDialogScaffold(
+      stepKey: _JoinState.loading,
+      title: const Text('Joining…'),
+      showClose: true,
+      body: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 64,
+              height: 64,
+              child: CircularProgressIndicator(strokeWidth: 3),
+            ),
+            const SizedBox(height: 24),
+            Text(
+              'Joining session…',
+              style: theme.textTheme.headlineSmall,
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            const Text('Connecting…', textAlign: TextAlign.center),
+          ],
+        ),
+      ),
+    );
+  }
+
+  MultiStepDialogScaffold _buildSuccessStep(BuildContext context) {
+    final theme = Theme.of(context);
+    return MultiStepDialogScaffold(
+      stepKey: _JoinState.success,
+      title: const Text('Joined'),
+      body: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const AnimatedCheckCircle(size: 64),
+            const SizedBox(height: 24),
+            Text(
+              _walletName ?? 'Wallet',
+              style: theme.textTheme.headlineSmall,
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            const Text('Joined successfully', textAlign: TextAlign.center),
+          ],
+        ),
+      ),
+    );
+  }
+
+  MultiStepDialogScaffold _buildErrorStep(BuildContext context) {
+    final theme = Theme.of(context);
+    return MultiStepDialogScaffold(
+      stepKey: _JoinState.error,
+      title: const Text('Error'),
+      showClose: true,
+      body: SliverToBoxAdapter(
+        child: Container(
+          decoration: BoxDecoration(
+            color: theme.colorScheme.errorContainer,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.error_outline_rounded,
+                size: 64,
+                color: theme.colorScheme.onErrorContainer,
+              ),
+              const SizedBox(height: 24),
+              Text(
+                'Failed to join',
+                style: theme.textTheme.headlineSmall?.copyWith(
+                  color: theme.colorScheme.onErrorContainer,
+                ),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 16),
+              Text(
+                _error ?? 'Unknown error',
+                style: TextStyle(color: theme.colorScheme.onErrorContainer),
+                textAlign: TextAlign.center,
+              ),
+            ],
+          ),
+        ),
+      ),
+      footer: Align(
+        alignment: Alignment.centerRight,
+        child: FilledButton.icon(
+          onPressed: () => setState(() => _state = _JoinState.input),
+          icon: const Icon(Icons.refresh),
+          label: const Text('Try Again'),
+          style: FilledButton.styleFrom(
+            backgroundColor: theme.colorScheme.error,
+            foregroundColor: theme.colorScheme.onError,
+          ),
+        ),
+      ),
+    );
+  }
 }
