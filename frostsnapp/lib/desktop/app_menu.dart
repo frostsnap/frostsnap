@@ -34,6 +34,9 @@ List<AppMenu> appMenus(
       const AppMenuItem('Settings…', OpenSettingsIntent()),
   ]),
   AppMenu('View', [
+    const AppMenuItem('Transactions', ShowTransactionsIntent()),
+    const AppMenuItem('Coins', ShowCoinsIntent()),
+    const AppMenuItem('Addresses', ShowAddressesIntent()),
     AppMenuItem(
       balanceHidden ? 'Show Balance' : 'Hide Balance',
       const ToggleHideBalanceIntent(),

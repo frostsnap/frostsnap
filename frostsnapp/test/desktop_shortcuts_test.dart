@@ -10,6 +10,8 @@ import 'package:frostsnap/settings.dart';
 
 import 'support/fakes.dart';
 
+import 'support/native_menu.dart';
+
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 final linux = TargetPlatformVariant.only(TargetPlatform.linux);
 final materialMenus = TargetPlatformVariant({
@@ -34,6 +36,9 @@ class CommandLog {
     newWallet: _count('newWallet'),
     openSettings: _count('openSettings'),
     toggleHideBalance: _count('toggleHideBalance'),
+    showTransactions: walletSelected ? _count('showTransactions') : null,
+    showCoins: walletSelected ? _count('showCoins') : null,
+    showAddresses: walletSelected ? _count('showAddresses') : null,
     openPsbt: walletSelected ? _count('openPsbt') : null,
     send: walletSelected ? _count('send') : null,
     receive: walletSelected ? _count('receive') : null,
@@ -44,47 +49,6 @@ Future<void> setWindow(WidgetTester tester, Size size) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
-}
-
-/// The native macOS menu as last sent to the platform.
-class NativeMenu {
-  List<Object?> menus = const [];
-
-  NativeMenu(WidgetTester tester) {
-    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-      SystemChannels.menu,
-      (call) async {
-        if (call.method == 'Menu.setMenus') {
-          menus = (call.arguments as Map)['0'] as List<Object?>;
-        }
-        return null;
-      },
-    );
-  }
-
-  Map<Object?, Object?>? item(String label, [List<Object?>? within]) {
-    for (final entry in (within ?? menus).cast<Map<Object?, Object?>>()) {
-      if (entry['label'] == label) return entry;
-      final children = entry['children'];
-      if (children is List<Object?>) {
-        final found = item(label, children);
-        if (found != null) return found;
-      }
-    }
-    return null;
-  }
-
-  Future<void> select(WidgetTester tester, String label) async {
-    final id = item(label)!['id'];
-    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
-      SystemChannels.menu.name,
-      SystemChannels.menu.codec.encodeMethodCall(
-        MethodCall('Menu.selectedCallback', id),
-      ),
-      (_) {},
-    );
-    await tester.pump();
-  }
 }
 
 Future<void> chord(
@@ -156,6 +120,9 @@ void main() {
     await chord(tester, meta, LogicalKeyboardKey.keyO);
     await chord(tester, meta, LogicalKeyboardKey.keyR);
     await chord(tester, meta, LogicalKeyboardKey.comma);
+    await chord(tester, meta, LogicalKeyboardKey.digit1);
+    await chord(tester, meta, LogicalKeyboardKey.digit2);
+    await chord(tester, meta, LogicalKeyboardKey.digit3);
     await chord(tester, meta, LogicalKeyboardKey.keyH, shift: true);
 
     expect(log.counts, {
@@ -163,6 +130,9 @@ void main() {
       'openPsbt': 1,
       'receive': 1,
       'openSettings': 1,
+      'showTransactions': 1,
+      'showCoins': 1,
+      'showAddresses': 1,
       'toggleHideBalance': 1,
     });
   }, variant: macOS);
@@ -533,5 +503,56 @@ void main() {
     await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.keyS);
     await menu.select(tester, 'Send…');
     expect(log.counts, {'send': 3});
+  }, variant: macOS);
+
+  testWidgets('the View menu switches to Coins and Addresses like the keys', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    final menu = NativeMenu(tester);
+    final log = CommandLog();
+    await tester.pumpWidget(harness(log.commands()));
+
+    await menu.select(tester, 'Coins');
+    await menu.select(tester, 'Addresses');
+    await menu.select(tester, 'Transactions');
+    expect(log.counts, {
+      'showCoins': 1,
+      'showAddresses': 1,
+      'showTransactions': 1,
+    });
+    expect(
+      [
+        for (final label in ['Transactions', 'Coins', 'Addresses'])
+          menu.item(label)!['shortcutTrigger'],
+      ],
+      [
+        LogicalKeyboardKey.digit1.keyId,
+        LogicalKeyboardKey.digit2.keyId,
+        LogicalKeyboardKey.digit3.keyId,
+      ],
+    );
+  }, variant: macOS);
+
+  testWidgets('⌘2 does nothing while a dialog is open', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    final log = CommandLog();
+    late BuildContext home;
+    await tester.pumpWidget(
+      harness(
+        log.commands(),
+        body: Builder(
+          builder: (context) {
+            home = context;
+            return const Text('home');
+          },
+        ),
+      ),
+    );
+    showDialog<void>(context: home, builder: (_) => const Text('dialog'));
+    await tester.pumpAndSettle();
+    await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.digit2);
+    await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.digit3);
+    expect(log.counts, isEmpty);
   }, variant: macOS);
 }

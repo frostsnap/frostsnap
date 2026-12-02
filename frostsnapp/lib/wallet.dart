@@ -241,7 +241,8 @@ class WalletHome extends StatelessWidget {
 
     final settingsCtx = SettingsContext.of(context)!;
     final page = ListenableBuilder(
-      listenable: walletListController,
+      // The view on screen decides which view commands are greyed out.
+      listenable: Listenable.merge([walletListController, homeCtx.walletViews]),
       // Phones bind no commands, so they need not look the wallet up.
       builder: (context, frame) => !isDesktopLayout()
           ? frame!
