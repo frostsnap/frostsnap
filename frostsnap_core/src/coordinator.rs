@@ -42,7 +42,9 @@ pub mod signing;
 pub use coordinator_to_user::*;
 pub use keys::BeginKeygen;
 use signing::SigningMutation;
-pub use signing::{ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness};
+pub use signing::{
+    FromBinoncesError, ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness,
+};
 
 pub const MIN_NONCES_BEFORE_REQUEST: u32 = NONCE_BATCH_SIZE / 2;
 
@@ -1968,6 +1970,10 @@ pub enum StartSignError {
     /// arrived with different access structure or sign task than the
     /// first. Remote sessions commit to those values at offer time.
     ConflictingRemoteSignSession,
+    InvalidBinonces(FromBinoncesError),
+    /// The confirmed binonce set doesn't carry the binonces this device reserved, under its
+    /// own share index, so the device's share could never verify.
+    ReservationNotInSession,
 }
 
 impl fmt::Display for StartSignError {
@@ -2010,6 +2016,11 @@ impl fmt::Display for StartSignError {
             StartSignError::ConflictingRemoteSignSession => write!(
                 f,
                 "a remote sign session with this id was offered with different access structure or sign task"
+            ),
+            StartSignError::InvalidBinonces(e) => write!(f, "invalid remote signing binonces: {e}"),
+            StartSignError::ReservationNotInSession => write!(
+                f,
+                "the signing session doesn't include the nonces this device reserved"
             ),
         }
     }

@@ -346,13 +346,23 @@ impl SigningEventTree {
                         .flat_map(|oid| state.offers[oid].binonces.iter().cloned())
                         .collect();
 
-                    let session_id = GroupSignReq::from_binonces(
+                    let session_id = match GroupSignReq::from_binonces(
                         state.sign_task.clone(),
                         self.key_context.access_structure_id(),
                         &resolved_binonces,
                         &state.randomness,
-                    )
-                    .session_id();
+                    ) {
+                        Ok(req) => req.session_id(),
+                        Err(e) => {
+                            events.push(SigningEvent::Rejected {
+                                event_id: meta.event_id,
+                                author: meta.author,
+                                timestamp: meta.timestamp,
+                                reason: format!("invalid offer subset binonces: {e}"),
+                            });
+                            continue;
+                        }
+                    };
 
                     events.push(SigningEvent::Partial {
                         event_id: meta.event_id,
@@ -438,13 +448,22 @@ impl SigningEventTree {
             .iter()
             .flat_map(|rec| rec.binonces.iter().cloned())
             .collect();
-        let session_id = GroupSignReq::from_binonces(
+        let session_id = match GroupSignReq::from_binonces(
             state.sign_task.clone(),
             access_structure_id,
             &selected_binonces,
             &state.randomness,
-        )
-        .session_id();
+        ) {
+            Ok(req) => req.session_id(),
+            Err(e) => {
+                tracing::warn!(
+                    request_id = %request_id,
+                    error = %e,
+                    "failed to build GroupSignReq from selected binonces"
+                );
+                return None;
+            }
+        };
 
         state.confirmed = true;
         Some(SigningEvent::RoundConfirmed {

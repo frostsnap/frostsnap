@@ -229,6 +229,27 @@ pub enum RemoteSignStatus {
     },
 }
 
+/// True when `all_binonces` carries exactly the binonces `session` reserved, under the share
+/// index of `device_id`. Signing against any other set would spend the reserved nonces on a
+/// share that can never verify.
+fn binonces_include_reservation(
+    access_structure: &CoordAccessStructure,
+    device_id: DeviceId,
+    session: &RemoteSignSession,
+    all_binonces: &[ParticipantBinonces],
+) -> bool {
+    let Some(share_index) = access_structure
+        .device_to_share_indicies()
+        .get(&device_id)
+        .copied()
+    else {
+        return false;
+    };
+    all_binonces
+        .iter()
+        .any(|p| p.share_index == share_index && p.binonces == session.binonces)
+}
+
 /// Result of `offer_to_sign`.
 #[derive(Debug, Clone)]
 pub struct SignOffer {
@@ -376,20 +397,26 @@ impl FrostCoordinator {
         if all_binonces.len() < access_structure.threshold() as usize {
             return false;
         }
+        let Ok(group_request) = GroupSignReq::from_binonces(
+            session.sign_task.clone(),
+            session.access_structure_ref.access_structure_id,
+            all_binonces,
+            randomness,
+        ) else {
+            return false;
+        };
+        if group_request.agg_nonces.len() != session.binonces.len() {
+            return false;
+        }
+        if !binonces_include_reservation(access_structure, device_id, session, all_binonces) {
+            return false;
+        }
 
         match &session.status {
             RemoteSignStatus::Open => true,
             RemoteSignStatus::Used {
                 sign_session_id, ..
-            } => {
-                let group_request = GroupSignReq::from_binonces(
-                    session.sign_task.clone(),
-                    session.access_structure_ref.access_structure_id,
-                    all_binonces,
-                    randomness,
-                );
-                group_request.session_id() == *sign_session_id
-            }
+            } => group_request.session_id() == *sign_session_id,
             RemoteSignStatus::Completed { .. } => false,
         }
     }
@@ -449,7 +476,16 @@ impl FrostCoordinator {
             access_structure_id,
             all_binonces,
             randomness,
-        );
+        )
+        .map_err(StartSignError::InvalidBinonces)?;
+        if group_request.agg_nonces.len() != remote_session.binonces.len() {
+            return Err(StartSignError::InvalidBinonces(
+                FromBinoncesError::MismatchedBinonceCount {
+                    expected: remote_session.binonces.len(),
+                    got: group_request.agg_nonces.len(),
+                },
+            ));
+        }
         let session_id = group_request.session_id();
 
         // Before any mutation: the device's share may have been deleted since it offered.
@@ -457,6 +493,10 @@ impl FrostCoordinator {
             .complete_key
             .coord_share_decryption_contrib(access_structure_id, device_id, encryption_key)
             .ok_or(StartSignError::CouldntDecryptRootKey)?;
+        if !binonces_include_reservation(access_structure, device_id, &remote_session, all_binonces)
+        {
+            return Err(StartSignError::ReservationNotInSession);
+        }
 
         let local_nonces_for_device = match &remote_session.status {
             RemoteSignStatus::Open => {
@@ -466,7 +506,18 @@ impl FrostCoordinator {
                     all_binonces,
                     randomness,
                 )
-                .map_err(StartSignError::SignTask)?;
+                .map_err(|e| match e {
+                    BuildSignSessionsError::SignTask(e) => StartSignError::SignTask(e),
+                    BuildSignSessionsError::NotEnoughShares { got, threshold } => {
+                        StartSignError::NotEnoughDevicesSelected {
+                            selected: got,
+                            threshold: threshold as u16,
+                        }
+                    }
+                    BuildSignSessionsError::InvalidBinonces(e) => {
+                        StartSignError::InvalidBinonces(e)
+                    }
+                })?;
                 let local_nonces = BTreeMap::from([(device_id, remote_session.nonce_state)]);
                 let active = ActiveSignSession {
                     progress: sessions,
@@ -709,6 +760,7 @@ impl FrostCoordinator {
 #[derive(Debug, Clone)]
 pub enum CombineSignatureError {
     SignTask(SignTaskError),
+    InvalidBinonces(FromBinoncesError),
     NotEnoughShares { got: usize, threshold: usize },
     WrongNumberOfShares { got: usize, expected: usize },
     SharesDontMatchSigners,
@@ -719,6 +771,7 @@ impl fmt::Display for CombineSignatureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CombineSignatureError::SignTask(e) => write!(f, "{e}"),
+            CombineSignatureError::InvalidBinonces(e) => write!(f, "invalid binonces: {e}"),
             CombineSignatureError::NotEnoughShares { got, threshold } => {
                 write!(f, "not enough shares: got {got}, need {threshold}")
             }
@@ -736,16 +789,58 @@ impl fmt::Display for CombineSignatureError {
 #[cfg(feature = "std")]
 impl std::error::Error for CombineSignatureError {}
 
+enum BuildSignSessionsError {
+    SignTask(SignTaskError),
+    NotEnoughShares { got: usize, threshold: usize },
+    InvalidBinonces(FromBinoncesError),
+}
+
 fn build_sign_sessions(
     sign_task: &crate::WireSignTask,
     signing_key: &super::KeyContext,
     all_binonces: &[ParticipantBinonces],
     randomness: &RemoteSignRandomness,
-) -> Result<Vec<SignSessionProgress>, crate::sign_task::SignTaskError> {
+) -> Result<Vec<SignSessionProgress>, BuildSignSessionsError> {
     let checked_sign_task = sign_task
         .clone()
-        .check(signing_key.master_appkey(), signing_key.purpose)?;
+        .check(signing_key.master_appkey(), signing_key.purpose)
+        .map_err(BuildSignSessionsError::SignTask)?;
     let sign_items = checked_sign_task.sign_items();
+
+    if all_binonces.is_empty() {
+        return Err(BuildSignSessionsError::InvalidBinonces(
+            FromBinoncesError::EmptyParticipants,
+        ));
+    }
+    if sign_items.is_empty() {
+        return Err(BuildSignSessionsError::InvalidBinonces(
+            FromBinoncesError::EmptyBinonces,
+        ));
+    }
+    let mut seen_parties = BTreeSet::new();
+    for p in all_binonces {
+        if !seen_parties.insert(p.share_index) {
+            return Err(BuildSignSessionsError::InvalidBinonces(
+                FromBinoncesError::DuplicateShareIndex(p.share_index),
+            ));
+        }
+        if p.binonces.len() != sign_items.len() {
+            return Err(BuildSignSessionsError::InvalidBinonces(
+                FromBinoncesError::MismatchedBinonceCount {
+                    expected: sign_items.len(),
+                    got: p.binonces.len(),
+                },
+            ));
+        }
+    }
+    let threshold = signing_key.app_shared_key.key.threshold();
+    if seen_parties.len() < threshold {
+        return Err(BuildSignSessionsError::NotEnoughShares {
+            got: seen_parties.len(),
+            threshold,
+        });
+    }
+
     let frost = frost::new_without_nonce_generation::<Sha256>();
 
     Ok(sign_items
@@ -808,8 +903,15 @@ pub fn combine_signatures(
     randomness: &RemoteSignRandomness,
     all_shares: &[&ParticipantSignatureShares],
 ) -> Result<Vec<EncodedSignature>, CombineSignatureError> {
-    let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces, randomness)
-        .map_err(CombineSignatureError::SignTask)?;
+    let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces, randomness).map_err(
+        |e| match e {
+            BuildSignSessionsError::SignTask(e) => CombineSignatureError::SignTask(e),
+            BuildSignSessionsError::NotEnoughShares { got, threshold } => {
+                CombineSignatureError::NotEnoughShares { got, threshold }
+            }
+            BuildSignSessionsError::InvalidBinonces(e) => CombineSignatureError::InvalidBinonces(e),
+        },
+    )?;
     let n_signatures = sessions.len();
 
     // Every signer's nonce is in the aggregate nonce, so a missing or repeated signer makes the

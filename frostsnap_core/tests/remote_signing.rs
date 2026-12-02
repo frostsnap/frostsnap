@@ -137,7 +137,8 @@ fn two_coordinator_remote_signing() {
         access_structure_ref.access_structure_id,
         &all_binonces,
         &randomness,
-    );
+    )
+    .unwrap();
     let session_id = group_request.session_id();
     // The devices signed against a blinded nonce; the shares verifying below shows the
     // coordinators' sessions carry the same blinding.
@@ -155,6 +156,7 @@ fn two_coordinator_remote_signing() {
             &reversed,
             &randomness,
         )
+        .unwrap()
         .session_id(),
         session_id
     );
@@ -294,6 +296,7 @@ fn one_coordinator_signs_with_two_local_devices() {
         &all_binonces,
         &randomness,
     )
+    .unwrap()
     .session_id();
     assert_eq!(env.shares[&(0, session_id)].len(), 2);
 }
@@ -464,4 +467,392 @@ fn deleting_the_key_keeps_nonces_exposed_to_devices_consumed() {
     // Replays the pruned log, so this fails if the usage was stored on a row the deletion pruned.
     run.restart_coordinator();
     assert_eq!(available(&run, devices[0]), before - exposed);
+}
+
+#[test]
+fn remote_signing_functions_reject_malformed_and_short_binonces_without_panicking() {
+    use frostsnap_core::coordinator::signing::{FromBinoncesError, ParticipantBinonces};
+
+    let mut rng = ChaCha20Rng::from_seed([99u8; 32]);
+    let mut env = RemoteSigningEnv::default();
+    let mut run = Run::start_after_remote_keygen(
+        &[1, 1],
+        2,
+        "f12 bounds",
+        KeyPurpose::Test,
+        &mut env,
+        &mut rng,
+    );
+    run.replenish_all_nonces(2, &mut env, &mut rng);
+
+    let access_structure_ref = run.participants[0]
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let key_data = run.participants[0].coordinator.iter_keys().next().unwrap();
+    let access_structure = key_data
+        .get_access_structure(access_structure_ref.access_structure_id)
+        .unwrap();
+    let signing_key = frostsnap_core::coordinator::KeyContext {
+        app_shared_key: access_structure.app_shared_key(),
+        purpose: KeyPurpose::Test,
+    };
+
+    let sign_task = WireSignTask::Test {
+        message: "bounds check".into(),
+    };
+    let randomness = RemoteSignRandomness::random(&mut rng);
+    let id = RemoteSignSessionId::new([0x77; 32]);
+
+    let dev0 = *run.participants[0].devices.keys().next().unwrap();
+    let dev1 = *run.participants[1].devices.keys().next().unwrap();
+    let offer0 = run.participants[0]
+        .coordinator
+        .offer_to_sign(id, access_structure_ref, sign_task.clone(), dev0)
+        .unwrap()
+        .participant_binonces;
+    let offer1 = run.participants[1]
+        .coordinator
+        .offer_to_sign(id, access_structure_ref, sign_task.clone(), dev1)
+        .unwrap()
+        .participant_binonces;
+
+    // `verify_signature_shares` only answers yes or no, so its checks below prove nothing
+    // panics. The `combine_signatures` and `sign_with_nonce_reservation` checks pin the reason.
+    let dummy_share = ParticipantSignatureShares {
+        share_index: offer0.share_index,
+        signature_shares: vec![],
+    };
+
+    // 1. Empty binonces slice.
+    assert!(
+        !frostsnap_core::coordinator::remote_signing::verify_signature_shares(
+            &sign_task,
+            &signing_key,
+            &[],
+            &randomness,
+            &dummy_share,
+        )
+    );
+    assert!(matches!(
+        frostsnap_core::coordinator::remote_signing::combine_signatures(
+            sign_task.clone(),
+            &signing_key,
+            &[],
+            &randomness,
+            &[],
+        ),
+        Err(CombineSignatureError::InvalidBinonces(
+            FromBinoncesError::EmptyParticipants
+        ))
+    ));
+
+    // 2. Fewer than threshold participants (1 for threshold 2).
+    let below_threshold = vec![offer0.clone()];
+    assert!(
+        !frostsnap_core::coordinator::remote_signing::verify_signature_shares(
+            &sign_task,
+            &signing_key,
+            &below_threshold,
+            &randomness,
+            &dummy_share,
+        )
+    );
+    assert!(matches!(
+        frostsnap_core::coordinator::remote_signing::combine_signatures(
+            sign_task.clone(),
+            &signing_key,
+            &below_threshold,
+            &randomness,
+            &[&dummy_share],
+        ),
+        Err(CombineSignatureError::NotEnoughShares {
+            got: 1,
+            threshold: 2
+        })
+    ));
+
+    // 3. Duplicate share index (2 entries collapsing to 1 unique party < threshold).
+    let duplicate_party = vec![offer0.clone(), offer0.clone()];
+    assert!(
+        !frostsnap_core::coordinator::remote_signing::verify_signature_shares(
+            &sign_task,
+            &signing_key,
+            &duplicate_party,
+            &randomness,
+            &dummy_share,
+        )
+    );
+    assert!(matches!(
+        frostsnap_core::coordinator::remote_signing::combine_signatures(
+            sign_task.clone(),
+            &signing_key,
+            &duplicate_party,
+            &randomness,
+            &[&dummy_share],
+        ),
+        Err(CombineSignatureError::InvalidBinonces(
+            FromBinoncesError::DuplicateShareIndex(index)
+        )) if index == offer0.share_index
+    ));
+    assert!(!run.participants[0]
+        .coordinator
+        .can_sign_with_nonce_reservation(&duplicate_party, &randomness, id, dev0));
+    assert!(matches!(
+        run.participants[0].coordinator.sign_with_nonce_reservation(
+            id,
+            dev0,
+            &duplicate_party,
+            &randomness,
+            TEST_ENCRYPTION_KEY,
+        ),
+        Err(StartSignError::InvalidBinonces(
+            FromBinoncesError::DuplicateShareIndex(index)
+        )) if index == offer0.share_index
+    ));
+
+    // 4. Short / mismatched binonce vector (participant 1 has 0 binonces while task needs 1).
+    let short_peer = vec![
+        offer0.clone(),
+        ParticipantBinonces {
+            share_index: offer1.share_index,
+            binonces: vec![],
+        },
+    ];
+    assert!(
+        !frostsnap_core::coordinator::remote_signing::verify_signature_shares(
+            &sign_task,
+            &signing_key,
+            &short_peer,
+            &randomness,
+            &dummy_share,
+        )
+    );
+    let short_count = FromBinoncesError::MismatchedBinonceCount {
+        expected: 1,
+        got: 0,
+    };
+    assert!(matches!(
+        frostsnap_core::coordinator::remote_signing::combine_signatures(
+            sign_task.clone(),
+            &signing_key,
+            &short_peer,
+            &randomness,
+            &[&dummy_share],
+        ),
+        Err(CombineSignatureError::InvalidBinonces(e)) if e == short_count
+    ));
+    assert!(!run.participants[0]
+        .coordinator
+        .can_sign_with_nonce_reservation(&short_peer, &randomness, id, dev0));
+    assert!(matches!(
+        run.participants[0].coordinator.sign_with_nonce_reservation(
+            id,
+            dev0,
+            &short_peer,
+            &randomness,
+            TEST_ENCRYPTION_KEY,
+        ),
+        Err(StartSignError::InvalidBinonces(e)) if e == short_count
+    ));
+
+    // 5. Extra binonces (2 instead of 1).
+    let extra_nonces = vec![
+        ParticipantBinonces {
+            share_index: offer0.share_index,
+            binonces: vec![offer0.binonces[0], offer0.binonces[0]],
+        },
+        ParticipantBinonces {
+            share_index: offer1.share_index,
+            binonces: vec![offer1.binonces[0], offer1.binonces[0]],
+        },
+    ];
+    assert!(
+        !frostsnap_core::coordinator::remote_signing::verify_signature_shares(
+            &sign_task,
+            &signing_key,
+            &extra_nonces,
+            &randomness,
+            &dummy_share,
+        )
+    );
+    let extra_count = FromBinoncesError::MismatchedBinonceCount {
+        expected: 1,
+        got: 2,
+    };
+    assert!(matches!(
+        frostsnap_core::coordinator::remote_signing::combine_signatures(
+            sign_task.clone(),
+            &signing_key,
+            &extra_nonces,
+            &randomness,
+            &[&dummy_share],
+        ),
+        Err(CombineSignatureError::InvalidBinonces(e)) if e == extra_count
+    ));
+    assert!(!run.participants[0]
+        .coordinator
+        .can_sign_with_nonce_reservation(&extra_nonces, &randomness, id, dev0));
+    assert!(matches!(
+        run.participants[0].coordinator.sign_with_nonce_reservation(
+            id,
+            dev0,
+            &extra_nonces,
+            &randomness,
+            TEST_ENCRYPTION_KEY,
+        ),
+        Err(StartSignError::InvalidBinonces(e)) if e == extra_count
+    ));
+}
+
+#[test]
+fn signing_needs_the_reserved_binonces_under_the_devices_own_share_index() {
+    use frostsnap_core::coordinator::signing::ParticipantBinonces;
+
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([71u8; 32]);
+    let mut run = RunSingleCoordinator::start_after_keygen_and_nonces(
+        3,
+        2,
+        &mut env,
+        &mut rng,
+        2,
+        KeyPurpose::Test,
+    );
+    let devices: Vec<_> = run.devices.keys().copied().collect();
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let sign_task = WireSignTask::Test {
+        message: "own binonces".into(),
+    };
+    let id = RemoteSignSessionId::new([0x71; 32]);
+    let randomness = RemoteSignRandomness([0x72; 32]);
+    let offers: Vec<ParticipantBinonces> = devices
+        .iter()
+        .map(|&d| {
+            run.coordinator
+                .offer_to_sign(id, access_structure_ref, sign_task.clone(), d)
+                .unwrap()
+                .participant_binonces
+        })
+        .collect();
+
+    // A confirmed subset that leaves device 0 out.
+    let without_dev0 = vec![offers[1].clone(), offers[2].clone()];
+    // A confirmed subset that names device 0's share index with someone else's binonces.
+    let wrong_binonces = vec![
+        ParticipantBinonces {
+            share_index: offers[0].share_index,
+            binonces: offers[2].binonces.clone(),
+        },
+        offers[1].clone(),
+    ];
+
+    for all_binonces in [&without_dev0, &wrong_binonces] {
+        let staged_before = run.coordinator.staged_mutations().len();
+        assert!(!run.coordinator.can_sign_with_nonce_reservation(
+            all_binonces,
+            &randomness,
+            id,
+            devices[0]
+        ));
+        assert!(matches!(
+            run.coordinator.sign_with_nonce_reservation(
+                id,
+                devices[0],
+                all_binonces,
+                &randomness,
+                TEST_ENCRYPTION_KEY,
+            ),
+            Err(StartSignError::ReservationNotInSession)
+        ));
+        assert_eq!(
+            run.coordinator.staged_mutations().len(),
+            staged_before,
+            "a refused request must not consume the reserved nonces"
+        );
+    }
+
+    // The honest set that holds device 0's reservation still signs.
+    let with_dev0 = vec![offers[0].clone(), offers[1].clone()];
+    assert!(run.coordinator.can_sign_with_nonce_reservation(
+        &with_dev0,
+        &randomness,
+        id,
+        devices[0]
+    ));
+    run.coordinator
+        .sign_with_nonce_reservation(id, devices[0], &with_dev0, &randomness, TEST_ENCRYPTION_KEY)
+        .unwrap();
+}
+
+#[test]
+fn group_sign_req_from_binonces_validates_inputs() {
+    use core::num::NonZeroU32;
+    use frostsnap_core::coordinator::signing::{FromBinoncesError, ParticipantBinonces};
+    use frostsnap_core::message::GroupSignReq;
+    use frostsnap_core::AccessStructureId;
+    use schnorr_fun::{binonce::Nonce, frost::ShareIndex, fun::Point};
+
+    let task = WireSignTask::Test {
+        message: "validate".into(),
+    };
+    let as_id = AccessStructureId([0x11; 32]);
+    let randomness = RemoteSignRandomness([0x22; 32]);
+    let nonce = Nonce([Point::generator(), Point::generator()]);
+    let idx1 = ShareIndex::from(NonZeroU32::new(1).unwrap());
+    let idx2 = ShareIndex::from(NonZeroU32::new(2).unwrap());
+
+    assert_eq!(
+        GroupSignReq::from_binonces(task.clone(), as_id, &[], &randomness).unwrap_err(),
+        FromBinoncesError::EmptyParticipants
+    );
+
+    let empty_binonces = vec![ParticipantBinonces {
+        share_index: idx1,
+        binonces: vec![],
+    }];
+    assert_eq!(
+        GroupSignReq::from_binonces(task.clone(), as_id, &empty_binonces, &randomness).unwrap_err(),
+        FromBinoncesError::EmptyBinonces
+    );
+
+    let mismatched = vec![
+        ParticipantBinonces {
+            share_index: idx1,
+            binonces: vec![nonce, nonce],
+        },
+        ParticipantBinonces {
+            share_index: idx2,
+            binonces: vec![nonce],
+        },
+    ];
+    assert_eq!(
+        GroupSignReq::from_binonces(task.clone(), as_id, &mismatched, &randomness).unwrap_err(),
+        FromBinoncesError::MismatchedBinonceCount {
+            expected: 2,
+            got: 1
+        }
+    );
+
+    let duplicate = vec![
+        ParticipantBinonces {
+            share_index: idx1,
+            binonces: vec![nonce],
+        },
+        ParticipantBinonces {
+            share_index: idx1,
+            binonces: vec![nonce],
+        },
+    ];
+    assert_eq!(
+        GroupSignReq::from_binonces(task, as_id, &duplicate, &randomness).unwrap_err(),
+        FromBinoncesError::DuplicateShareIndex(idx1)
+    );
 }
