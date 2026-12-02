@@ -201,6 +201,9 @@ Future<bool> setupCoordinationChannel(
         final handle = await client.connectToChannel(
           identity: identity,
           params: params,
+          creationEventId: nostr.nostrSettings.creationEventId(
+            accessStructureId: asRef.accessStructureId,
+          ),
         );
         activeHandle = handle;
         if (cancelled || !context.mounted) {
@@ -224,6 +227,20 @@ Future<bool> setupCoordinationChannel(
               (event) {
                 if (event is ChannelEvent_ChannelState &&
                     !confirmed.isCompleted) {
+                  // The first creation event the channel accepted is the one later
+                  // connections pin.
+                  unawaited(
+                    nostr.nostrSettings
+                        .rememberCreationEvent(
+                          accessStructureId: asRef.accessStructureId,
+                          creationEventId: event.creationEventId,
+                        )
+                        .catchError((Object e) {
+                          debugPrint(
+                            "Couldn't save the channel's creation event: $e",
+                          );
+                        }),
+                  );
                   confirmed.complete();
                 }
               },

@@ -584,6 +584,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       final handle = await client.connectToChannel(
         identity: identity,
         params: widget.channelParams,
+        creationEventId: nostr.nostrSettings.creationEventId(
+          accessStructureId: widget.accessStructureRef.accessStructureId,
+        ),
       );
       if (!mounted || gen != _connectGeneration) {
         handle.close();
@@ -1094,7 +1097,25 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       ):
         _creationEventId = creationEventId;
         _participantShares = participants;
+        _rememberCreationEvent(creationEventId);
     }
+  }
+
+  /// Saves the first creation event the channel accepted, so later connections accept only
+  /// that one.
+  void _rememberCreationEvent(EventId creationEventId) {
+    final settings = _nostrContext?.nostrSettings;
+    if (settings == null) return;
+    unawaited(
+      settings
+          .rememberCreationEvent(
+            accessStructureId: widget.accessStructureRef.accessStructureId,
+            creationEventId: creationEventId,
+          )
+          .catchError((Object e) {
+            debugPrint("Couldn't save the channel's creation event: $e");
+          }),
+    );
   }
 
   List<ChannelParticipant> _participantShares = [];

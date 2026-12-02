@@ -701,6 +701,37 @@ impl NostrSettings {
         }
     }
 
+    /// The inner id of the wallet channel's creation event, as saved by
+    /// [`Self::remember_creation_event`]. A connection passes it on, so the channel accepts only
+    /// that event.
+    #[frb(sync)]
+    pub fn creation_event_id(&self, access_structure_id: AccessStructureId) -> Option<EventId> {
+        self.settings
+            .creation_events
+            .get(&access_structure_id)
+            .copied()
+    }
+
+    /// Saves the wallet channel's creation event from the first channel state, unless the
+    /// invite link or an earlier state saved one already.
+    pub fn remember_creation_event(
+        &mut self,
+        access_structure_id: AccessStructureId,
+        creation_event_id: EventId,
+    ) -> Result<()> {
+        if self
+            .settings
+            .creation_events
+            .contains_key(&access_structure_id)
+        {
+            return Ok(());
+        }
+        self.write(|st, update| {
+            st.remember_creation_event(access_structure_id, creation_event_id, update);
+            Ok(())
+        })
+    }
+
     /// Who owns which share of the wallet, as saved by [`Self::set_share_owners`]. Empty when
     /// this app never learned it.
     #[frb(sync)]
@@ -1109,15 +1140,22 @@ impl NostrClient {
         }
     }
 
+    /// Connects to a wallet's channel. `creation_event_id` is the creation event saved for the
+    /// wallet, from its invite link or its first channel state. When it's known, the channel
+    /// accepts no other.
     pub async fn connect_to_channel(
         &self,
         identity: &NostrIdentity,
         params: &ChannelConnectionParams,
+        creation_event_id: Option<EventId>,
     ) -> Result<ChannelHandle> {
         let key_context = params.key_context.clone();
-        let channel_client =
+        let mut channel_client =
             ChannelClient::new(params.key_context.clone(), params.init_data.clone())
                 .with_share_owners(params.share_owners.clone());
+        if let Some(creation_event_id) = creation_event_id {
+            channel_client = channel_client.with_creation_event_id(creation_event_id);
+        }
 
         Ok(ChannelHandle {
             bcast: Broadcast::<ChannelEvent>::default(),
@@ -1312,6 +1350,8 @@ fn new_lobby_invite(host: &Keys) -> LobbyInvite {
 #[frb(opaque)]
 pub struct ChannelInvite {
     init_data: ChannelInitData,
+    /// The creation event the link pinned. Saving the wallet saves it too.
+    creation_event_id: Option<EventId>,
 }
 
 /// Accepts a creation event only when it makes a valid invite for `channel_keys`.
@@ -1333,7 +1373,10 @@ fn pinned_invite_check(
 impl ChannelInvite {
     fn from_event(channel_keys: &ChannelKeys, event: &nostr_sdk::Event) -> Result<Self> {
         let init_data = frostsnap_nostr::channel_runner::decode_bincode::<ChannelInitData>(event)?;
-        Self::new(channel_keys, init_data)
+        Ok(Self {
+            creation_event_id: Some(event.id.into()),
+            ..Self::new(channel_keys, init_data)?
+        })
     }
 
     fn new(channel_keys: &ChannelKeys, init_data: ChannelInitData) -> Result<Self> {
@@ -1365,7 +1408,10 @@ impl ChannelInvite {
                 );
             }
         }
-        Ok(Self { init_data })
+        Ok(Self {
+            init_data,
+            creation_event_id: None,
+        })
     }
 
     #[frb(sync)]
@@ -1442,6 +1488,9 @@ impl ChannelInvite {
             })?
         };
         coord.0.emit_key_state();
+        if let Some(creation_event_id) = self.creation_event_id {
+            settings.remember_creation_event(as_ref.access_structure_id, creation_event_id)?;
+        }
         settings.add_share_owners(as_ref.access_structure_id, self.participants())?;
         settings.set_coordination_ui_enabled(as_ref, true)?;
         Ok(as_ref.key_id)
@@ -2576,6 +2625,33 @@ mod tests {
                 share_indices: vec![share(2)],
             });
         assert!(ChannelInvite::new(&keys, distinct).is_ok());
+    }
+
+    /// Saving a wallet from its invite saves the creation event the link pinned, so the
+    /// wallet's channel connections accept only that event.
+    #[test]
+    fn saving_an_invite_saves_the_pinned_creation_event() {
+        let coord = crate::api::coordinator::Coordinator(
+            (*crate::coordinator::test::ffi_coordinator()).clone(),
+        );
+        let (mut settings, _db) = working_settings();
+        let alice: PublicKey = Keys::generate().public_key().into();
+        let data = invite_data(alice, 17);
+        let keys = ChannelKeys::from_access_structure_id(&data.access_structure_id());
+        let event = data.to_channel_creation_event().unwrap();
+        let invite = ChannelInvite::from_event(&keys, &event).unwrap();
+
+        invite
+            .save(&coord, &mut settings, SymmetricKey([9; 32]))
+            .unwrap();
+
+        let asid = invite.access_structure_ref().access_structure_id;
+        assert_eq!(settings.creation_event_id(asid), Some(event.id.into()));
+        // A later channel state can't replace the pinned event.
+        settings
+            .remember_creation_event(asid, EventId([7; 32]))
+            .unwrap();
+        assert_eq!(settings.creation_event_id(asid), Some(event.id.into()));
     }
 
     /// An invite for a wallet this app already has must not change the wallet's owner list or

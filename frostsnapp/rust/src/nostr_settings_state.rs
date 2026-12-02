@@ -2,7 +2,7 @@ use crate::sealed_identity::SealedIdentity;
 use anyhow::{anyhow, Result};
 use frostsnap_coordinator::persist::Persist;
 use frostsnap_core::{AccessStructureId, AccessStructureRef, KeyId};
-use frostsnap_nostr::{NostrIdentity, PublicKey};
+use frostsnap_nostr::{EventId, NostrIdentity, PublicKey};
 use nostr_sdk::RelayUrl;
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
@@ -45,6 +45,9 @@ pub struct NostrSettingsState {
     /// Who owns which share of each wallet, as learned from the keygen or recovery this app took
     /// part in, or from the invite it joined with.
     pub share_owners: HashMap<AccessStructureId, ShareOwners>,
+    /// The inner id of each wallet channel's creation event, from the invite link the app joined
+    /// with or the first one the channel accepted. Later connections accept only that event.
+    pub creation_events: HashMap<AccessStructureId, EventId>,
 }
 
 /// Each member's public key with the share indices they own.
@@ -161,6 +164,10 @@ pub enum Mutation {
         access_structure_id: AccessStructureId,
         owners: ShareOwners,
     },
+    SetCreationEvent {
+        access_structure_id: AccessStructureId,
+        creation_event_id: EventId,
+    },
 }
 
 impl std::fmt::Debug for Mutation {
@@ -195,6 +202,14 @@ impl std::fmt::Debug for Mutation {
                 .debug_struct("SetShareOwners")
                 .field("access_structure_id", access_structure_id)
                 .field("member_count", &owners.len())
+                .finish(),
+            Mutation::SetCreationEvent {
+                access_structure_id,
+                creation_event_id,
+            } => f
+                .debug_struct("SetCreationEvent")
+                .field("access_structure_id", access_structure_id)
+                .field("creation_event_id", creation_event_id)
                 .finish(),
         }
     }
@@ -305,6 +320,26 @@ impl NostrSettingsState {
         );
     }
 
+    /// Saves the wallet channel's creation event, unless one is saved already. The first one the
+    /// app trusted stays, so a later forged event can't replace it.
+    pub fn remember_creation_event(
+        &mut self,
+        access_structure_id: AccessStructureId,
+        creation_event_id: EventId,
+        mutations: &mut Vec<Mutation>,
+    ) {
+        if self.creation_events.contains_key(&access_structure_id) {
+            return;
+        }
+        self.mutate(
+            Mutation::SetCreationEvent {
+                access_structure_id,
+                creation_event_id,
+            },
+            mutations,
+        );
+    }
+
     /// Adds owners for shares the saved list doesn't name yet, and never changes an owner the
     /// list already has. Used for sources that can't override a keygen, such as an invite or a
     /// recovery of a wallet this app already had.
@@ -402,6 +437,13 @@ impl NostrSettingsState {
             } => {
                 self.share_owners.insert(access_structure_id, owners);
             }
+            Mutation::SetCreationEvent {
+                access_structure_id,
+                creation_event_id,
+            } => {
+                self.creation_events
+                    .insert(access_structure_id, creation_event_id);
+            }
         }
     }
 }
@@ -472,6 +514,13 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
             "CREATE TABLE IF NOT EXISTS nostr_share_owners (
                 access_structure_id TEXT PRIMARY KEY,
                 owners TEXT NOT NULL
+            )",
+            [],
+        )?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS nostr_creation_events (
+                access_structure_id TEXT PRIMARY KEY,
+                creation_event_id TEXT NOT NULL
             )",
             [],
         )?;
@@ -596,6 +645,26 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
             }
         }
 
+        let mut stmt = conn
+            .prepare("SELECT access_structure_id, creation_event_id FROM nostr_creation_events")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (raw_asid, raw_event_id) in rows {
+            // A row that doesn't parse is skipped, and the next channel state saves a new one.
+            let parsed = AccessStructureId::from_str(&raw_asid)
+                .ok()
+                .zip(nostr_sdk::EventId::from_hex(&raw_event_id).ok());
+            match parsed {
+                Some((access_structure_id, event_id)) => {
+                    state
+                        .creation_events
+                        .insert(access_structure_id, event_id.into());
+                }
+                None => tracing::warn!("skipping a creation event row that failed to parse"),
+            }
+        }
+
         Ok(state)
     }
 
@@ -674,6 +743,17 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
                             access_structure_id.to_string(),
                             serde_json::to_string(&owners)?
                         ],
+                    )?;
+                }
+                Mutation::SetCreationEvent {
+                    access_structure_id,
+                    creation_event_id,
+                } => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO nostr_creation_events
+                            (access_structure_id, creation_event_id)
+                         VALUES (?1, ?2)",
+                        params![access_structure_id.to_string(), creation_event_id.to_hex()],
                     )?;
                 }
             }
@@ -1107,6 +1187,24 @@ mod tests {
             without_contested_shares(&owners),
             vec![(mallory, vec![3]), (alice, vec![2])]
         );
+    }
+
+    /// The first creation event the app trusted stays saved, so a later one can't replace it.
+    #[test]
+    fn the_first_creation_event_stays_saved() {
+        let mut conn = conn_with_schema();
+        let mut state = NostrSettingsState::load(&mut conn, ()).unwrap();
+        let asid = AccessStructureId([0x22; 32]);
+        let first = EventId([1; 32]);
+
+        let mut mutations = Vec::new();
+        state.remember_creation_event(asid, first, &mut mutations);
+        state.remember_creation_event(asid, EventId([2; 32]), &mut mutations);
+        assert_eq!(mutations.len(), 1);
+        state.persist_update(&mut conn, mutations).unwrap();
+
+        let reloaded = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert_eq!(reloaded.creation_events.get(&asid), Some(&first));
     }
 
     /// An invite or a later recovery can fill gaps in a keygen's list but never change an owner
