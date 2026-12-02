@@ -1,0 +1,13 @@
+{"type":"xpub","ref":"xpub661MyMwAqRbcFBVFjV993sA9frPB9ap7Ldj8u5PJ5rxdHfikgZDV23hM52jATo5tepVnYnK8gH9G1ogCnryzWdt6cKnHgrNYmHypUoCnp45","label":"Frostsnap"}
+{"height":100,"time":"2023-11-14T22:13:20Z","value":100000,"type":"tx","ref":"27b18be4d69e88fcb618370f66d362db8b7bfff927dcb71509c3a5f2f8d21ca3","label":"Salary","origin":"tr([4a340158/0/0])"}
+{"height":100,"time":"2023-11-14T22:13:20Z","fee":21000,"value":-31000,"type":"tx","ref":"e4e0bebac4e270c417a5a01f656ab83eb13da61e5aac80595cec19042281d5ce","label":"Rent","origin":"tr([4a340158/0/0])"}
+{"height":101,"time":"2023-11-14T22:13:20Z","value":50000,"type":"tx","ref":"c51cdf1411bfb8aeb33f7b7c605c66f83f018bd8973a20f28debff185e4bdeb0","origin":"tr([4a340158/0/0])"}
+{"keypath":"/0/0","heights":[100,100],"type":"addr","ref":"bc1pd8rlcnegtqeajtk9ysxy544ymrr9hxj27z59s6j3sx6kr6aqqd4sxpd8xa","label":"Acme payroll","origin":"tr([4a340158/0/0])"}
+{"keypath":"/0/1","heights":[101],"type":"addr","ref":"bc1p3wezlhy6yrejez3d8vvv9kta7qgug4c4y9fzqtu9sdetz85gsk6shj7uh7","origin":"tr([4a340158/0/0])"}
+{"keypath":"/0/2","heights":[],"type":"addr","ref":"bc1pnmg0hgl5rrznk6z2cl20770agzywm93kjf0an0s9dwy2v7fg0cfs7mn5yq","origin":"tr([4a340158/0/0])"}
+{"keypath":"/1/0","heights":[100],"type":"addr","ref":"bc1pwa56ulvrlkryhm5lxm5wypyl2jnapx6t3d00eyys5wx8vh3uag0spt0g2l","origin":"tr([4a340158/0/0])"}
+{"keypath":"/1/1","heights":[],"type":"addr","ref":"bc1pwkrtyh92md4fr6df5j4c8vqfah34aedsxq8czp8ycnnfcrnqkqsqg6ytve","origin":"tr([4a340158/0/0])"}
+{"keypath":"/0/0","value":100000,"height":100,"time":"2023-11-14T22:13:20Z","type":"output","ref":"27b18be4d69e88fcb618370f66d362db8b7bfff927dcb71509c3a5f2f8d21ca3:0","label":"Acme payroll","origin":"tr([4a340158/0/0])"}
+{"keypath":"/0/0","value":100000,"height":100,"time":"2023-11-14T22:13:20Z","type":"input","ref":"e4e0bebac4e270c417a5a01f656ab83eb13da61e5aac80595cec19042281d5ce:0","label":"Rent","origin":"tr([4a340158/0/0])"}
+{"keypath":"/1/0","value":69000,"height":100,"time":"2023-11-14T22:13:20Z","type":"output","ref":"e4e0bebac4e270c417a5a01f656ab83eb13da61e5aac80595cec19042281d5ce:1","label":"Rent","origin":"tr([4a340158/0/0])"}
+{"keypath":"/0/1","value":50000,"height":101,"time":"2023-11-14T22:13:20Z","type":"output","ref":"c51cdf1411bfb8aeb33f7b7c605c66f83f018bd8973a20f28debff185e4bdeb0:0","label":"Savings","origin":"tr([4a340158/0/0])","spendable":false}

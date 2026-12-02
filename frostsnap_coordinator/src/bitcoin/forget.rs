@@ -13,7 +13,10 @@
 //! when the key was never deleted. So a wallet that remains never loses its labels or freezes,
 //! and a deleted one never keeps them.
 
-use super::{coins::FrozenCoinsMutation, labels::LabelsMutation, wallet::CoordSuperWallet};
+use super::{
+    coins::FrozenCoinsMutation, handed_out::HandedOutChangeMutation, labels::LabelsMutation,
+    wallet::CoordSuperWallet,
+};
 use crate::persist::{Persist, ToStringWrapper};
 use anyhow::{anyhow, Result};
 use bdk_chain::{bitcoin::OutPoint, rusqlite_impl::migrate_schema};
@@ -252,6 +255,7 @@ impl CoordSuperWallet {
             .into_iter()
             .map(FrozenCoinsMutation::Unfreeze)
             .collect::<Vec<_>>();
+        let handed_out = vec![HandedOutChangeMutation::ForgetWallet { key: master_appkey }];
         let clear = vec![PendingDeletionsMutation::Clear { key: master_appkey }];
 
         let mut db = self.db.lock().unwrap();
@@ -260,6 +264,10 @@ impl CoordSuperWallet {
             .labels
             .persist_update(&mut db, labels.clone())
             .and_then(|()| self.frozen.persist_update(&mut db, unfreezes.clone()))
+            .and_then(|()| {
+                self.handed_out_change
+                    .persist_update(&mut db, handed_out.clone())
+            })
             .and_then(|()| {
                 self.pending_deletions
                     .persist_update(&mut db, clear.clone())
@@ -276,6 +284,10 @@ impl CoordSuperWallet {
         }
         for mutation in unfreezes {
             self.frozen.MUTATE_NO_PERSIST().apply(mutation);
+        }
+        self.unmark_handed_out_change(master_appkey);
+        for mutation in handed_out {
+            self.handed_out_change.MUTATE_NO_PERSIST().apply(mutation);
         }
         for mutation in clear {
             self.pending_deletions.MUTATE_NO_PERSIST().apply(mutation);
@@ -500,6 +512,31 @@ mod test {
         f.restart();
         f.wallet.finish_pending_deletions(|_| true).unwrap();
         assert_eq!(tx_label(&f, key, coin), None);
+    }
+
+    /// A deletion forgets the change addresses the user handed out in memory as on disk, so a
+    /// restored wallet picks its change the same before and after a restart.
+    #[test]
+    fn a_deletion_lifts_the_marks_on_handed_out_change() {
+        use frostsnap_core::tweak::{BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex};
+        let mut f = Fixture::on_disk();
+        let key = f.master_appkey;
+        let change = BitcoinBip32Path::internal(NormalIndex::new(0).unwrap());
+        f.wallet.hand_out_address(key, change).unwrap();
+        let is_used = |f: &Fixture| {
+            f.wallet
+                .tx_graph
+                .index
+                .is_used((key, BitcoinAccountKeychain::internal()), 0)
+        };
+        assert!(is_used(&f));
+
+        f.wallet.begin_forget_wallet(key).unwrap();
+        f.wallet.finish_forget_wallet(key).unwrap();
+        assert!(!is_used(&f), "the mark goes with the stored one");
+        f.restart();
+        f.wallet.list_addresses(key);
+        assert!(!is_used(&f));
     }
 
     /// Once the key is gone, the deletion stands, even when the user restores the same key

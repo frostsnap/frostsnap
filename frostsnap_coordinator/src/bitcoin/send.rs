@@ -941,7 +941,7 @@ pub(crate) mod test {
 
     pub(crate) struct Fixture {
         pub(crate) wallet: CoordSuperWallet,
-        handler: ConnectionHandler,
+        pub(crate) handler: ConnectionHandler,
         pub(crate) master_appkey: MasterAppkey,
         recipient: bitcoin::Address,
         blocks: Vec<BlockId>,
@@ -989,6 +989,14 @@ pub(crate) mod test {
             }
         }
 
+        /// Add `block` to the chain. A block that is the tip already stays the tip, so a second
+        /// transaction can confirm in it, the way a coin can be paid and spent in one block.
+        fn add_block(&mut self, block: BlockId) {
+            if self.blocks.last() != Some(&block) {
+                self.blocks.push(block);
+            }
+        }
+
         /// Deliver a confirmed external payment the way a sync would.
         pub(crate) fn fund(&mut self, index: u32, value: u64, height: u32) -> OutPoint {
             self.fund_keychain(BitcoinAccountKeychain::external(), index, value, height)
@@ -1019,11 +1027,71 @@ pub(crate) mod test {
                     script_pubkey: spk,
                 }],
             };
+            let txid = self.deliver(
+                tx,
+                height,
+                vec![((self.master_appkey, account_keychain), index)],
+            );
+            OutPoint { txid, vout: 0 }
+        }
+
+        /// Deliver a confirmed payment, one transaction paying each path in `outputs` its value.
+        /// The server names only the first path, as a server reports only the scripts it
+        /// watches, so a path past the lookahead stays unknown to the wallet's index.
+        pub(crate) fn fund_paths(
+            &mut self,
+            outputs: &[(BitcoinBip32Path, u64)],
+            height: u32,
+        ) -> bitcoin::Txid {
+            let key = self.master_appkey;
+            let outputs = outputs
+                .iter()
+                .map(|(path, value)| (key, *path, *value))
+                .collect::<Vec<_>>();
+            self.fund_keys(&outputs, height)
+        }
+
+        /// Deliver a confirmed payment of `outputs`, each to a path of a key, as one transaction,
+        /// such as a payment that two wallets of the app both hold. The server names only the
+        /// first output's path.
+        pub(crate) fn fund_keys(
+            &mut self,
+            outputs: &[(MasterAppkey, BitcoinBip32Path, u64)],
+            height: u32,
+        ) -> bitcoin::Txid {
+            let tx = bitcoin::Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn::default()],
+                output: outputs
+                    .iter()
+                    .map(|(key, path, value)| TxOut {
+                        value: Amount::from_sat(*value),
+                        script_pubkey: crate::bitcoin::peek_spk(*key, *path),
+                    })
+                    .collect(),
+            };
+            let (key, first, _) = outputs[0];
+            self.deliver(
+                tx,
+                height,
+                vec![((key, first.account_keychain), first.index.to_u32())],
+            )
+        }
+
+        /// Deliver `tx`, confirmed at `height`, the way a sync would, with the server naming the
+        /// last active index of each keychain in `last_active_indices`.
+        fn deliver(
+            &mut self,
+            tx: bitcoin::Transaction,
+            height: u32,
+            last_active_indices: Vec<((MasterAppkey, BitcoinAccountKeychain), u32)>,
+        ) -> bitcoin::Txid {
             let block = BlockId {
                 height,
                 hash: BlockHash::from_byte_array([height as u8; 32]),
             };
-            self.blocks.push(block);
+            self.add_block(block);
             let mut tx_update = TxUpdate::default();
             tx_update.txs = vec![Arc::new(tx.clone())];
             tx_update.anchors = [(
@@ -1037,16 +1105,13 @@ pub(crate) mod test {
             self.wallet
                 .apply_update(bdk_electrum_streaming::Update {
                     tx_update,
-                    last_active_indices: [((self.master_appkey, account_keychain), index)].into(),
+                    last_active_indices: last_active_indices.into_iter().collect(),
                     chain_update: Some(
                         CheckPoint::from_block_ids(self.blocks.iter().copied()).unwrap(),
                     ),
                 })
                 .unwrap();
-            OutPoint {
-                txid: tx.compute_txid(),
-                vout: 0,
-            }
+            tx.compute_txid()
         }
 
         /// Deliver a spend of one of our coins that pays change to `change_index`, with the server
@@ -1092,7 +1157,7 @@ pub(crate) mod test {
                 height,
                 hash: BlockHash::from_byte_array([height as u8; 32]),
             };
-            self.blocks.push(block);
+            self.add_block(block);
             let mut tx_update = TxUpdate::default();
             tx_update.txs = vec![Arc::new(tx.clone())];
             tx_update.anchors = [(
@@ -1218,7 +1283,7 @@ pub(crate) mod test {
                 .plan_consolidate_stranded(self.master_appkey, feerate, None)
         }
 
-        fn plan(&mut self, sats: u64) -> SendPlan {
+        pub(crate) fn plan(&mut self, sats: u64) -> SendPlan {
             self.try_plan(sats).unwrap()
         }
 

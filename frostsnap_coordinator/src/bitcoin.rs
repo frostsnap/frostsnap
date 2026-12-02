@@ -1,9 +1,11 @@
 pub mod address_input;
 pub mod address_search;
+pub mod bip329;
 pub mod chain_sync;
 pub mod coin_select;
 pub mod coins;
 pub mod forget;
+pub mod handed_out;
 mod handler_state;
 pub mod labels;
 pub mod outgoing;
