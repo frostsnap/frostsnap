@@ -30,8 +30,14 @@ use nostr_sdk::{nips::nip19::ToBech32, Keys};
 /// `Nsec`. Persistence layers (nostr_settings_state) rely on this
 /// so `identity.public_key()` / `identity.keys()` on a loaded
 /// `NostrIdentity` are effectively infallible in practice.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Nsec(pub String);
+
+impl std::fmt::Debug for Nsec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Nsec([REDACTED])")
+    }
+}
 
 impl<'de> serde::Deserialize<'de> for Nsec {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -126,5 +132,37 @@ impl NostrIdentity {
         match self {
             NostrIdentity::Imported { nsec, .. } | NostrIdentity::Generated { nsec, .. } => nsec,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nsec_and_identity_debug_redacts_secret() {
+        let nsec = Nsec::generate();
+        let raw = nsec.as_str().to_string();
+
+        let nsec_dbg = format!("{nsec:?}");
+        assert_eq!(nsec_dbg, "Nsec([REDACTED])");
+        assert!(!nsec_dbg.contains(&raw));
+
+        let generated = NostrIdentity::Generated {
+            nsec: nsec.clone(),
+            name: "alice".into(),
+            created_at: 1_700_000_000,
+        };
+        let gen_dbg = format!("{generated:?}");
+        assert!(gen_dbg.contains("Nsec([REDACTED])"));
+        assert!(!gen_dbg.contains(&raw));
+
+        let imported = NostrIdentity::Imported {
+            nsec,
+            cached_profile: NostrProfile::default(),
+        };
+        let imp_dbg = format!("{imported:?}");
+        assert!(imp_dbg.contains("Nsec([REDACTED])"));
+        assert!(!imp_dbg.contains(&raw));
     }
 }

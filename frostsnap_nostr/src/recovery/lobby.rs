@@ -354,11 +354,15 @@ impl RecoveryLobbyClient {
                                     creation.created_at.as_secs(),
                                 );
 
-                                // Drain buffered events into the fold.
-                                for ev in pre_gate_buffer.drain(..) {
-                                    process_event(&ev, &mut state, &members, &sink, fingerprint);
-                                }
-                                sink.send(snapshot(&state, &members));
+                                // Drain buffered events oldest-first so newest-first
+                                // relay bursts replay Share events before Finish.
+                                drain_pre_gate_buffer(
+                                    &mut pre_gate_buffer,
+                                    &mut state,
+                                    &members,
+                                    &sink,
+                                    fingerprint,
+                                );
                                 fold = Some(state);
                             }
                             Err(e) => {
@@ -402,7 +406,9 @@ impl RecoveryLobbyClient {
                     }) => {
                         members = new_members;
                         if let Some(state) = &fold {
-                            sink.send(snapshot(state, &members));
+                            if !state.cancelled && state.finished.is_none() {
+                                sink.send(snapshot(state, &members));
+                            }
                         }
                     }
                     ChannelRunnerEvent::ChatMessage { .. } => {}
@@ -512,6 +518,22 @@ fn snapshot(state: &RecoveryLobbyState, members: &[GroupMember]) -> RecoveryLobb
         state: state.clone(),
         members: members.to_vec(),
     })
+}
+
+fn drain_pre_gate_buffer(
+    pre_gate_buffer: &mut Vec<Event>,
+    state: &mut RecoveryLobbyState,
+    members: &[GroupMember],
+    sink: &impl Sink<RecoveryLobbyEvent>,
+    fingerprint: Fingerprint,
+) {
+    pre_gate_buffer.sort_by_key(|ev| (ev.created_at, ev.id));
+    for ev in pre_gate_buffer.drain(..) {
+        process_event(&ev, state, members, sink, fingerprint);
+    }
+    if !state.cancelled && state.finished.is_none() {
+        sink.send(snapshot(state, members));
+    }
 }
 
 fn process_event(
@@ -1113,5 +1135,81 @@ mod tests {
         assert_eq!(participants.len(), 1);
         assert_eq!(participants[0].pubkey, alice);
         assert_eq!(participants[0].share_indices, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn pre_gate_buffer_drains_oldest_first_and_skips_post_terminal_snapshot() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+        let make_at = |keys: &nostr_sdk::Keys, msg: RecoveryLobbyMessage, ts: u64| {
+            let encoded =
+                bincode::encode_to_vec(&msg, crate::channel_runner::BINCODE_CONFIG).unwrap();
+            nostr_sdk::EventBuilder::new(KIND_FROSTSNAP_RECOVERY_LOBBY, BASE64.encode(encoded))
+                .custom_created_at(nostr_sdk::Timestamp::from_secs(ts))
+                .build(keys.public_key())
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+
+        let leader = nostr_sdk::Keys::generate();
+        let joiner = nostr_sdk::Keys::generate();
+
+        let share1 = make_at(
+            &leader,
+            RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(1),
+                device_name: "d-1".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(1),
+                needs_consolidation: true,
+            }),
+            100,
+        );
+        let share2 = make_at(
+            &joiner,
+            RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(2),
+                device_name: "d-2".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(2),
+                needs_consolidation: true,
+            }),
+            101,
+        );
+        let finish = make_at(
+            &leader,
+            RecoveryLobbyMessage::Finish {
+                share_refs: vec![share1.id.into(), share2.id.into()],
+            },
+            102,
+        );
+
+        // Buffer arrives newest-first (Finish before Share2 before Share1) prior to ChannelCreation.
+        let mut buffer = vec![finish, share2, share1];
+        let mut state = base_state();
+        state.leader = leader.public_key().into();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let emitted = emitted.clone();
+            ().inspect(move |ev: &RecoveryLobbyEvent| emitted.lock().unwrap().push(ev.clone()))
+        };
+
+        drain_pre_gate_buffer(&mut buffer, &mut state, &[], &sink, zero_fingerprint());
+
+        assert!(
+            state.finished.is_some(),
+            "newest-first pre_gate_buffer must drain Shares before Finish"
+        );
+        let events = emitted.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RecoveryLobbyEvent::FinishVerificationFailed)),
+            "Finish must not fail verification when Shares arrived in the same pre-gate burst"
+        );
+        assert!(
+            matches!(events.last(), Some(RecoveryLobbyEvent::Finished(..))),
+            "Finished must be the terminal event with no trailing StateChanged snapshot"
+        );
     }
 }

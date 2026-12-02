@@ -917,6 +917,7 @@ pub struct ChannelMessageDraft {
     kind: Kind,
     content: String,
     reply_to: Vec<EventId>,
+    created_at: Option<Timestamp>,
 }
 
 impl ChannelMessageDraft {
@@ -925,6 +926,7 @@ impl ChannelMessageDraft {
             kind: Kind::ChannelMessage,
             content: content.into(),
             reply_to,
+            created_at: None,
         }
     }
 
@@ -934,13 +936,23 @@ impl ChannelMessageDraft {
             kind,
             content: BASE64.encode(&encoded),
             reply_to,
+            created_at: None,
         })
+    }
+
+    /// Stamps the inner event with `created_at` in place of the current time.
+    pub fn created_at(mut self, created_at: Timestamp) -> Self {
+        self.created_at = Some(created_at);
+        self
     }
 
     pub async fn prepare(self, user_keys: &Keys) -> Result<Event> {
         let mut builder = EventBuilder::new(self.kind, self.content);
         for event_id in self.reply_to {
             builder = builder.tag(Tag::event(nostr_sdk::EventId::from(event_id)));
+        }
+        if let Some(created_at) = self.created_at {
+            builder = builder.custom_created_at(created_at);
         }
 
         let inner_event = builder
@@ -1368,6 +1380,9 @@ pub(crate) async fn send_prepared_message(
     // to `client.database()` before sending. If no relay accepts it,
     // purge it from the local DB so event-storing backends (e.g.
     // NostrLMDB) cannot replay a rejected event on sync or restart.
+    // Note: `MemoryDatabase` with `events: true` tombstones deleted IDs
+    // (explicit retries wrap in a fresh ephemeral outer ID), whereas
+    // production `NostrLMDB` deletes without tombstoning.
     let result = client.send_event(&outer_event).await;
     let rejected = match &result {
         Err(_) => true,
@@ -1395,31 +1410,36 @@ fn expiration_from(duration: Option<Duration>) -> Option<Timestamp> {
 }
 
 pub(crate) fn extract_e_tag(event: &Event) -> Option<EventId> {
-    event.tags.iter().find_map(|tag| {
-        if tag.kind() == TagKind::e() {
-            tag.content()
-                .and_then(|s| nostr_sdk::EventId::from_hex(s).ok())
-                .map(EventId::from)
-        } else {
-            None
-        }
-    })
+    let first_e = event.tags.iter().find(|tag| tag.kind() == TagKind::e())?;
+    first_e
+        .content()
+        .and_then(|s| nostr_sdk::EventId::from_hex(s).ok())
+        .map(EventId::from)
 }
 
-pub(crate) fn extract_e_tags(event: &Event) -> Vec<EventId> {
-    event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            if tag.kind() == TagKind::e() {
-                tag.content()
-                    .and_then(|s| nostr_sdk::EventId::from_hex(s).ok())
-                    .map(EventId::from)
-            } else {
-                None
-            }
-        })
-        .collect()
+/// Strictly parse all `e`-tags on `event`, requiring between `1` and `max_len`
+/// raw `TagKind::e()` tags and rejecting any missing or malformed hex ID.
+pub(crate) fn extract_strict_e_tags(
+    event: &Event,
+    max_len: usize,
+) -> std::result::Result<Vec<EventId>, &'static str> {
+    let mut ids = Vec::new();
+    for tag in event.tags.iter().filter(|tag| tag.kind() == TagKind::e()) {
+        if ids.len() >= max_len {
+            return Err("too many e-tags");
+        }
+        let Some(hex) = tag.content() else {
+            return Err("e-tag missing event id");
+        };
+        let Ok(id) = nostr_sdk::EventId::from_hex(hex) else {
+            return Err("malformed e-tag event id");
+        };
+        ids.push(EventId::from(id));
+    }
+    if ids.is_empty() {
+        return Err("no e-tags");
+    }
+    Ok(ids)
 }
 
 pub fn decode_bincode<T: bincode::Decode<()>>(inner_event: &Event) -> Result<T> {
@@ -2401,7 +2421,7 @@ mod tests {
         // Now relay accepts writes and the same inner event lands in a new outer event.
         accept.store(true, Ordering::SeqCst);
         let peer_client = connected_client(&url).await;
-        let out = send_prepared_message(&peer_client, &channel_keys, inner, None)
+        let out = send_prepared_message(&peer_client, &channel_keys, inner.clone(), None)
             .await
             .unwrap();
         assert!(!out.success.is_empty());
@@ -2428,6 +2448,97 @@ mod tests {
             saw_event,
             "a rejected publish must not poison seen_inner_ids against later delivery"
         );
+
+        // Once an accepted publish succeeds, a peer re-wrapping that inner event IS suppressed.
+        let accepted_inner = ChannelMessageDraft::text("accepted now", vec![])
+            .prepare(&alice)
+            .await
+            .unwrap();
+        let accepted_id: EventId = accepted_inner.id.into();
+        let accepted_outcome = handle
+            .publish_prepared(accepted_inner.clone())
+            .await
+            .unwrap();
+        assert!(accepted_outcome.any_relay_success());
+        send_prepared_message(&peer_client, &channel_keys, accepted_inner, None)
+            .await
+            .unwrap();
+        let sentinel = ChannelMessageDraft::text("sentinel", vec![])
+            .prepare(&alice)
+            .await
+            .unwrap();
+        let sentinel_id: EventId = sentinel.id.into();
+        send_prepared_message(&peer_client, &channel_keys, sentinel, None)
+            .await
+            .unwrap();
+
+        let mut saw_accepted_rewrap = false;
+        let mut saw_sentinel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_sentinel {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(ChannelRunnerEvent::ChatMessage { message_id, .. }))
+                    if message_id == accepted_id =>
+                {
+                    saw_accepted_rewrap = true;
+                }
+                Ok(Some(ChannelRunnerEvent::ChatMessage { message_id, .. }))
+                    if message_id == sentinel_id =>
+                {
+                    saw_sentinel = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        assert!(saw_sentinel);
+        assert!(
+            !saw_accepted_rewrap,
+            "accepted publish must still suppress subsequent re-wrapped copies"
+        );
+    }
+
+    #[test]
+    fn extract_e_tag_rejects_malformed_first_tag_and_strict_e_tags_enforces_bounds() {
+        let keys = Keys::generate();
+        let valid_hex = nostr_sdk::EventId::all_zeros().to_hex();
+
+        let malformed_first = EventBuilder::new(Kind::Custom(9002), "")
+            .tag(Tag::custom(TagKind::e(), vec!["not-hex".to_string()]))
+            .tag(Tag::custom(TagKind::e(), vec![valid_hex.clone()]))
+            .build(keys.public_key())
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(
+            extract_e_tag(&malformed_first),
+            None,
+            "extract_e_tag must inspect the first e-tag instead of skipping malformed ones"
+        );
+        assert!(
+            extract_strict_e_tags(&malformed_first, 64).is_err(),
+            "extract_strict_e_tags must reject any malformed e-tag"
+        );
+
+        let mut builder = EventBuilder::new(Kind::Custom(9002), "");
+        for _ in 0..3 {
+            builder = builder.tag(Tag::custom(TagKind::e(), vec![valid_hex.clone()]));
+        }
+        let three_tags = builder
+            .build(keys.public_key())
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert_eq!(extract_strict_e_tags(&three_tags, 3).unwrap().len(), 3);
+        assert!(extract_strict_e_tags(&three_tags, 2).is_err());
+
+        let no_tags = EventBuilder::new(Kind::Custom(9002), "")
+            .build(keys.public_key())
+            .sign_with_keys(&keys)
+            .unwrap();
+        assert!(extract_strict_e_tags(&no_tags, 64).is_err());
     }
 
     #[test]
@@ -2453,7 +2564,9 @@ mod tests {
         let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x18; 16]));
         let conversation_key = ConversationKey::new(channel_keys.shared_secret);
         let secret_marker = "super-secret-plaintext-marker";
-        let plaintext = format!("{{\"id\": \"{secret_marker}\"}}");
+        // Wrong type for numeric `created_at` causes raw serde_json::Error to echo the
+        // string value verbatim; our sanitized error must not leak it.
+        let plaintext = format!("{{\"created_at\": \"{secret_marker}\"}}");
         let ciphertext = v2::encrypt_to_bytes(&conversation_key, plaintext.as_bytes()).unwrap();
         let outer = EventBuilder::new(Kind::Custom(4), BASE64.encode(ciphertext))
             .build(keys.public_key())
@@ -2463,6 +2576,238 @@ mod tests {
         assert!(
             !err.to_string().contains(secret_marker),
             "JSON parse error must not echo decrypted plaintext, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_database_with_events_delivers_preexisting_relay_events() {
+        use nostr_sdk::prelude::{MemoryDatabase, MemoryDatabaseOptions};
+
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x19; 16]));
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let alice_client = connected_client(&url).await;
+
+        let init = EventBuilder::new(Kind::ChannelCreation, r#"{"name":"ev-db"}"#)
+            .build(alice.public_key())
+            .sign_with_keys(&alice)
+            .unwrap();
+        let msg = ChannelMessageDraft::text("stored-db-preexisting", vec![])
+            .prepare(&alice)
+            .await
+            .unwrap();
+        let msg_id: EventId = msg.id.into();
+        send_prepared_message(&alice_client, &channel_keys, init, None)
+            .await
+            .unwrap();
+        send_prepared_message(&alice_client, &channel_keys, msg, None)
+            .await
+            .unwrap();
+
+        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        });
+        let bob_client = Client::builder().database(db).build();
+        bob_client.add_relay(&url).await.unwrap();
+        bob_client.connect().await;
+
+        let bob_fallback_init = EventBuilder::new(Kind::ChannelCreation, r#"{"name":"bob"}"#)
+            .build(bob.public_key())
+            .sign_with_keys(&bob)
+            .unwrap();
+        let (_handle, mut rx) = ChannelRunner::new(channel_keys.clone())
+            .with_identity(test_identity(&bob, "bob"))
+            .unwrap()
+            .with_init_event(bob_fallback_init)
+            .run(bob_client)
+            .await
+            .unwrap();
+
+        let mut saw_creation = false;
+        let mut msg_deliveries = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining.min(Duration::from_millis(300)), rx.recv()).await {
+                Ok(Some(ChannelRunnerEvent::CreationEventReceived)) => saw_creation = true,
+                Ok(Some(ChannelRunnerEvent::ChatMessage { message_id, .. }))
+                    if message_id == msg_id =>
+                {
+                    msg_deliveries += 1;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => {
+                    if saw_creation && msg_deliveries > 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        assert!(saw_creation, "expected CreationEventReceived");
+        assert_eq!(
+            msg_deliveries, 1,
+            "pre-existing relay event must be delivered exactly once on event-storing DB"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_client_isolates_concurrent_channels() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let chan_a = ChannelKeys::from_channel_secret(&ChannelSecret([0x2A; 16]));
+        let chan_b = ChannelKeys::from_channel_secret(&ChannelSecret([0x2B; 16]));
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let shared_client = connected_client(&url).await;
+        let peer_client = connected_client(&url).await;
+
+        let (_handle_a, rx_a) = ChannelRunner::new(chan_a.clone())
+            .with_identity(test_identity(&alice, "alice"))
+            .unwrap()
+            .run(shared_client.clone())
+            .await
+            .unwrap();
+        let (_handle_b, rx_b) = ChannelRunner::new(chan_b.clone())
+            .with_identity(test_identity(&alice, "alice"))
+            .unwrap()
+            .run(shared_client.clone())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let msg_a = ChannelMessageDraft::text("only-for-a", vec![])
+            .prepare(&bob)
+            .await
+            .unwrap();
+        let msg_b = ChannelMessageDraft::text("only-for-b", vec![])
+            .prepare(&bob)
+            .await
+            .unwrap();
+        let id_a: EventId = msg_a.id.into();
+        let id_b: EventId = msg_b.id.into();
+
+        send_prepared_message(&peer_client, &chan_a, msg_a, None)
+            .await
+            .unwrap();
+        send_prepared_message(&peer_client, &chan_b, msg_b, None)
+            .await
+            .unwrap();
+
+        let collect_ids = |mut rx: mpsc::Receiver<ChannelRunnerEvent>, target: EventId| async move {
+            let mut ids = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem.min(Duration::from_millis(250)), rx.recv()).await {
+                    Ok(Some(ChannelRunnerEvent::ChatMessage { message_id, .. })) => {
+                        ids.push(message_id);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        if ids.contains(&target) {
+                            break;
+                        }
+                    }
+                }
+            }
+            ids
+        };
+
+        let (ids_a, ids_b) = tokio::join!(collect_ids(rx_a, id_a), collect_ids(rx_b, id_b));
+        assert_eq!(
+            ids_a,
+            vec![id_a],
+            "channel A must only receive channel A messages"
+        );
+        assert_eq!(
+            ids_b,
+            vec![id_b],
+            "channel B must only receive channel B messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_fetch_on_a_shared_client_does_not_steal_live_events() {
+        use nostr_sdk::prelude::{ReqExitPolicy, StreamExt};
+
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x2C; 16]));
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let shared_client = connected_client(&url).await;
+        let peer_client = connected_client(&url).await;
+
+        // A fetch on the same client, the way a backfill or a lobby lookup runs one, is open
+        // when a live event arrives. nostr-sdk tags each event with only one subscription, and
+        // the relay usually serves the older fetch subscription first, so a runner that
+        // matched on its own subscription id would usually miss the event.
+        let mut fetch = shared_client
+            .pool()
+            .stream_events(
+                fetch::channel_filter(&channel_keys.channel_id_hex()),
+                Duration::from_secs(5),
+                ReqExitPolicy::WaitDurationAfterEOSE(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        let live_seen_by_fetch = tokio::spawn(async move {
+            let mut ids = Vec::new();
+            while let Some(event) = fetch.next().await {
+                ids.push(event.id);
+            }
+            ids
+        });
+
+        let (_handle, mut rx) = ChannelRunner::new(channel_keys.clone())
+            .with_identity(test_identity(&alice, "alice"))
+            .unwrap()
+            .run(shared_client.clone())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let live = ChannelMessageDraft::text("live during fetch", vec![])
+            .prepare(&bob)
+            .await
+            .unwrap();
+        let live_id: EventId = live.id.into();
+        let live_outer = send_prepared_message(&peer_client, &channel_keys, live, None)
+            .await
+            .unwrap()
+            .val;
+
+        let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Some(ChannelRunnerEvent::ChatMessage { message_id, .. })
+                        if message_id == live_id =>
+                    {
+                        break true
+                    }
+                    Some(_) => {}
+                    None => break false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(
+            live_seen_by_fetch.await.unwrap().contains(&live_outer),
+            "the fetch must see the live event"
+        );
+        assert!(
+            delivered,
+            "the runner must deliver an event a concurrent fetch also saw"
         );
     }
 

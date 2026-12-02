@@ -1,16 +1,18 @@
 use crate::channel::{ChannelKeys, ChannelSecret};
 use crate::channel_runner::{
-    decode_bincode, extract_e_tags, ChannelInfraEvent, ChannelMessageDraft, ChannelRunner,
-    ChannelRunnerEvent, ChannelRunnerHandle, GroupMember, SendOutcome, BINCODE_CONFIG,
+    decode_bincode, extract_e_tag, extract_strict_e_tags, ChannelInfraEvent, ChannelMessageDraft,
+    ChannelRunner, ChannelRunnerEvent, ChannelRunnerHandle, GroupMember, SendOutcome,
+    BINCODE_CONFIG,
 };
 use crate::{EventId, PublicKey};
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use frostsnap_coordinator::Sink;
 use frostsnap_core::{coordinator::BeginKeygen, device::KeyPurpose, DeviceId, KeygenId};
-use nostr_sdk::{nips::nip44, Client, Event, EventBuilder, Keys, Kind};
+use nostr_sdk::{nips::nip44, Client, Event, EventBuilder, Keys, Kind, Timestamp};
 use rand_core::OsRng;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const KIND_FROSTSNAP_KEYGEN_LOBBY: Kind = Kind::Custom(9002);
@@ -399,16 +401,27 @@ fn decrypt_subchannel_secret(
 /// Fetch any missing referenced inner events from the relay in a single
 /// round-trip (used when a `StartKeygen` e-tags `Register` events we haven't
 /// seen locally yet).
+/// The Registers a `StartKeygen` lookup found on relays.
+struct RegisterLookup {
+    found: Vec<Event>,
+    /// The lookup found every id or reached the oldest event the relays hold. A lookup that
+    /// failed or ran out of time can run again.
+    complete: bool,
+}
+
 async fn fetch_inner_events(
     client: &Client,
     channel_keys: &ChannelKeys,
     missing_ids: &HashSet<EventId>,
-) -> Vec<Event> {
+) -> RegisterLookup {
     use crate::channel_runner::find_channel_events;
     use nostr_sdk::nips::nip44::v2::ConversationKey;
 
     if missing_ids.is_empty() {
-        return Vec::new();
+        return RegisterLookup {
+            found: Vec::new(),
+            complete: true,
+        };
     }
 
     let conversation_key = ConversationKey::new(channel_keys.shared_secret);
@@ -440,7 +453,10 @@ async fn fetch_inner_events(
             "could not find all referenced inner events on relay"
         );
     }
-    found
+    RegisterLookup {
+        found,
+        complete: lookup.complete,
+    }
 }
 
 // =============================================================================
@@ -505,11 +521,13 @@ impl LobbyClient {
         let state_for_task = runner_handle.state_arc();
         let channel_keys = self.channel_keys.clone();
         let event_loop_keys = local_nostr_keys.clone();
+        let clock = Arc::new(SendClock::default());
+        let event_loop_clock = clock.clone();
         tokio::spawn(async move {
             let mut lobby = LobbyState::default();
             // Latest member block from the runner (block pattern).
             let mut members: Vec<GroupMember> = Vec::new();
-            let mut events_by_id: HashMap<EventId, Event> = HashMap::new();
+            let mut runtime = LobbyRuntime::default();
             while let Some(event) = events.recv().await {
                 match event {
                     ChannelRunnerEvent::CreationEventReceived => {
@@ -525,6 +543,9 @@ impl LobbyClient {
                             // here so the invariant "initiator is set ⇒
                             // initiator is in participants" holds.
                             let creation_author: PublicKey = creation.pubkey.into();
+                            if creation.pubkey == event_loop_keys.public_key() {
+                                event_loop_clock.observe(creation.created_at);
+                            }
                             lobby.initiator = Some(creation_author);
                             lobby.upsert_joining(creation_author);
                             match LobbyChannelMetadata::decode_content(&creation.content) {
@@ -542,7 +563,7 @@ impl LobbyClient {
                             }
                             sink.send(snapshot(&lobby, &members));
 
-                            if has_initiator_cancel(&events_by_id, creation_author) {
+                            if has_initiator_cancel(&runtime.events_by_id, creation_author) {
                                 lobby.cancelled = true;
                                 sink.send(LobbyEvent::Cancelled);
                             } else if !lobby.cancelled
@@ -550,14 +571,15 @@ impl LobbyClient {
                                 && lobby.key_name.is_some()
                                 && lobby.purpose.is_some()
                             {
-                                if let Some(start) =
-                                    find_held_start(&events_by_id, creation_author, None)
-                                {
+                                for start in find_held_starts(&runtime, creation_author, None) {
+                                    if lobby.cancelled || lobby.keygen.is_some() {
+                                        break;
+                                    }
                                     process_event(
                                         &start,
                                         &mut lobby,
                                         &members,
-                                        &mut events_by_id,
+                                        &mut runtime,
                                         &sink,
                                         &client,
                                         &channel_keys,
@@ -570,11 +592,16 @@ impl LobbyClient {
                     }
                     ChannelRunnerEvent::AppEvent { inner_event, ack } => {
                         if inner_event.kind == KIND_FROSTSNAP_KEYGEN_LOBBY {
+                            // Before the event changes any state, so the next message this
+                            // member sends sorts after it even from a new handle.
+                            if inner_event.pubkey == event_loop_keys.public_key() {
+                                event_loop_clock.observe(inner_event.created_at);
+                            }
                             process_event(
                                 &inner_event,
                                 &mut lobby,
                                 &members,
-                                &mut events_by_id,
+                                &mut runtime,
                                 &sink,
                                 &client,
                                 &channel_keys,
@@ -596,14 +623,20 @@ impl LobbyClient {
                         ..
                     }) => {
                         members = new_members;
-                        sink.send(snapshot(&lobby, &members));
+                        if !lobby.cancelled {
+                            sink.send(snapshot(&lobby, &members));
+                        }
                     }
                     ChannelRunnerEvent::ChatMessage { .. } => {}
                 }
             }
         });
 
-        let handle = LobbyHandle { runner_handle };
+        let handle = LobbyHandle {
+            runner_handle,
+            clock,
+            last_start: Arc::default(),
+        };
 
         // Joiners publish Presence so others see them in `Joining` state
         // before they've picked devices. Hosts skip — they're already
@@ -625,6 +658,51 @@ impl LobbyClient {
 #[derive(Clone)]
 pub struct LobbyHandle {
     runner_handle: ChannelRunnerHandle,
+    clock: Arc<SendClock>,
+    last_start: Arc<Mutex<Option<PreparedStart>>>,
+}
+
+/// A signed `StartKeygen` and the selection it was built for.
+struct PreparedStart {
+    author: nostr_sdk::PublicKey,
+    selection: Vec<(EventId, PublicKey)>,
+    threshold: u16,
+    event: Event,
+}
+
+/// Hands out a strictly rising `created_at` for each lobby message this member sends.
+///
+/// Members keep each author's latest `Register` and `Leave` by `created_at`, which counts
+/// whole seconds. Without the clock a quick re-register or a leave and rejoin within one
+/// second would tie, and the tie would pick a winner by event id instead of the order the
+/// user chose. The lobby feeds it this member's own replayed and live messages, so a new
+/// handle after a burst still stamps past the burst.
+#[derive(Default)]
+struct SendClock {
+    last: Mutex<Option<Timestamp>>,
+}
+
+impl SendClock {
+    fn next(&self) -> Timestamp {
+        let mut last = self.last.lock().unwrap();
+        let now = Timestamp::now().as_secs();
+        let next = match *last {
+            Some(prev) => now.max(prev.as_secs() + 1),
+            None => now,
+        };
+        let next = Timestamp::from_secs(next);
+        *last = Some(next);
+        next
+    }
+
+    /// Moves the clock past a message this member sent earlier, from this handle or an
+    /// earlier one, so the next message still sorts after that message.
+    fn observe(&self, sent_at: Timestamp) {
+        let mut last = self.last.lock().unwrap();
+        if last.is_none_or(|prev| sent_at > prev) {
+            *last = Some(sent_at);
+        }
+    }
 }
 
 impl LobbyHandle {
@@ -661,19 +739,43 @@ impl LobbyHandle {
     /// the event locally too, so the initiator learns the derived subchannel
     /// `ChannelKeys` the same way everyone else does: via a
     /// `LobbyEvent::KeygenResolved` on the sink.
+    ///
+    /// A retry with the same selection publishes the same signed event again. Each new start
+    /// carries a new subchannel secret, so a second start after a relay stored the first
+    /// without confirming would split members between two keygens.
     pub async fn start_keygen(
         &self,
         keys: &Keys,
         selected_coordinators: &[SelectedCoordinator],
         threshold: u16,
     ) -> Result<SendOutcome> {
-        let invites = build_subchannel_invites(keys, selected_coordinators)?;
-        let msg = KeygenLobbyMessage::StartKeygen { invites, threshold };
-        let e_tags: Vec<EventId> = selected_coordinators
+        let selection: Vec<_> = selected_coordinators
             .iter()
-            .map(|selected| selected.register_event_id)
+            .map(|selected| (selected.register_event_id, selected.pubkey))
             .collect();
-        self.send(keys, &msg, &e_tags).await
+        let cached = self.last_start.lock().unwrap().as_ref().and_then(|start| {
+            (start.author == keys.public_key()
+                && start.selection == selection
+                && start.threshold == threshold)
+                .then(|| start.event.clone())
+        });
+        let event = match cached {
+            Some(event) => event,
+            None => {
+                let invites = build_subchannel_invites(keys, selected_coordinators)?;
+                let msg = KeygenLobbyMessage::StartKeygen { invites, threshold };
+                let e_tags: Vec<EventId> = selection.iter().map(|(id, _)| *id).collect();
+                let event = self.prepare(keys, &msg, &e_tags).await?;
+                *self.last_start.lock().unwrap() = Some(PreparedStart {
+                    author: keys.public_key(),
+                    selection,
+                    threshold,
+                    event: event.clone(),
+                });
+                event
+            }
+        };
+        self.runner_handle.dispatch_prepared(event).await
     }
 
     /// Publish `Leave` so other participants remove us from their lobby
@@ -712,8 +814,20 @@ impl LobbyHandle {
         msg: &KeygenLobbyMessage,
         e_tags: &[EventId],
     ) -> Result<SendOutcome> {
-        let draft = ChannelMessageDraft::app(KIND_FROSTSNAP_KEYGEN_LOBBY, msg, e_tags.to_vec())?;
-        self.runner_handle.dispatch(keys, draft).await
+        let event = self.prepare(keys, msg, e_tags).await?;
+        self.runner_handle.dispatch_prepared(event).await
+    }
+
+    async fn prepare(
+        &self,
+        keys: &Keys,
+        msg: &KeygenLobbyMessage,
+        e_tags: &[EventId],
+    ) -> Result<Event> {
+        ChannelMessageDraft::app(KIND_FROSTSNAP_KEYGEN_LOBBY, msg, e_tags.to_vec())?
+            .created_at(self.clock.next())
+            .prepare(keys)
+            .await
     }
 }
 
@@ -728,28 +842,79 @@ fn snapshot(state: &LobbyState, members: &[GroupMember]) -> LobbyEvent {
     })
 }
 
-fn find_held_start(
-    events_by_id: &HashMap<EventId, Event>,
+/// Event-loop-only tracking state kept outside [`LobbyState`] so public FFI
+/// mirrors of `LobbyState` and `ParticipantInfo` stay stable.
+#[derive(Default)]
+struct LobbyRuntime {
+    events_by_id: HashMap<EventId, Event>,
+    /// `StartKeygen` event IDs whose relay lookup for missing Registers completed.
+    fetched_starts: HashSet<EventId>,
+    /// True once `StartKeygen` both selected this coordinator and decrypted a
+    /// valid subchannel invite (emitting [`LobbyEvent::KeygenResolved`]).
+    keygen_resolved_locally: bool,
+    /// Latest `(created_at, event_id)` applied to `LobbyState::participants`
+    /// per author so older out-of-order `Register` events cannot overwrite newer ones.
+    /// See [`replaces_register`] for the order.
+    register_order: HashMap<PublicKey, (nostr_sdk::Timestamp, nostr_sdk::EventId)>,
+}
+
+/// Whether a `Register` ordered at `candidate` replaces the author's `Register` at `current`.
+/// The later `created_at` wins. On a tie the lower event id wins, the rule NIP-01 sets for
+/// replaceable events, so every member keeps the same `Register` in any delivery order.
+/// Honest members never tie because [`SendClock`] keeps their own messages a second apart.
+fn replaces_register(
+    candidate: (Timestamp, nostr_sdk::EventId),
+    current: (Timestamp, nostr_sdk::EventId),
+) -> bool {
+    candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 <= current.1)
+}
+
+fn find_held_starts(
+    runtime: &LobbyRuntime,
     initiator: PublicKey,
     required_register_id: Option<EventId>,
-) -> Option<Event> {
-    events_by_id
+) -> Vec<Event> {
+    // Every Register runs this scan, so the cheap checks on author and tags come first and
+    // only a start that names the new Register gets decoded.
+    let mut candidates: Vec<&Event> = runtime
+        .events_by_id
         .values()
         .filter(|event| {
-            PublicKey::from(event.pubkey) == initiator
-                && required_register_id.is_none_or(|reg_id| extract_e_tags(event).contains(&reg_id))
-                && matches!(
-                    decode_bincode(event),
-                    Ok(KeygenLobbyMessage::StartKeygen { .. })
-                )
+            if event.kind != KIND_FROSTSNAP_KEYGEN_LOBBY
+                || PublicKey::from(event.pubkey) != initiator
+            {
+                return false;
+            }
+            let Ok(e_tags) = extract_strict_e_tags(event, MAX_START_KEYGEN_E_TAGS) else {
+                return false;
+            };
+            if required_register_id.is_some_and(|reg_id| !e_tags.contains(&reg_id)) {
+                return false;
+            }
+            // Once a held StartKeygen has completed its relay lookup, wait until every
+            // referenced Register is locally present before retrying it.
+            let start_id = EventId::from(event.id);
+            if runtime.fetched_starts.contains(&start_id)
+                && !e_tags
+                    .iter()
+                    .all(|id| runtime.events_by_id.contains_key(id))
+            {
+                return false;
+            }
+            matches!(
+                decode_bincode(event),
+                Ok(KeygenLobbyMessage::StartKeygen { .. })
+            )
         })
-        .min_by_key(|event| (event.created_at, event.id))
-        .cloned()
+        .collect();
+    candidates.sort_by_key(|event| (event.created_at, event.id));
+    candidates.into_iter().cloned().collect()
 }
 
 fn has_initiator_cancel(events_by_id: &HashMap<EventId, Event>, initiator: PublicKey) -> bool {
     events_by_id.values().any(|event| {
-        PublicKey::from(event.pubkey) == initiator
+        event.kind == KIND_FROSTSNAP_KEYGEN_LOBBY
+            && PublicKey::from(event.pubkey) == initiator
             && matches!(decode_bincode(event), Ok(KeygenLobbyMessage::CancelLobby))
     })
 }
@@ -805,7 +970,7 @@ async fn process_event(
     inner_event: &Event,
     lobby: &mut LobbyState,
     members: &[GroupMember],
-    events_by_id: &mut HashMap<EventId, Event>,
+    runtime: &mut LobbyRuntime,
     sink: &impl Sink<LobbyEvent>,
     client: &Client,
     channel_keys: &ChannelKeys,
@@ -818,7 +983,7 @@ async fn process_event(
     let event_id: EventId = inner_event.id.into();
     let author: PublicKey = inner_event.pubkey.into();
 
-    events_by_id.insert(event_id, inner_event.clone());
+    runtime.events_by_id.insert(event_id, inner_event.clone());
 
     let msg: KeygenLobbyMessage = match decode_bincode(inner_event) {
         Ok(m) => m,
@@ -840,19 +1005,30 @@ async fn process_event(
                 tracing::warn!(event_id = %event_id, %author, reason, "invalid Register, ignoring");
                 return;
             }
-            lobby.process_register(author, event_id, devices);
-            sink.send(snapshot(lobby, members));
-            // A start that arrived before this Register was held back; retry it now. Filter by
-            // `lobby.initiator` before picking the earliest so a back-dated forged start from a
-            // non-initiator cannot shadow the host's start.
+            let order = (inner_event.created_at, inner_event.id);
+            let is_newer = runtime
+                .register_order
+                .get(&author)
+                .is_none_or(|existing| replaces_register(order, *existing));
+            if is_newer {
+                runtime.register_order.insert(author, order);
+                lobby.process_register(author, event_id, devices);
+                sink.send(snapshot(lobby, members));
+            }
+            // A start that arrived before this Register was held back; retry matching
+            // candidates oldest-first. Filter by `lobby.initiator` so a back-dated forged
+            // start from a non-initiator cannot shadow the host's start.
             if !lobby.cancelled && lobby.keygen.is_none() {
                 if let Some(initiator) = lobby.initiator {
-                    if let Some(start) = find_held_start(events_by_id, initiator, Some(event_id)) {
+                    for start in find_held_starts(runtime, initiator, Some(event_id)) {
+                        if lobby.cancelled || lobby.keygen.is_some() {
+                            break;
+                        }
                         Box::pin(process_event(
                             &start,
                             lobby,
                             members,
-                            events_by_id,
+                            runtime,
                             sink,
                             client,
                             channel_keys,
@@ -888,50 +1064,68 @@ async fn process_event(
                 return;
             };
 
-            let e_tags = extract_e_tags(inner_event);
-            if e_tags.is_empty() || e_tags.len() > MAX_START_KEYGEN_E_TAGS {
-                tracing::warn!(
-                    event_id = %event_id,
-                    e_tag_count = e_tags.len(),
-                    max = MAX_START_KEYGEN_E_TAGS,
-                    "StartKeygen has invalid e-tag count; ignoring"
-                );
-                return;
-            }
+            let e_tags = match extract_strict_e_tags(inner_event, MAX_START_KEYGEN_E_TAGS) {
+                Ok(tags) => tags,
+                Err(reason) => {
+                    tracing::warn!(event_id = %event_id, reason, "StartKeygen has invalid e-tags; ignoring");
+                    runtime.events_by_id.remove(&event_id);
+                    return;
+                }
+            };
 
             let register_event_ids = &e_tags[..];
 
-            // Resolve referenced events, fetching any unseen ones in a single relay round-trip.
+            // Resolve referenced events, looking up any unseen ones on relays until one
+            // lookup per StartKeygen completes.
             let missing_ids: HashSet<EventId> = register_event_ids
                 .iter()
                 .copied()
-                .filter(|ref_id| !events_by_id.contains_key(ref_id))
+                .filter(|ref_id| !runtime.events_by_id.contains_key(ref_id))
                 .collect();
-            if !missing_ids.is_empty() {
-                for inner in fetch_inner_events(client, channel_keys, &missing_ids).await {
-                    events_by_id.insert(inner.id.into(), inner);
+            if !missing_ids.is_empty() && !runtime.fetched_starts.contains(&event_id) {
+                let lookup = fetch_inner_events(client, channel_keys, &missing_ids).await;
+                // A lookup that failed or ran out of time runs again on the next Register.
+                if lookup.complete {
+                    runtime.fetched_starts.insert(event_id);
+                }
+                for inner in lookup.found {
+                    runtime.events_by_id.insert(inner.id.into(), inner);
                 }
             }
 
             let mut registers = Vec::new();
+            let mut selected_reg_order = HashMap::with_capacity(register_event_ids.len());
             for &reg_id in register_event_ids {
-                match events_by_id.get(&reg_id) {
-                    Some(reg_event) => match decode_bincode::<KeygenLobbyMessage>(reg_event) {
-                        Ok(KeygenLobbyMessage::Register { devices }) => {
-                            registers.push((PublicKey::from(reg_event.pubkey), reg_id, devices));
-                        }
-                        Ok(other) => {
-                            tracing::warn!(%reg_id, msg_type = ?std::mem::discriminant(&other), "e-tag references non-Register event; ignoring StartKeygen");
+                match runtime.events_by_id.get(&reg_id) {
+                    Some(reg_event) => {
+                        if reg_event.kind != KIND_FROSTSNAP_KEYGEN_LOBBY {
+                            tracing::warn!(%reg_id, kind = %reg_event.kind, "e-tag references non-lobby event; ignoring StartKeygen");
+                            runtime.events_by_id.remove(&event_id);
                             return;
                         }
-                        Err(e) => {
-                            tracing::warn!(%reg_id, error = %e, "failed to decode referenced register event; ignoring StartKeygen");
-                            return;
+                        match decode_bincode::<KeygenLobbyMessage>(reg_event) {
+                            Ok(KeygenLobbyMessage::Register { devices }) => {
+                                let reg_author = PublicKey::from(reg_event.pubkey);
+                                selected_reg_order
+                                    .insert(reg_author, (reg_event.created_at, reg_event.id));
+                                registers.push((reg_author, reg_id, devices));
+                            }
+                            Ok(other) => {
+                                tracing::warn!(%reg_id, msg_type = ?std::mem::discriminant(&other), "e-tag references non-Register event; ignoring StartKeygen");
+                                runtime.events_by_id.remove(&event_id);
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!(%reg_id, error = %e, "failed to decode referenced register event; ignoring StartKeygen");
+                                runtime.events_by_id.remove(&event_id);
+                                return;
+                            }
                         }
-                    },
+                    }
                     None => {
                         // Dropping the member would leave us with a different keygen from
-                        // everyone else, so wait: the Register arm retries this start.
+                        // everyone else, so wait: the Register arm retries this start once
+                        // all referenced Registers are locally present.
                         tracing::info!(%reg_id, "StartKeygen waiting for a Register it references");
                         return;
                     }
@@ -940,6 +1134,7 @@ async fn process_event(
 
             if let Err(reason) = validate_start_registers(&registers) {
                 tracing::warn!(event_id = %event_id, reason, "StartKeygen contains invalid or colliding ids, ignoring");
+                runtime.events_by_id.remove(&event_id);
                 return;
             }
 
@@ -948,6 +1143,32 @@ async fn process_event(
             let n_devices: usize = registers.iter().map(|(_, _, devices)| devices.len()).sum();
             if threshold == 0 || usize::from(threshold) > n_devices {
                 tracing::warn!(event_id = %event_id, threshold, n_devices, "StartKeygen threshold can't be met, ignoring");
+                runtime.events_by_id.remove(&event_id);
+                return;
+            }
+
+            // If a selected participant published `Leave` after the exact `Register`
+            // referenced by this `StartKeygen`, and that `Leave` arrived before
+            // `StartKeygen`, cancel immediately rather than resurrecting the departed
+            // member and spinning up DKG.
+            let selected_left = runtime.events_by_id.values().any(|ev| {
+                if ev.kind != KIND_FROSTSNAP_KEYGEN_LOBBY {
+                    return false;
+                }
+                let leave_author = PublicKey::from(ev.pubkey);
+                let Some(&reg_order) = selected_reg_order.get(&leave_author) else {
+                    return false;
+                };
+                (ev.created_at, ev.id) > reg_order
+                    && matches!(decode_bincode(ev), Ok(KeygenLobbyMessage::Leave))
+            });
+            if selected_left {
+                tracing::info!(
+                    event_id = %event_id,
+                    "selected participant left after referenced Register; cancelling lobby"
+                );
+                lobby.cancelled = true;
+                sink.send(LobbyEvent::Cancelled);
                 return;
             }
 
@@ -985,9 +1206,10 @@ async fn process_event(
             };
             // A member catching up can get an ack before the start it refers to (relays
             // needn't return events oldest first), so count the acks already seen.
-            for ack in events_by_id.values() {
+            for ack in runtime.events_by_id.values() {
                 let ack_author = PublicKey::from(ack.pubkey);
-                if extract_e_tags(ack).first() == Some(&event_id)
+                if ack.kind == KIND_FROSTSNAP_KEYGEN_LOBBY
+                    && extract_e_tag(ack) == Some(event_id)
                     && resolved.includes(&ack_author)
                     && !resolved.acked.contains(&ack_author)
                     && matches!(decode_bincode(ack), Ok(KeygenLobbyMessage::AckKeygen))
@@ -1014,6 +1236,7 @@ async fn process_event(
 
             match decrypt_subchannel_secret(local_nostr_keys, author, &invites) {
                 Ok(Some(channel_keys)) => {
+                    runtime.keygen_resolved_locally = true;
                     sink.send(LobbyEvent::KeygenResolved {
                         resolved,
                         channel_keys,
@@ -1039,8 +1262,7 @@ async fn process_event(
                 tracing::warn!(event_id = %event_id, "AckKeygen before StartKeygen, ignoring");
                 return;
             };
-            let e_tags = extract_e_tags(inner_event);
-            if e_tags.first() != Some(&resolved.keygen_event_id) {
+            if extract_e_tag(inner_event) != Some(resolved.keygen_event_id) {
                 tracing::warn!(event_id = %event_id, "AckKeygen e-tag does not match current StartKeygen, ignoring");
                 return;
             }
@@ -1053,9 +1275,8 @@ async fn process_event(
             }
             resolved.acked.push(author);
             let now_all_acked = resolved.all_acked();
-            let local_included = resolved.includes(&PublicKey::from(local_nostr_keys.public_key()));
             sink.send(snapshot(lobby, members));
-            if now_all_acked && local_included {
+            if now_all_acked && runtime.keygen_resolved_locally {
                 sink.send(LobbyEvent::AllAcked);
             }
         }
@@ -1192,13 +1413,13 @@ mod tests {
             };
             let channel_keys =
                 ChannelKeys::from_access_structure_id(&frostsnap_core::AccessStructureId([0; 32]));
-            let mut events_by_id = HashMap::new();
+            let mut runtime = LobbyRuntime::default();
             for event in events {
                 process_event(
                     event,
                     &mut lobby,
                     &[],
-                    &mut events_by_id,
+                    &mut runtime,
                     &sink,
                     &Client::default(),
                     &channel_keys,
@@ -1470,13 +1691,13 @@ mod tests {
                 let channel_keys = ChannelKeys::from_access_structure_id(
                     &frostsnap_core::AccessStructureId([0; 32]),
                 );
-                let mut events_by_id = HashMap::new();
+                let mut runtime = LobbyRuntime::default();
                 for event in &events {
                     process_event(
                         event,
                         &mut lobby,
                         &[],
-                        &mut events_by_id,
+                        &mut runtime,
                         &sink,
                         &Client::default(),
                         &channel_keys,
@@ -1687,13 +1908,13 @@ mod tests {
         };
         let channel_keys =
             ChannelKeys::from_access_structure_id(&frostsnap_core::AccessStructureId([0; 32]));
-        let mut events_by_id = HashMap::new();
+        let mut runtime = LobbyRuntime::default();
         for ev in &reg_events {
             process_event(
                 ev,
                 &mut lobby,
                 &[],
-                &mut events_by_id,
+                &mut runtime,
                 &(),
                 &Client::default(),
                 &channel_keys,
@@ -1705,7 +1926,7 @@ mod tests {
             &start,
             &mut lobby,
             &[],
-            &mut events_by_id,
+            &mut runtime,
             &(),
             &Client::default(),
             &channel_keys,
@@ -1716,14 +1937,41 @@ mod tests {
             lobby.keygen.is_none(),
             "StartKeygen with > 64 e-tags must be rejected"
         );
+        assert!(
+            !runtime.events_by_id.contains_key(&EventId::from(start.id)),
+            "permanently invalid StartKeygen must be removed from events_by_id"
+        );
+    }
+
+    #[derive(Debug)]
+    struct CountingQueryPolicy {
+        queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl nostr_relay_builder::prelude::QueryPolicy for CountingQueryPolicy {
+        fn admit_query<'a>(
+            &'a self,
+            _query: &'a nostr_sdk::Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> nostr_relay_builder::prelude::BoxedFuture<'a, nostr_relay_builder::prelude::PolicyResult>
+        {
+            self.queries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { nostr_relay_builder::prelude::PolicyResult::Accept })
+        }
     }
 
     #[tokio::test]
     async fn start_keygen_fetches_multiple_missing_registers_in_one_pass() {
         use crate::channel_runner::send_prepared_message;
-        use nostr_relay_builder::MockRelay;
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let relay = MockRelay::run().await.unwrap();
+        let queries = std::sync::Arc::new(AtomicUsize::new(0));
+        let relay = LocalRelay::new(RelayBuilder::default().query_policy(CountingQueryPolicy {
+            queries: queries.clone(),
+        }));
+        relay.run().await.unwrap();
         let url = relay.url().await;
         let client = Client::builder().build();
         client.add_relay(&url).await.unwrap();
@@ -1732,7 +1980,7 @@ mod tests {
         let members = TwoMembers::new().await;
         let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x44; 16]));
 
-        // Publish both Register events directly to the relay, leaving `events_by_id` empty.
+        // Publish both Register events directly to the relay, leaving `runtime.events_by_id` empty.
         send_prepared_message(&client, &channel_keys, members.host_register.clone(), None)
             .await
             .unwrap();
@@ -1752,7 +2000,7 @@ mod tests {
             purpose: Some(KeyPurpose::Test),
             ..Default::default()
         };
-        let mut events_by_id = HashMap::new();
+        let mut runtime = LobbyRuntime::default();
         let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = {
             let emitted = emitted.clone();
@@ -1763,7 +2011,7 @@ mod tests {
             &start,
             &mut lobby,
             &[],
-            &mut events_by_id,
+            &mut runtime,
             &sink,
             &client,
             &channel_keys,
@@ -1775,12 +2023,679 @@ mod tests {
             .keygen
             .expect("StartKeygen should resolve both missing registers via batched fetch");
         assert_eq!(resolved.participants.len(), 2);
-        assert!(events_by_id.contains_key(&EventId::from(members.host_register.id)));
-        assert!(events_by_id.contains_key(&EventId::from(members.joiner_register.id)));
+        assert_eq!(
+            queries.load(Ordering::SeqCst),
+            1,
+            "fetching multiple missing registers must perform exactly one relay REQ"
+        );
+        assert!(runtime
+            .events_by_id
+            .contains_key(&EventId::from(members.host_register.id)));
+        assert!(runtime
+            .events_by_id
+            .contains_key(&EventId::from(members.joiner_register.id)));
         assert!(emitted
             .lock()
             .unwrap()
             .iter()
             .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })));
+    }
+
+    #[tokio::test]
+    async fn held_start_with_missing_register_fetches_at_most_once() {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let queries = std::sync::Arc::new(AtomicUsize::new(0));
+        let relay = LocalRelay::new(RelayBuilder::default().query_policy(CountingQueryPolicy {
+            queries: queries.clone(),
+        }));
+        relay.run().await.unwrap();
+        let url = relay.url().await;
+        let client = Client::builder().build();
+        client.add_relay(&url).await.unwrap();
+        client.connect().await;
+
+        let host = Keys::generate();
+        let peer1 = Keys::generate();
+        let peer2 = Keys::generate();
+        let make_reg = |k: &Keys, dev_i: u32| {
+            let k = k.clone();
+            async move {
+                lobby_event(
+                    &k,
+                    KeygenLobbyMessage::Register {
+                        devices: vec![DeviceRegistration {
+                            device_id: valid_device_id(dev_i),
+                            name: format!("d-{dev_i}"),
+                            kind: DeviceKind::Frostsnap,
+                        }],
+                    },
+                    vec![],
+                )
+                .await
+            }
+        };
+        let peer3 = Keys::generate();
+        let host_reg = make_reg(&host, 10).await;
+        let peer1_reg = make_reg(&peer1, 11).await;
+        let peer2_reg = make_reg(&peer2, 12).await;
+        // No relay holds this Register, so it arrives only after the fetch.
+        let late_reg = make_reg(&peer3, 13).await;
+
+        let start = lobby_event(
+            &host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: vec![],
+                threshold: 2,
+            },
+            vec![
+                late_reg.id.into(),
+                host_reg.id.into(),
+                peer1_reg.id.into(),
+                peer2_reg.id.into(),
+            ],
+        )
+        .await;
+
+        let mut lobby = LobbyState {
+            initiator: Some(host.public_key().into()),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x45; 16]));
+        let mut runtime = LobbyRuntime::default();
+
+        // StartKeygen arrives first with 4 missing IDs -> triggers exactly 1 relay REQ.
+        process_event(
+            &start,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &client,
+            &channel_keys,
+            &host,
+        )
+        .await;
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
+
+        // Subsequent Register arrivals while `late_reg` is still absent must NOT re-fetch.
+        for reg in [&host_reg, &peer1_reg, &peer2_reg] {
+            process_event(
+                reg,
+                &mut lobby,
+                &[],
+                &mut runtime,
+                &(),
+                &client,
+                &channel_keys,
+                &host,
+            )
+            .await;
+        }
+        assert_eq!(
+            queries.load(Ordering::SeqCst),
+            1,
+            "subsequent Register arrivals must not re-fetch for an already-fetched StartKeygen"
+        );
+        assert!(lobby.keygen.is_none());
+
+        // The last Register still resolves the held start, without another fetch.
+        process_event(
+            &late_reg,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &client,
+            &channel_keys,
+            &host,
+        )
+        .await;
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
+        let resolved = lobby
+            .keygen
+            .expect("held start resolves once every Register is here");
+        assert_eq!(resolved.keygen_event_id, EventId::from(start.id));
+        assert_eq!(resolved.participants.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn failed_register_lookup_runs_again_later() {
+        let members = TwoMembers::new().await;
+        let start = lobby_event(
+            &members.host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: vec![],
+                threshold: 1,
+            },
+            vec![
+                members.host_register.id.into(),
+                members.joiner_register.id.into(),
+            ],
+        )
+        .await;
+        let mut lobby = LobbyState {
+            initiator: Some(members.host.public_key().into()),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let mut runtime = LobbyRuntime::default();
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x47; 16]));
+        // A client without relays can't finish the lookup.
+        process_event(
+            &start,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &Client::default(),
+            &channel_keys,
+            &members.host,
+        )
+        .await;
+        assert!(lobby.keygen.is_none());
+        assert!(!runtime.fetched_starts.contains(&EventId::from(start.id)));
+    }
+
+    #[tokio::test]
+    async fn start_keygen_rejects_malformed_e_tag() {
+        let members = TwoMembers::new().await;
+        let encoded = bincode::encode_to_vec(
+            &KeygenLobbyMessage::StartKeygen {
+                invites: vec![],
+                threshold: 1,
+            },
+            BINCODE_CONFIG,
+        )
+        .unwrap();
+        let bad_start = EventBuilder::new(KIND_FROSTSNAP_KEYGEN_LOBBY, BASE64.encode(encoded))
+            .tag(nostr_sdk::Tag::event(members.host_register.id))
+            .tag(nostr_sdk::Tag::custom(
+                nostr_sdk::TagKind::e(),
+                vec!["not-valid-hex".to_string()],
+            ))
+            .build(members.host.public_key())
+            .sign_with_keys(&members.host)
+            .unwrap();
+
+        let (lobby, emitted) = members
+            .joiner_processes(&[&members.host_register, &bad_start])
+            .await;
+        assert!(
+            lobby.keygen.is_none(),
+            "StartKeygen with any malformed e-tag must be rejected"
+        );
+        assert!(emitted
+            .iter()
+            .all(|e| !matches!(e, LobbyEvent::KeygenResolved { .. })));
+    }
+
+    #[tokio::test]
+    async fn start_keygen_rejects_wrong_kind_register() {
+        use crate::channel_runner::send_prepared_message;
+        use nostr_relay_builder::MockRelay;
+
+        let host = Keys::generate();
+        let encoded_reg = bincode::encode_to_vec(
+            &KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: valid_device_id(21),
+                    name: "spoof".into(),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            },
+            BINCODE_CONFIG,
+        )
+        .unwrap();
+        // Kind 42 (ChannelMessage) smuggling bincode-encoded Register bytes.
+        let wrong_kind_ev = EventBuilder::new(Kind::ChannelMessage, BASE64.encode(encoded_reg))
+            .build(host.public_key())
+            .sign_with_keys(&host)
+            .unwrap();
+
+        let valid_reg = lobby_event(
+            &host,
+            KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: valid_device_id(22),
+                    name: "real".into(),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            },
+            vec![],
+        )
+        .await;
+        let start = lobby_event(
+            &host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: vec![],
+                threshold: 1,
+            },
+            vec![wrong_kind_ev.id.into(), valid_reg.id.into()],
+        )
+        .await;
+
+        // Path 1: wrong-kind event fetched from relay must be filtered out by fetch_inner_events.
+        // The valid Register on the same relay proves the fetch ran and returned events.
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let client = Client::builder().build();
+        client.add_relay(&url).await.unwrap();
+        client.connect().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x46; 16]));
+        for event in [&wrong_kind_ev, &valid_reg] {
+            let out = send_prepared_message(&client, &channel_keys, event.clone(), None)
+                .await
+                .unwrap();
+            assert!(!out.success.is_empty(), "{:?}", out.failed);
+        }
+
+        let mut lobby = LobbyState {
+            initiator: Some(host.public_key().into()),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let mut runtime = LobbyRuntime::default();
+        process_event(
+            &start,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &client,
+            &channel_keys,
+            &host,
+        )
+        .await;
+        assert!(
+            lobby.keygen.is_none(),
+            "fetch_inner_events must ignore non-lobby inner kinds"
+        );
+        assert!(
+            !runtime
+                .events_by_id
+                .contains_key(&EventId::from(wrong_kind_ev.id)),
+            "wrong-kind event must not enter events_by_id"
+        );
+        assert!(
+            runtime
+                .events_by_id
+                .contains_key(&EventId::from(valid_reg.id)),
+            "the fetch must have returned the valid Register"
+        );
+
+        // Path 2: even if already present in events_by_id, StartKeygen must permanently reject it.
+        let mut runtime2 = LobbyRuntime::default();
+        runtime2
+            .events_by_id
+            .insert(wrong_kind_ev.id.into(), wrong_kind_ev);
+        process_event(
+            &start,
+            &mut lobby,
+            &[],
+            &mut runtime2,
+            &(),
+            &Client::default(),
+            &channel_keys,
+            &host,
+        )
+        .await;
+        assert!(lobby.keygen.is_none());
+        assert!(!runtime2.events_by_id.contains_key(&EventId::from(start.id)));
+    }
+
+    #[tokio::test]
+    async fn out_of_order_leave_cancels_start_keygen_unless_rejoined() {
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        async fn make_reg(k: &Keys, dev_i: u32, ts: u64) -> Event {
+            lobby_event_at(
+                k,
+                KeygenLobbyMessage::Register {
+                    devices: vec![DeviceRegistration {
+                        device_id: valid_device_id(dev_i),
+                        name: format!("d-{dev_i}"),
+                        kind: DeviceKind::Frostsnap,
+                    }],
+                },
+                vec![],
+                ts,
+            )
+            .await
+        }
+
+        let host_reg = make_reg(&host, 30, 100).await;
+        let joiner_reg1 = make_reg(&joiner, 31, 100).await;
+        let joiner_leave = lobby_event_at(&joiner, KeygenLobbyMessage::Leave, vec![], 105).await;
+
+        let make_start = |j_reg: &Event, ts: u64| {
+            let selected = vec![
+                SelectedCoordinator {
+                    register_event_id: host_reg.id.into(),
+                    pubkey: host.public_key().into(),
+                },
+                SelectedCoordinator {
+                    register_event_id: j_reg.id.into(),
+                    pubkey: joiner.public_key().into(),
+                },
+            ];
+            let invites = build_subchannel_invites(&host, &selected).unwrap();
+            let e_tags = selected.iter().map(|s| s.register_event_id).collect();
+            lobby_event_at(
+                &host,
+                KeygenLobbyMessage::StartKeygen {
+                    invites,
+                    threshold: 2,
+                },
+                e_tags,
+                ts,
+            )
+        };
+
+        async fn run_seq(
+            host_pk: PublicKey,
+            joiner_keys: &Keys,
+            events: &[&Event],
+        ) -> (LobbyState, Vec<LobbyEvent>) {
+            let mut lobby = LobbyState {
+                initiator: Some(host_pk),
+                key_name: Some("wallet".into()),
+                purpose: Some(KeyPurpose::Test),
+                ..Default::default()
+            };
+            let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = {
+                let emitted = emitted.clone();
+                ().inspect(move |e: &LobbyEvent| emitted.lock().unwrap().push(e.clone()))
+            };
+            let channel_keys =
+                ChannelKeys::from_access_structure_id(&frostsnap_core::AccessStructureId([0; 32]));
+            let mut runtime = LobbyRuntime::default();
+            for ev in events {
+                process_event(
+                    ev,
+                    &mut lobby,
+                    &[],
+                    &mut runtime,
+                    &sink,
+                    &Client::default(),
+                    &channel_keys,
+                    joiner_keys,
+                )
+                .await;
+            }
+            let emitted = emitted.lock().unwrap().clone();
+            (lobby, emitted)
+        }
+
+        let host_pk: PublicKey = host.public_key().into();
+
+        // Case 1: Leave(t=105) after joiner_reg1(t=100) arrives BEFORE StartKeygen(t=102).
+        let start1 = make_start(&joiner_reg1, 102).await;
+        let (lobby1, emitted1) = run_seq(
+            host_pk,
+            &joiner,
+            &[&host_reg, &joiner_reg1, &joiner_leave, &start1],
+        )
+        .await;
+        assert!(
+            lobby1.cancelled,
+            "Leave after referenced Register arriving before StartKeygen must cancel"
+        );
+        assert!(lobby1.keygen.is_none());
+        assert!(emitted1.iter().any(|e| matches!(e, LobbyEvent::Cancelled)));
+        assert!(!emitted1
+            .iter()
+            .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })));
+
+        // Case 2: Joiner rejoined with joiner_reg2(t=110) AFTER joiner_leave(t=105).
+        let joiner_reg2 = make_reg(&joiner, 32, 110).await;
+        let start2 = make_start(&joiner_reg2, 112).await;
+        let (lobby2, emitted2) = run_seq(
+            host_pk,
+            &joiner,
+            &[
+                &host_reg,
+                &joiner_reg1,
+                &joiner_leave,
+                &joiner_reg2,
+                &start2,
+            ],
+        )
+        .await;
+        assert!(
+            !lobby2.cancelled,
+            "prior Leave before a rejoined Register must not cancel StartKeygen"
+        );
+        assert!(lobby2.keygen.is_some());
+        assert!(emitted2
+            .iter()
+            .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })));
+    }
+
+    #[tokio::test]
+    async fn all_acked_is_suppressed_when_invite_is_missing() {
+        let members = TwoMembers::new().await;
+        // Joiner IS selected in e-tags, but host omitted joiner's subchannel invite.
+        let host_only = vec![SelectedCoordinator {
+            register_event_id: members.host_register.id.into(),
+            pubkey: members.host.public_key().into(),
+        }];
+        let start_missing_invite = lobby_event(
+            &members.host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&members.host, &host_only).unwrap(),
+                threshold: 2,
+            },
+            vec![
+                members.host_register.id.into(),
+                members.joiner_register.id.into(),
+            ],
+        )
+        .await;
+        let ack = members.ack(&start_missing_invite).await;
+
+        let (lobby, emitted) = members
+            .joiner_processes(&[
+                &members.host_register,
+                &members.joiner_register,
+                &start_missing_invite,
+                &ack,
+            ])
+            .await;
+
+        assert!(lobby.keygen.as_ref().is_some_and(|r| r.all_acked()));
+        assert!(
+            !emitted
+                .iter()
+                .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })),
+            "missing invite must not emit KeygenResolved"
+        );
+        assert!(
+            !emitted.iter().any(|e| matches!(e, LobbyEvent::AllAcked)),
+            "AllAcked must not fire when KeygenResolved was never emitted locally"
+        );
+    }
+
+    #[tokio::test]
+    async fn wedged_invalid_held_start_does_not_block_valid_successor() {
+        let members = TwoMembers::new().await;
+        let selected = vec![
+            SelectedCoordinator {
+                register_event_id: members.host_register.id.into(),
+                pubkey: members.host.public_key().into(),
+            },
+            SelectedCoordinator {
+                register_event_id: members.joiner_register.id.into(),
+                pubkey: members.joiner.public_key().into(),
+            },
+        ];
+        let e_tags: Vec<EventId> = selected.iter().map(|s| s.register_event_id).collect();
+        // Earlier invalid StartKeygen (impossible threshold 99) arrives before joiner_register.
+        let bad_earlier = lobby_event_at(
+            &members.host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&members.host, &selected).unwrap(),
+                threshold: 99,
+            },
+            e_tags.clone(),
+            100,
+        )
+        .await;
+        // Later valid StartKeygen also arrives before joiner_register.
+        let good_later = lobby_event_at(
+            &members.host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&members.host, &selected).unwrap(),
+                threshold: 2,
+            },
+            e_tags,
+            101,
+        )
+        .await;
+
+        let (lobby, emitted) = members
+            .joiner_processes(&[
+                &members.host_register,
+                &bad_earlier,
+                &good_later,
+                &members.joiner_register,
+            ])
+            .await;
+
+        let resolved = lobby
+            .keygen
+            .expect("valid successor StartKeygen must resolve after invalid earlier start fails");
+        assert_eq!(resolved.keygen_event_id, good_later.id.into());
+        assert!(emitted
+            .iter()
+            .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })));
+    }
+
+    #[tokio::test]
+    async fn same_second_registers_keep_the_lower_event_id_in_any_order() {
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        let register = |i: u32| KeygenLobbyMessage::Register {
+            devices: vec![DeviceRegistration {
+                device_id: valid_device_id(50 + i),
+                name: format!("device-{i}"),
+                kind: DeviceKind::Frostsnap,
+            }],
+        };
+        let a = lobby_event_at(&joiner, register(0), vec![], 100).await;
+        let b = lobby_event_at(&joiner, register(1), vec![], 100).await;
+        let lower = if a.id < b.id { &a } else { &b };
+        let channel_keys =
+            ChannelKeys::from_access_structure_id(&frostsnap_core::AccessStructureId([0; 32]));
+
+        for order in [[&a, &b], [&b, &a]] {
+            let mut lobby = LobbyState {
+                initiator: Some(host.public_key().into()),
+                ..Default::default()
+            };
+            let mut runtime = LobbyRuntime::default();
+            for event in order {
+                process_event(
+                    event,
+                    &mut lobby,
+                    &[],
+                    &mut runtime,
+                    &(),
+                    &Client::default(),
+                    &channel_keys,
+                    &host,
+                )
+                .await;
+            }
+            let info = &lobby.participants[&PublicKey::from(joiner.public_key())];
+            assert_eq!(info.register_event_id, Some(lower.id.into()));
+        }
+    }
+
+    #[test]
+    fn send_clock_gives_each_message_a_later_second() {
+        let clock = SendClock::default();
+        let before = Timestamp::now();
+        let stamps: Vec<_> = (0..4).map(|_| clock.next()).collect();
+        assert!(stamps[0] >= before);
+        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[tokio::test]
+    async fn older_register_does_not_overwrite_newer_register() {
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        let old_reg = lobby_event_at(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: valid_device_id(40),
+                    name: "old-device".into(),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            },
+            vec![],
+            100,
+        )
+        .await;
+        let new_reg = lobby_event_at(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: valid_device_id(41),
+                    name: "new-device".into(),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            },
+            vec![],
+            200,
+        )
+        .await;
+
+        let mut lobby = LobbyState {
+            initiator: Some(host.public_key().into()),
+            ..Default::default()
+        };
+        let channel_keys =
+            ChannelKeys::from_access_structure_id(&frostsnap_core::AccessStructureId([0; 32]));
+        let mut runtime = LobbyRuntime::default();
+
+        // Newer arrives live first, older arrives later via backfill.
+        process_event(
+            &new_reg,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &Client::default(),
+            &channel_keys,
+            &host,
+        )
+        .await;
+        process_event(
+            &old_reg,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &Client::default(),
+            &channel_keys,
+            &host,
+        )
+        .await;
+
+        let info = &lobby.participants[&PublicKey::from(joiner.public_key())];
+        assert_eq!(
+            info.register_event_id,
+            Some(new_reg.id.into()),
+            "older out-of-order Register must not overwrite newer ParticipantInfo"
+        );
+        assert_eq!(info.devices[0].device_id, valid_device_id(41));
     }
 }

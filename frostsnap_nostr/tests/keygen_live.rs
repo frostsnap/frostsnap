@@ -898,3 +898,195 @@ async fn pump(nostr_sides: &[NostrSide], run: &mut Run, rng: &mut ChaCha20Rng) {
         run.run_until_finished(&mut DefaultEnv, rng).unwrap();
     }
 }
+
+#[tokio::test]
+async fn quick_reregister_and_rejoin_keep_the_order_the_user_chose() {
+    let n = 2;
+    let (_relay, _clients, lobby_handles, nostr_keys, mut event_rx, selected) =
+        setup_registered_lobby(n, 17).await;
+    let joiner_pk: PublicKey = nostr_keys[1].public_key().into();
+    let register = |name: &str, seed: usize| {
+        vec![DeviceRegistration {
+            device_id: test_device_id(seed),
+            name: name.into(),
+            kind: DeviceKind::Frostsnap,
+        }]
+    };
+    let shows_register = |register_id: EventId| {
+        move |states: &[Option<LobbyState>]| {
+            states.iter().all(|s| {
+                s.as_ref().is_some_and(|st| {
+                    st.participants
+                        .get(&joiner_pk)
+                        .is_some_and(|p| p.register_event_id == Some(register_id))
+                })
+            })
+        }
+    };
+
+    // Re-registering several times within one second keeps the last Register on every member.
+    let mut last = None;
+    for (k, name) in ["r1", "r2", "r3"].into_iter().enumerate() {
+        let outcome = lobby_handles[1]
+            .register_devices(&nostr_keys[1], register(name, 10 + k))
+            .await
+            .unwrap();
+        last = Some(outcome.inner_event_id);
+    }
+    let last = last.unwrap();
+    let states = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        shows_register(last),
+    )
+    .await;
+    assert!(
+        shows_register(last)(&states),
+        "every member must keep the joiner's last Register"
+    );
+
+    // Leaving and rejoining right away keeps the joiner in a round that selects the rejoin.
+    lobby_handles[1].leave(&nostr_keys[1]).await.unwrap();
+    let rejoin = lobby_handles[1]
+        .register_devices(&nostr_keys[1], register("r4", 20))
+        .await
+        .unwrap()
+        .inner_event_id;
+    let states = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        shows_register(rejoin),
+    )
+    .await;
+    assert!(
+        shows_register(rejoin)(&states),
+        "every member must show the joiner back after a rejoin"
+    );
+    let selection = vec![
+        SelectedCoordinator {
+            register_event_id: selected[0].register_event_id,
+            pubkey: selected[0].pubkey,
+        },
+        SelectedCoordinator {
+            register_event_id: rejoin,
+            pubkey: joiner_pk,
+        },
+    ];
+    lobby_handles[0]
+        .start_keygen(&nostr_keys[0], &selection, 2)
+        .await
+        .unwrap();
+    wait_for_keygen_resolved_all(&mut event_rx, n).await;
+}
+
+#[tokio::test]
+async fn retried_start_keygen_republishes_the_same_event() {
+    let n = 2;
+    let (_relay, _clients, lobby_handles, nostr_keys, mut event_rx, selected) =
+        setup_registered_lobby(n, 19).await;
+    let first = lobby_handles[0]
+        .start_keygen(&nostr_keys[0], &selected, 2)
+        .await
+        .unwrap();
+    // The host retries, as it would after a relay stored the start without confirming.
+    let retry = lobby_handles[0]
+        .start_keygen(&nostr_keys[0], &selected, 2)
+        .await
+        .unwrap();
+    assert_eq!(retry.inner_event_id, first.inner_event_id);
+    assert_eq!(
+        wait_for_keygen_resolved_all(&mut event_rx, n).await,
+        first.inner_event_id
+    );
+}
+
+#[tokio::test]
+async fn a_new_handle_after_a_burst_still_registers_last() {
+    let n = 2;
+    let seed = 23;
+    let (relay, _clients, mut lobby_handles, nostr_keys, mut event_rx, _selected) =
+        setup_registered_lobby(n, seed).await;
+    let joiner_pk: PublicKey = nostr_keys[1].public_key().into();
+    let register = |name: &str, device: usize| {
+        vec![DeviceRegistration {
+            device_id: test_device_id(device),
+            name: name.into(),
+            kind: DeviceKind::Frostsnap,
+        }]
+    };
+    let shows_register = |register_id: EventId| {
+        move |states: &[Option<LobbyState>]| {
+            states.iter().all(|s| {
+                s.as_ref().is_some_and(|st| {
+                    st.participants
+                        .get(&joiner_pk)
+                        .is_some_and(|p| p.register_event_id == Some(register_id))
+                })
+            })
+        }
+    };
+
+    // A burst stamps the joiner's messages seconds ahead of the wall clock.
+    let mut last = None;
+    for k in 0..3 {
+        let outcome = lobby_handles[1]
+            .register_devices(&nostr_keys[1], register("burst", 30 + k))
+            .await
+            .unwrap();
+        last = Some(outcome.inner_event_id);
+    }
+    let last = last.unwrap();
+    collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        shows_register(last),
+    )
+    .await;
+    drop(lobby_handles.remove(1));
+
+    // The joiner opens the lobby again with a new handle and a new client.
+    let channel_secret = ChannelSecret::random(&mut ChaCha20Rng::seed_from_u64(seed));
+    let client = Client::builder().build();
+    client.add_relay(relay.url().await).await.unwrap();
+    client.connect().await;
+    let (tx, mut rx) = mpsc::channel::<(usize, TestEvent)>(256);
+    let handle = LobbyClient::new(channel_secret)
+        .run(
+            client,
+            identity_from_keys(&nostr_keys[1], "p-1-again"),
+            None,
+            TaggedLobbySink { index: 0, tx },
+        )
+        .await
+        .unwrap();
+    // The new handle has replayed the burst once the joiner's last Register shows.
+    let replayed = collect_lobby_states(
+        &mut rx,
+        1,
+        std::time::Duration::from_secs(3),
+        shows_register(last),
+    )
+    .await;
+    assert!(shows_register(last)(&replayed));
+
+    let newest = handle
+        .register_devices(&nostr_keys[1], register("after-restart", 40))
+        .await
+        .unwrap()
+        .inner_event_id;
+    let host_shows_newest = |states: &[Option<LobbyState>]| shows_register(newest)(&states[..1]);
+    let host_state = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        host_shows_newest,
+    )
+    .await;
+    assert!(
+        host_shows_newest(&host_state),
+        "the host must keep the Register the new handle sent"
+    );
+}
