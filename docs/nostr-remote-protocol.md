@@ -175,13 +175,21 @@ one deliberate way.
   MUST reject any other value. `nostr 0.44.8`'s `v2::decrypt_to_bytes`, which `decrypt_inner_event`
   calls directly, skips byte 0, so `7100ee45` accepts any version byte.
 - A sender's plaintext MUST be 1 to 65,408 bytes long. `nostr 0.44.8` sets
-  `MAX_SUPPORTED_PLAINTEXT_SIZE = 65_536 - 128`. Its decoder accepts any 2-byte length up to 65,535
-  whose padding and payload size check out, so 65,408 bytes is the sending limit and 65,535 bytes
-  the receiving limit. Binary app payloads are Base64-encoded inside the inner JSON event, so a
-  bincode app payload has room for about 48 KiB under `nostr 0.44.8`.
-- Receivers MUST reject empty `content`, invalid Base64, payloads shorter than 99 bytes or longer
-  than 65,603 bytes (`MAX_PAYLOAD_SIZE` in `nostr 0.44.8`), a failed HMAC-SHA256 check, invalid
-  padding and non-UTF-8 plaintext.
+  `MAX_SUPPORTED_PLAINTEXT_SIZE = 65_536 - 128` because it implements only NIP-44's original 2-byte
+  length prefix, while upstream NIP-44 also specifies an extended 6-byte prefix for up to
+  `2^32 - 1` bytes. Its decoder accepts any 2-byte length up to 65,535 whose padding and payload
+  size check out, so 65,408 bytes is the sending limit and 65,535 bytes the receiving limit. Binary
+  app payloads are Base64-encoded inside the inner JSON event, so a bincode app payload has room for
+  about 48 KiB under `nostr 0.44.8`.
+- Receivers MUST enforce the encoded length bound before Base64 decoding, which is at most 87,472
+  Base64 characters for `MAX_PAYLOAD_SIZE = 65,603`. They MUST reject empty `content`, invalid
+  Base64, payloads shorter than 99 bytes or longer than 65,603 bytes, a failed HMAC-SHA256 check,
+  invalid padding and non-UTF-8 plaintext. On `7100ee45`, `decrypt_inner_event` runs an unbounded
+  `BASE64.decode` before NIP-44 checks `MAX_PAYLOAD_SIZE`. The live receive path also logs
+  `tracing::warn!(event_id, error = %e)` when decryption or parsing fails, and a
+  `serde_json::from_str(&decrypted)` error can echo fragments of the decrypted string before the
+  inner signature is checked. `nostr-phase0-fixes` checks the Base64 length first and logs only the
+  JSON error's category.
 
 ## 3. Inner events
 
@@ -246,10 +254,10 @@ All binary inner-event payloads (kinds `40`, `7800`, `9001`, `9002` and `9003`) 
 | `nostr::PublicKey` | 32 raw bytes, an x-only secp256k1 key. JSON uses a 64-character lowercase hex string. |
 | `nostr::EventId`, `WireEventId` | 32 raw bytes. |
 | `core::DeviceId` | 33 raw bytes, a compressed SEC1 secp256k1 point. A coordinator's ID is `0x02 \|\| xonly_pubkey`. |
-| `ShareIndex` | A 32-byte big-endian non-zero secp256k1 scalar. |
+| `ShareIndex` | A 32-byte big-endian non-zero secp256k1 scalar. Index `#0`, which threshold-1 backup cards use, has no encoding. |
 | `Point` that may be zero (`SharedKey` coefficients after the first, `ShareImage.image`) | 33 bytes, compressed SEC1 (`0x02` or `0x03` followed by `x`), or 33 zero bytes for the point at infinity. |
 | `SharedKey` | A varint coefficient count (the threshold) followed by that many 33-byte points. The count MUST be at least 1, and the first coefficient MUST NOT be zero. |
-| `ShareImage` | A 32-byte `ShareIndex` followed by a 33-byte point. |
+| `ShareImage` | A 32-byte non-zero `ShareIndex` followed by a 33-byte point. |
 | `binonce::Nonce` (`ParticipantBinonces`) | 66 bytes, two non-zero 33-byte compressed points `[R_1, R_2]`. |
 | `binonce::Nonce<Zero>` (`GroupSignReq.agg_nonces`) | 66 bytes, two 33-byte points that may be zero. |
 | `SignatureShare` | A 32-byte big-endian scalar that may be zero. |
@@ -274,6 +282,8 @@ Encoders MUST NOT emit trailing bytes.
   publishes an encrypted kind-0 inner event whose `content` is
   `serde_json::to_string(&nostr_sdk::Metadata)`. That JSON carries `name` and every other profile
   field that isn't `None`. The author comes from `inner.pubkey`, and the JSON has no `pubkey` field.
+  `in_channel_profile` and `publish_profile` don't use `Generated.created_at` today, and
+  `publish_profile` stamps the inner event with the current time.
 
 In `ChannelRunner` (`process_inner_event` and the runner's `profile_rx` branch), an in-channel kind-0
 event always wins over a profile fetched from public relays. Among several in-channel kind-0 events
@@ -379,29 +389,41 @@ pub struct SubchannelInvite {
        the start, and the creation event doesn't trigger a retry. Only a later `Register` that the
        start references triggers a retry. `nostr-phase0-fixes` retries held starts from the
        initiator when the creation event arrives.
-    3. The first resolved `StartKeygen` wins, and the lobby ignores later starts.
+    3. The first resolved `StartKeygen` wins on each client, and the lobby ignores later starts. If
+       an initiator retries with a different participant set and the `Register`s arrive in
+       different orders on different clients, peers can latch different starts, enter different DKG
+       subchannels and stall the round.
     4. `lobby.key_name` and `lobby.purpose` MUST already be known from the creation event.
-    5. At least one `e` tag MUST be present. `nostr-phase0-fixes` requires 1 to 64 valid `e` tags.
+    5. At least one `e` tag MUST be present. Receivers SHOULD bound the `e`-tag count, for example
+       to 64. `nostr-phase0-fixes` requires 1 to 64 valid `e` tags.
     6. The receiver looks up each referenced `Register` ID in `events_by_id` and fetches missing
        events from relays. If a referenced event is still missing, processing stops, and the
        `StartKeygen` stays in `events_by_id` until the missing `Register` arrives and triggers a
        retry. Every referenced event MUST decode as a `Register` from a distinct author. The union
        of all coordinator IDs (`0x02 || pk`) and selected `DeviceId`s MUST contain only valid
        compressed secp256k1 points, with no duplicates or collisions. On `7100ee45`, `StartKeygen`
-       fetches each missing event with `fetch_inner_event` (5-second timeout). It skips referenced
-       events that aren't valid `Register`s with a warning and keeps going, and it doesn't reject
-       duplicate, invalid or colliding `DeviceId`s (F8). `nostr-phase0-fixes` rejects starts that
-       fail these checks.
+       runs a separate 5-second whole-channel `fetch_events` for each missing `e` tag, in
+       sequence. It skips referenced events that aren't valid `Register`s with a warning and keeps
+       going. It doesn't require distinct authors, so a repeated `e` tag duplicates the
+       `SelectedParticipant`, `coordinator_ids` and `devices_in_order` entries, and it doesn't
+       reject duplicate, invalid or colliding `DeviceId`s (F8). `nostr-phase0-fixes` fetches once
+       per start and rejects starts that fail these checks.
     7. `threshold` MUST satisfy `1 <= threshold <= total_selected_devices`.
   - **Keygen ID.** `core::KeygenId` is the first 16 bytes of the `StartKeygen`'s 32-byte inner
     `EventId` (`frostsnap_nostr/src/lib.rs`, `From<EventId> for KeygenId`). Honest starts won't
     collide. An author who grinds their own events can collide a 16-byte prefix with about 2^64
     work, so `KeygenId` isn't globally unique across channels.
-  - **Invite decryption.** Each receiver looks in `invites` for the entry whose `recipient` equals
-    `0x02 || local_xonly_pubkey`, derives the ECDH `ConversationKey` with the `StartKeygen` author's
-    pubkey, decrypts `ciphertext`, checks that the plaintext is 16 bytes and derives the
-    subchannel's `ChannelKeys`. Excluded members still fill in `lobby.keygen`, so their UI can show
-    that the round started without them, and they don't get `LobbyEvent::KeygenResolved`.
+  - **Invite decryption.** A receiver MUST check `resolved.includes(&local_pubkey)` before it
+    decrypts an invite or emits `LobbyEvent::KeygenResolved`. Each selected receiver looks in
+    `invites` for the entry whose `recipient` equals `0x02 || local_xonly_pubkey`, derives the ECDH
+    `ConversationKey` with the `StartKeygen` author's pubkey, decrypts `ciphertext`, checks that the
+    plaintext is 16 bytes and derives the subchannel's `ChannelKeys`. Excluded members still fill in
+    `lobby.keygen`, so their UI can show that the round started without them, but they MUST NOT emit
+    `KeygenResolved`. On `7100ee45`, `KeygenResolved` depends only on finding an invite that
+    decrypts and skips the `resolved.includes(&local_pubkey)` check. An initiator who leaves a
+    victim's `Register` out of the `e` tags but still includes an invite for the victim makes
+    `KeygenResolved` fire and `begin_remote_keygen` fail or panic. `nostr-phase0-fixes` adds the
+    `includes` check.
   - **Leave order.** On `7100ee45`, a `Leave` that arrives before the `StartKeygen` that selects its
     author doesn't cancel the round. Resolving the start registers the author again from its
     `Register`, while members who saw the start first cancel when the `Leave` arrives.
@@ -421,9 +443,11 @@ pub struct SubchannelInvite {
   `lobby.cancelled = true` and emits `LobbyEvent::Cancelled`.
 - **`CancelLobby` (`0x04`).** Only the initiator can cancel, and the lobby ignores a `CancelLobby`
   from anyone else. Cancelling is terminal. The lobby sets `lobby.cancelled = true` and emits
-  `LobbyEvent::Cancelled`, and from then on it MUST ignore later `StartKeygen` and `AckKeygen`
-  events. On `7100ee45`, `StartKeygen` and `AckKeygen` don't check `lobby.cancelled`.
-  `nostr-phase0-fixes` ignores every message once the lobby is cancelled.
+  `LobbyEvent::Cancelled`, and from then on it MUST ignore every lobby message. On `7100ee45`,
+  `process_event` doesn't check `lobby.cancelled`, so a cancelled lobby still processes `Presence`,
+  `Register`, `StartKeygen`, `AckKeygen` and `Leave`, and each further `CancelLobby` from the
+  initiator emits `Cancelled` again. `nostr-phase0-fixes` ignores every message once the lobby is
+  cancelled.
 
 ### Subchannel (kind `9002`)
 
@@ -506,8 +530,11 @@ proofs verify against `0x02 || xonly_pubkey`. Each registered device joins as a 
    and a watch-only coordinator still doesn't check other members' acks.
 
 **Buffering.** A coordinator buffers a message meant for a later phase and replays the buffer after
-the phase changes. `7100ee45` gets the buffer wrong in three ways.
+the phase changes. `7100ee45` gets the buffer wrong in four ways.
 
+- `apply_keygen_message` stops draining the buffer at a phase change and drops the rest, so an
+  early `Ack` queued behind the `Certification` that completes the phase is lost and the round
+  stalls.
 - If a buffered message fails on replay, the `?` returns the error after the phase has changed and
   discards that call's outgoing messages, including `Keygen::CertifyPlease` or `Keygen::Check`. The
   round then stalls for good.
@@ -515,8 +542,8 @@ the phase changes. `7100ee45` gets the buffer wrong in three ways.
   doesn't fit the current phase gets buffered.
 - The buffer has no size bound.
 
-`nostr-phase0-fixes` skips buffered messages that fail and buffers a bounded number of later-phase
-messages from known parties only.
+`nostr-phase0-fixes` keeps the rest of the buffer, skips buffered messages that fail, and buffers a
+bounded number of later-phase messages from known parties only.
 
 ## 5. Signing
 
@@ -602,7 +629,12 @@ Any channel member may publish a `Request`, with no `e` tags.
     key `m/0` with no further tweak, and the signed message is `"frostsnap-test"` zero-padded to 33
     bytes followed by the UTF-8 bytes of `message`.
   - `0x01` `Nostr { event: Box<core::nostr::UnsignedEvent> }` requires `KeyPurpose::Nostr`. Its
-    `UnsignedEvent` is encoded through serde (`#[bincode(with_serde)]`) with the layout below.
+    `UnsignedEvent` is encoded through serde (`#[bincode(with_serde)]`) with the layout below. On
+    `7100ee45`, `WireSignTask::check` checks only the purpose. It signs the wire `event.hash_bytes`
+    without checking that
+    `SHA-256([0, pubkey, created_at, kind, tags, content]) == hash_bytes == hex(id)` or that
+    `pubkey` equals the derived x-only key. Stock firmware answers Nostr tasks with `Standby` today
+    (section 10).
   - `0x02` `BitcoinTransaction(TransactionTemplate<Unscoped>)` requires `KeyPurpose::Bitcoin(_)`.
     Its layout and checks follow below.
 - `message` is a human-readable note shown in chat.
@@ -667,6 +699,10 @@ arrived early and wait under `request_id`, and, for a Bitcoin transaction, recor
 A coordinator that wants to sign reserves nonces for each local device that takes part, through
 `FrostCoordinator::offer_to_sign(remote_sign_session_id, access_structure_ref, sign_task, device_id)`.
 
+- `RemoteSignSessionId([u8; 32])` is a local reservation key that the coordinator persists in
+  `Mutation::RemoteSigning` and never sends over Nostr. #509's app uses the `Request`'s inner event
+  ID as this key. `RemoteSignSessionId::from_binonces` gives another choice, the SHA-256 of
+  `&[Nonce]` encoded with `bincode::config::standard()`.
 - `offer_to_sign` picks a nonce stream that no active local signing session and no `Open` or
   `Used` remote session holds (`all_used_nonce_streams`), reserves `n_signatures` binonces, and
   persists a `RemoteSignSession` with status `Open`.
@@ -756,10 +792,19 @@ For each local device in the confirmed subset, the coordinator calls
 `FrostCoordinator::sign_with_nonce_reservation(remote_sign_session_id, device_id, all_binonces, randomness, encryption_key)`.
 
 - From `Open` to `Used`, the call builds the blinded `SignSessionProgress` vector. It stages
-  `RemoteSigningMutation::UseRemoteSignSession`, which pins `sign_session_id`, and then a
-  `SigningMutation::ConsumeNonces` covering `[index, index + n_signatures)`, and the app persists
-  both before the request leaves for the USB device. `ConsumeNonces` isn't tied to `key_id`, so the
-  nonce consumption survives key deletion.
+  `RemoteSigningMutation::UseRemoteSignSession`, which pins `sign_session_id`, plus a
+  `SigningMutation::ConsumeNonces` covering `[index, index + n_signatures)`. Apps MUST persist both
+  mutations atomically before they send `RequestDeviceSign` over USB. `ConsumeNonces` isn't tied to
+  `key_id`, so the nonce consumption survives key deletion. On `7100ee45`,
+  `sign_with_nonce_reservation` stages `UseRemoteSignSession` before `ConsumeNonces`, and
+  `frostsnap_coordinator/src/frostsnap_persist.rs` writes each staged mutation in its own
+  autocommit SQLite `INSERT`. A crash between the two rows can therefore persist `Used` without
+  `ConsumeNonces`. The crash comes before the request leaves for the device, so a retry of the same
+  session still works. The missing `ConsumeNonces` leaves the coordinator's record of the stream
+  behind the device instead, so a later offer from that stream can name nonces the device has
+  already used, and the device refuses that sign request (`NoncesUnavailable::IndexUsed`). Wrapping
+  `persist_update` in a SQLite transaction makes the write atomic. `nostr-phase0-fixes` stages
+  `ConsumeNonces` first and writes each staged batch in one SQLite transaction.
 - A retry while the session is `Used` is allowed only if the recomputed `SignSessionId` equals the
   pinned `sign_session_id`, and a different subset gets `NoSuchRemoteSignSession`.
 - When the device returns its `DeviceSigning::SignatureShare`, core verifies every share against
@@ -831,7 +876,9 @@ pub struct ReceiveAddressPayload {
 
 A member shares a receive address by publishing kind `7800`, with no `e` tags, carrying only the
 external-keychain derivation index of the default Bitcoin account (`m/0/0/0/0/0/<index>`) and a
-memo. Receivers derive the
+memo. A valid BIP32 normal external index MUST satisfy `derivation_index < 2^31`
+(`core::tweak::NormalIndex`, `0..=0x7fff_ffff`), because BDK descriptors can't watch hardened
+indices. On `7100ee45`, `derivation_index` decodes as an unchecked `u32`. Receivers derive the
 scriptPubKey and Bech32m address locally from their wallet descriptor, so a peer can't substitute
 an address of its own choosing. Like chat, `send_receive_address` emits an optimistic
 `ChannelEvent::ReceiveAddress { pending: true }`, publishes through `publish_prepared`, and reports
@@ -861,7 +908,10 @@ wire traffic.
 
 Remote recovery lets participants rebuild a wallet's `SharedKey` polynomial from public share
 images, taken from devices or physical backups, without sending any secret share over Nostr.
-Every outer event in a recovery lobby
+`SharePost.share_image` uses a non-zero `ShareIndex`, so the `#0` shares on threshold-1 backup cards
+(`frost_backup/src/share_backup.rs`, which `frostsnap_core/src/device/restoration.rs` also declines)
+can't be posted. A 1-of-n wallet can still come back from device shares at non-zero indices, either
+with `threshold_hint: Some(1)` or from two posts with no hint. Every outer event in a recovery lobby
 sets NIP-40 `expiration` to 30 days (`RECOVERY_MESSAGE_TTL`).
 
 ### Lobby
@@ -939,9 +989,10 @@ pub struct SharePost {
     `RecoveryLobbyEvent::RecoveryAvailable`.
 - **`Finish` (`0x02`).** Only the leader can finish, and the lobby ignores a `Finish` from anyone
   else. `Finish` is terminal and latches once, and the lobby MUST ignore every `Finish` once
-  `state.finished` or `state.cancelled` is set. On `7100ee45`, `Finish` doesn't check
-  `state.cancelled`. `nostr-phase0-fixes` ignores every message once the lobby is cancelled or
-  finished.
+  `state.finished` or `state.cancelled` is set. On `7100ee45`, `process_event` doesn't check
+  `state.cancelled` on `Finish`. It keeps processing `Presence`, `Share` (rerunning fuzzy recovery)
+  and `Leave` after both `cancelled` and `finished`, and it still accepts `CancelLobby` after
+  `finished`. `nostr-phase0-fixes` ignores every message once the lobby is cancelled or finished.
   - Every `ref_id` in `share_refs` MUST match an observed `Share` in `state.shares`, and
     `RecoveringAccessStructure::new` over only those shares, with `threshold_hint` and the
     fingerprint, MUST produce `shared_key: Some(_)`. Otherwise the lobby emits
@@ -969,7 +1020,8 @@ pub struct SharePost {
   clears the flag.
 - **`CancelLobby` (`0x04`).** Only the leader can cancel. Cancelling is terminal. The lobby latches
   `state.cancelled = true` and emits `RecoveryLobbyEvent::Cancelled`, and once the lobby is
-  cancelled or finished it MUST ignore every later lobby message.
+  cancelled or finished it MUST ignore every later lobby message (`Presence`, `Share`, `Finish`,
+  `Leave` and `CancelLobby`).
 
 ## 7. Vectors
 
@@ -1087,15 +1139,20 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
   per relay). The send succeeds when at least one relay accepts the event
   (`!output.success.is_empty()`). On success, the runner adds the outer ID to `seen_ids`, applies
   the inner event locally through the same `process_inner_event_once` path that incoming events
-  take, and waits for the consumer's `ack` oneshot. When no relay accepts the event, it returns
-  `Err` without applying the event locally. Nothing republishes a rejected or missed event to those
-  relays automatically.
+  take, and waits for the consumer's `ack` oneshot. When no relay accepts the event, or the send
+  fails, it returns `Err` without applying the event locally, and it MUST purge the dead outer event
+  ID from the local `NostrDatabase`. On `7100ee45`, `nostr-relay-pool 0.44.3` saves the outer event
+  to `client.database()` before it sends the event to relays. Skipping the local apply still leaves
+  the failed outer event in a database that stores events, such as `NostrLMDB`, where the query
+  after sync or a channel restart replays the event locally. `nostr-phase0-fixes` purges a rejected
+  event from the database for both `dispatch` and `publish`. Nothing republishes a rejected or
+  missed event to those relays automatically.
 - **`publish`.** Chat and receive-address shares use `publish`, since they emit optimistic
   `pending: true` UI state first. The runner sends the outer event and adds its outer ID to
-  `seen_ids` without applying the event locally. On `7100ee45`, `publish` doesn't add the inner ID
-  to `seen_inner_ids`, so a peer that wraps a sent inner event in a fresh outer event can make the
-  sender process the inner event again. `nostr-phase0-fixes` records the inner ID once a relay
-  accepts the event.
+  `seen_ids` without applying the event locally. `publish` leaves a rejected event in the database,
+  like `dispatch`. On `7100ee45`, `publish` doesn't add the inner ID to `seen_inner_ids`, so a peer
+  that wraps a sent inner event in a fresh outer event can make the sender process the inner event
+  again. `nostr-phase0-fixes` records the inner ID once a relay accepts the event.
 - **Teardown.** `ChannelRunnerHandle::shutdown()`, or dropping the last handle clone, signals the
   runner's watch channel. The runner then calls `client.unsubscribe(&channel_sub_id)` and exits the
   task.
@@ -1105,11 +1162,11 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
 | State | Storage | Lifetime |
 | ----- | ------- | -------- |
 | Remote signing sessions (`RemoteSignSession`) | `FrostCoordinator` mutation log (`Mutation::RemoteSigning`) | They're persisted and tied to `key_id`, so `DeleteKey` prunes the sessions. |
-| Nonce consumption and replenishment (`ConsumeNonces`, `NewNonces`) | `FrostCoordinator` mutation log (`Mutation::Signing`) | They're persisted and not tied to `key_id`, so nonce consumption survives key deletion. |
+| Nonce consumption and replenishment (`ConsumeNonces`, `NewNonces`) | `FrostCoordinator` mutation log (`Mutation::Signing`) | They're persisted and not tied to `key_id`, so nonce consumption survives key deletion. Apps MUST flush `ConsumeNonces` and `UseRemoteSignSession` atomically before the USB send (section 5). |
 | Remote keygen (`remote_keygen::State`) | Memory on `FrostCoordinator` | The state is ephemeral, and `clear_tmp_data` wipes the state. An app restart during a keygen loses the round, and only the finalized key persists through `mutate_new_key`. |
 | Remote recovery | Core keeps no state. Channel events live in the Nostr database and on relays. | Each start rebuilds the fold from the Nostr replay. The finalized key and `DeviceNeedsConsolidation` persist through `finalize_remote_recovery`. |
-| Channel events and the signing tree | Outer events in the caller's `NostrDatabase` (such as `NostrLMDB`), with `SigningEventTree`, `ActivityState` and `seen_*` in memory | They rebuild on channel start from the Nostr database replay and relay sync. |
-| `NostrIdentity` | The app's settings store outside `frostsnap_nostr` | It serializes with `serde` and validates on deserialize (`Nsec::parse`). |
+| Channel events and the signing tree | Outer events in the caller's `NostrDatabase` (such as `NostrLMDB`), with `SigningEventTree`, `ActivityState` and `seen_*` in memory | `SigningEventTree`, `seen_*`, `address_announcements` and `signing_starts_by_txid` rebuild from the Nostr database replay and relay sync. `ActivityState.observed_txs` comes only from local wallet notifications and isn't rebuilt from the Nostr replay. |
+| `NostrIdentity` | The app's settings store outside `frostsnap_nostr` | It serializes with `serde` and validates on deserialize (`Nsec::parse`). Apps MUST NOT store the identity in `fs_app_global_settings` (section 9). |
 
 ## 9. Security
 
@@ -1117,16 +1174,17 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
 
 | Observer | Visible | Hidden |
 | -------- | ------- | ------ |
-| **Untrusted relay** (no `ChannelSecret`) | A fresh throwaway outer pubkey per event, the `h` tag (`channel_id_hex`), outer kind `4`, `created_at` and arrival timing, the NIP-44 padded ciphertext length, the optional NIP-40 `expiration` (which tells 24-hour keygen, 30-day recovery and non-expiring signing channels apart), client IP and session metadata unless the client uses Tor or a proxy, and external public kind-0 fetches (`fetch_metadata(author_pubkey)` for every newly seen member). | Inner event kinds, inner signatures, chat text, `WireSignTask`s and Bitcoin transactions, the wallet's `AccessStructureId`, XPUB and addresses, device IDs and participant roles. A relay can't forge inner events past the Base64 and NIP-44 HMAC-SHA256 checks (`decrypt_inner_event`), though it can rewrap existing ciphertext in a new outer event (section 2). |
+| **Untrusted relay** (no `ChannelSecret`) | A fresh throwaway outer pubkey per event, the `h` tag (`channel_id_hex`), outer kind `4`, `created_at` and arrival timing, the NIP-44 padded ciphertext length, the optional NIP-40 `expiration` (which tells 24-hour keygen, 30-day recovery and non-expiring signing channels apart), client IP and session metadata unless the client uses Tor or a proxy, and external public kind-0 fetches (`fetch_metadata(author_pubkey)` on a local cache miss for every newly seen member). | Inner event kinds, inner signatures, chat text, `WireSignTask`s and Bitcoin transactions, the wallet's `AccessStructureId`, XPUB and addresses, device IDs and participant roles. A relay can't forge inner events past the Base64 and NIP-44 HMAC-SHA256 checks (`decrypt_inner_event`), though it can rewrap existing ciphertext in a new outer event (section 2). |
 | **Channel secret holder** (a member, an invitee, a leaked link, or anyone who learns the `AccessStructureId`) | Every inner event, including chat text, `WireSignTask`s with full Bitcoin inputs, outputs and amounts, receive-address indices and memos, member Nostr pubkeys and profiles, `ChannelInitData` (including `root_shared_key`, hence the full wallet XPUB and on-chain history), `RemoteSignRandomness`, devices' raw binonces and unblinded signature shares, registered `DeviceId`s, and in recovery lobbies every posted `ShareImage`, which together rebuild the polynomial and so the signing channel's `AccessStructureId`. A holder can also write to every inner decoder, and the 1 MiB bincode limit doesn't bound sequences inside serde-decoded fields (section 3). | Hardware device secret shares, device secret nonces, and for lobby members who weren't selected, the private DKG subchannel traffic that NIP-44 ECDH protects. |
-| **Hardware device** (USB) | `Keygen::Begin`, `agg_input`, VRF certificates and `SessionHash`, and `RequestSign` (blinded `agg_nonces`, the `WireSignTask`, `rootkey`, `coord_share_decryption_contrib` and the device's own `CoordNonceStreamState`). | `RemoteSignRandomness`, Nostr identities, chat and relay traffic. Firmware never gets `RemoteSignRandomness`, so firmware can't cancel the coordinator's blinding. |
+| **Hardware device** (USB) | `Keygen::Begin` (including every selected coordinator's public Nostr key `0x02 \|\| xonly_pubkey` in `coordinator_public_keys`), `agg_input`, VRF certificates and `SessionHash`, and `RequestSign` (blinded `agg_nonces`, the `WireSignTask`, `GroupSignReq.access_structure_id`, which is the exact input that derives the signing channel's permanent `ChannelSecret`, plus `rootkey`, `coord_share_decryption_contrib` and the device's own `CoordNonceStreamState`). | `RemoteSignRandomness`, coordinator `nsec`s, profiles, chat and relay traffic. Firmware never gets `RemoteSignRandomness`, so firmware can't cancel the coordinator's blinding. |
 
 ### Privacy
 
-- **External profile fetches (F13).** On first sight of every member pubkey in a channel, except
-  the throwaway signing-channel creation author, `ChannelRunner` queries public relays for that
-  pubkey's kind-0 metadata, even for `Generated` identities that publish an encrypted in-channel
-  kind 0. Public relays that see those queries can link the client's
+- **External profile fetches (F13c).** On first sight of every member pubkey in a channel, except
+  the throwaway signing-channel creation author, `spawn_profile_fetch` checks the local database
+  (`get_cached_profile`) and on a miss queries public relays with `fetch_metadata`. The query always
+  goes out for `Generated` identities, which public kind-0 caches don't hold, and for any
+  `Imported` identity that isn't cached. Public relays that see those queries can link the client's
   IP and session to the group's Nostr identities and see which pubkeys belong to the same wallet.
 - **`Imported` and `Generated` identities.** An `Imported` identity ties the wallet group to the
   user's public Nostr `npub` for every holder of the `ChannelSecret`, and it depends on public relay
@@ -1135,7 +1193,8 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
   fetches don't leak to relays.
 - **Permanent signing-channel secret (F10).** A signing channel's `ChannelSecret` is a fixed
   function of `AccessStructureId`, and its outer events never expire. Anyone who ever learns the
-  `AccessStructureId` has permanent read and write access to the
+  `AccessStructureId`, including a compromised hardware signer that receives
+  `GroupSignReq.access_structure_id` during signing, has permanent read and write access to the
   channel, with no key rotation or member eviction. Remote recovery widens that exposure. Once
   threshold share images are posted, anyone with the recovery link can rebuild the root polynomial
   and derive the signing channel's `ChannelSecret` while the 30-day recovery posts stay available.
@@ -1144,14 +1203,24 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
   lands in a larger NIP-44 padding bucket than a chat message. Custom or private relays and Tor or
   proxy transport reduce IP and traffic correlation.
 - **Logging.** Implementations MUST NOT log `ChannelSecret`, `shared_secret`, `nsec` keys,
-  decrypted inner-event plaintexts, `WireSignTask` contents or `root_shared_key` bytes.
+  decrypted inner-event plaintexts, `WireSignTask` contents or `root_shared_key` bytes. Apps MUST
+  NOT store an `nsec` in `fs_app_global_settings`, because `frostsnap_coordinator/src/settings.rs`
+  logs every `(key, value)` row in `DEBUG` and `WARN` spans. On `7100ee45`, `Nsec` and
+  `NostrIdentity` derive `Debug` and print the `nsec`, and `ChannelSecret` and `ChannelKeys` derive
+  `Debug` and print the channel secret and the shared key. `channel_runner.rs` also logs
+  `tracing::warn!` errors from `serde_json::from_str(&decrypted)`, which can echo decrypted string
+  fragments before the inner signature is checked, and several warning and debug logs include member
+  pubkeys, claimed `DeviceId`s and inner event IDs. `nostr-phase0-fixes` redacts `Nsec` in `Debug`
+  output and logs only the JSON error's category, while `ChannelSecret` and `ChannelKeys` still
+  print their bytes.
 
 ### Guarantees
 
 1. **Single-use nonces.** `offer_to_sign` reserves a stream that no other session uses
    (`all_used_nonce_streams`). `sign_with_nonce_reservation` moves a reservation from `Open` to
-   `Used`, pins its `SignSessionId`, and records an untied `ConsumeNonces` mutation before any sign
-   request leaves for USB. A retry of a `Used` reservation against a different subset is
+   `Used`, pins its `SignSessionId`, and stages an untied `ConsumeNonces` mutation next to
+   `UseRemoteSignSession`, and apps MUST flush both atomically before the USB send (see the
+   `7100ee45` caveat in section 5). A retry of a `Used` reservation against a different subset is
    refused. Hardware devices also destroy nonces as they sign
    (`frostsnap_core/src/device_nonces.rs`), so two coordinators that disagree on a subset lose
    liveness, and they never lose secret shares.
@@ -1186,9 +1255,10 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
    encrypted for each selected coordinator with NIP-44 ECDH, so lobby members who weren't selected
    can't read the DKG traffic.
 6. **Input guards.** Inner events are checked by ID and signature. Bincode decoding has a 1 MiB
-   limit, which doesn't count sequences and maps inside serde-decoded fields (section 3). Every sign
-   task passes `WireSignTask::check` before anyone accepts the task. Receive-address shares carry
-   only a derivation index, so peers can't inject foreign addresses.
+   limit, which doesn't count sequences and maps inside serde-decoded fields (section 3). Bitcoin and
+   test sign tasks pass `WireSignTask::check` before anyone accepts them, and section 10 covers the
+   missing `WireSignTask::Nostr` hash check. Receive-address shares carry only a derivation index,
+   so peers can't inject foreign addresses.
 
 ## 10. Open questions
 
@@ -1203,15 +1273,15 @@ remaining findings about malicious peers (`F1` to `F13`).
 channel history, so maintainers must either freeze `/6` or pick a cleaner domain tag before
 shipping.
 
-### 2. Subset selection (F6)
+### 2. Subset selection (F6a)
 
 - **Settling-timer split.** Each client runs its own 4-second settling timer and picks its own
   subset by `(created_at, event_id)`. Two clients that see different offers at expiry pick
   incompatible subsets and stall the round. An explicit `ConfirmSubset` message from the requester
   would remove split rounds.
-- **Unpicked nonce streams.** An `Open` reservation whose offer isn't picked never frees its
+- **Unpicked nonce streams (F6a).** An `Open` reservation whose offer isn't picked never frees its
   nonce stream today. The app keeps four streams per device, so four unpicked rounds use up a
-  device's signing capacity until someone cancels the reservations manually. Together with F6, a
+  device's signing capacity until someone cancels the reservations manually. Together with F6b, a
   malicious peer can drain a victim's streams by racing back-dated offers that claim other members'
   indices. Unpicked `Open` reservations need automatic release once a round confirms, and a `Used`
   reservation must never be released.
@@ -1220,7 +1290,7 @@ shipping.
   against binonces it has already seen (section 9). Maintainers need to decide whether a cancel
   should consume the reserved nonces.
 
-### 3. Authentication (F1, F2, F6, F9, F10)
+### 3. Authentication (F1, F2, F6b, F9, F10)
 
 - **F1. Unauthenticated host and leader.** The runner latches the first kind-40 event it sees,
   `fetch_init_event` iterates newest first while the database replay goes oldest first, and lobbies
@@ -1228,7 +1298,7 @@ shipping.
   forged kind-40 event to hijack `StartKeygen`, `Finish` and `CancelLobby`. A fix is to commit the
   host's or leader's pubkey in `frostsnap://keygen/` and `frostsnap://recovery/` invite links, or
   derive `channel_id` from that pubkey, and to ignore creation events from other authors.
-- **F2 and F6. Unauthenticated `ChannelInitData` and share indices.** A throwaway key signs the
+- **F2 and F6b. Unauthenticated `ChannelInitData` and share indices.** A throwaway key signs the
   signing channel's kind-40 creation event and the first event seen wins, and `SigningEventTree`
   doesn't check that an offer's author owns the `share_index` values the offer names. A peer can
   spoof `ChannelInitData`, panic `ChannelClient` on `7100ee45` with a `ShareIndex` of `2^32` or
@@ -1243,7 +1313,7 @@ shipping.
   `["h", "<channel_id_hex>"]` tag on every inner event and drop mismatches on receipt.
 - **F10. Permanent signing secret.** Maintainers need to decide whether a signing channel that
   derives from `AccessStructureId` and can't be rotated is acceptable, given its exposure through
-  recovery (section 9), or whether signing channels should
+  recovery and through signing requests to devices (section 9), or whether signing channels should
   use an independent secret that can be rotated.
 
 ### 4. Recovery (F3, F4, F5)
@@ -1282,30 +1352,33 @@ shipping.
   band shows that they recovered the same key, and it can't show that the key belongs to the
   original wallet. The search itself should run once over all posts, or take the threshold from the
   hint alone.
-- **F5. Fuzzy-recovery CPU cost.** Every `Share` reruns `RecoveringAccessStructure::new` over all
-  posted shares, synchronously on the async task. Without a `threshold_hint`, each search goes
-  through every subset size, and even with a hint, duplicate posts at each index multiply the
-  combinations. A fix is to cap posts per author and per index, run fuzzy recovery off the async
-  executor with a hard search budget, and
+- **F5. Fuzzy-recovery CPU cost.** Every `Share` calls `RecoveringAccessStructure::new`, which
+  calls `add_share` and so `try_fuzzy_recovery` once per share. That makes `O(n)` fuzzy searches per
+  `Share` and `O(k^2)` across `k` shares, all run synchronously on the async task. Without a
+  `threshold_hint`, each search goes through subset sizes `2..=n_indices`, and even with a hint,
+  duplicate posts at each index multiply the combinations. A fix is to cap posts per author and per
+  index, run fuzzy recovery once per post off the async executor with a hard search budget, and
   decide whether remote lobbies should require `threshold_hint`.
 
 ### 5. Transport (F11, F13)
 
-- **Outer kind `4` (F13).** Some relays restrict reading kind-4 (NIP-04) events by `p` tag or
+- **Outer kind `4` (F13a).** Some relays restrict reading kind-4 (NIP-04) events by `p` tag or
   require NIP-42 authentication. Maintainers need to decide whether to move outer events to a
   regular custom kind before release. An ephemeral kind won't work without a new history model,
   because the creation lookup at startup and the background sync need stored history. They also need
   to decide whether the keygen protocol subchannel should get its own inner kind instead of sharing
   `9002`. Inner kinds `9001` to `9003` overlap the NIP-29 moderation kinds, which is harmless while
   they stay encrypted.
-- **NIP-44 size ceiling (F13).** `nostr 0.44.8` sends at most 65,408 bytes of NIP-44 plaintext and
-  accepts up to 65,535 bytes. That leaves about 48 KiB for bincode payloads after Base64 and the
-  inner JSON. A multi-input Bitcoin `TransactionTemplate` or a large DKG transcript can go over this
-  limit unless clients split payloads into chunks or adopt a larger framing.
+- **NIP-44 size ceiling (F13b).** `nostr 0.44.8` sends at most 65,408 bytes of NIP-44 plaintext and
+  accepts up to 65,535 bytes, because it implements only NIP-44's original 2-byte length prefix.
+  That leaves about 48 KiB for bincode payloads after Base64 and the inner JSON. A multi-input
+  Bitcoin `TransactionTemplate` or a large DKG transcript can go over this limit unless clients
+  adopt NIP-44's extended 6-byte length prefix (up to `2^32 - 1` bytes), split payloads into chunks,
+  or adopt a larger framing.
 - **NIP-44 version byte.** Receivers need to check that a payload's first byte is `0x02`, a check
   that `7100ee45` skips (section 2).
-- **Profile fetches and linkability (F13).** Maintainers need to decide how to stop `ChannelRunner`
-  from sending public kind-0 queries to relays for every channel member, especially
+- **Profile fetches and linkability (F13c).** Maintainers need to decide how to stop `ChannelRunner`
+  from sending public kind-0 queries to relays on a cache miss for channel members, especially
   `Generated` identities, and whether to default to a `Generated` identity per channel plus custom
   or private relays and Tor or proxy support.
 - **Message order.** A `Finish` that arrives before its shares fails for good (section 6). On
@@ -1315,13 +1388,27 @@ shipping.
   messages and retry them when the missing events arrive. `nostr-phase0-fixes` retries the held
   start and orders the recovery pre-gate buffer, and a live `Finish` still isn't retried.
 - **Unbounded memory (F11).** Bounds are needed on `seen_ids` (which grows before the MAC check),
-  `seen_inner_ids`, keygen's `events_by_id`, the DKG's `RemoteKeygenState.buffered`, signing's
-  `pending` stash, recovery's `pre_gate_buffer` and concurrent external profile fetches.
-  Serde-decoded fields in sign tasks need their own collection limits, because the bincode limit
-  doesn't count sequences inside serde fields (section 3).
+  `seen_inner_ids`, `ChannelState.members`, keygen's `events_by_id` and `participants`, the DKG's
+  `RemoteKeygenState.buffered`, signing's `SigningEventTree.requests`, per-request `offers` and
+  `pending` stash and `ActivityState` maps, recovery's `pre_gate_buffer`, `participants`, `shares`
+  and `posted_shares`, concurrent external profile fetches, `StartKeygen`'s `e`-tag count and relay
+  fetches, and the outer content length before Base64 decoding (at most 87,472 bytes for
+  `MAX_PAYLOAD_SIZE = 65,603`). Serde-decoded fields in sign tasks need their own collection
+  limits, because the bincode limit doesn't count sequences inside serde fields (section 3).
 
 ### 6. Interoperability
 
+- **Other signers (OpenFROST and Signer Protocol v1).** `DeviceKind` allows only `Frostsnap` and
+  `AppKey`, which hides each device's maker and model from remote coordinators. Lobbies can't show
+  maker diversity or warn when one maker holds `threshold` or more shares. Maintainers could extend
+  `DeviceKind` with `ExternalSigner { maker: String, model: String }`, using Signer Protocol v1's
+  32-byte ASCII bounds, and accept vendor-neutral `frost://` invite URIs next to `frostsnap://`
+  before freezing the wire format.
+- **`WireSignTask::Nostr` hash check (Phase 1 blocker).** Before `KeyPurpose::Nostr` signing is
+  turned on (stock firmware answers with `Standby` today), `WireSignTask::check` MUST verify the
+  canonical NIP-01 hash
+  `SHA-256([0, pubkey, created_at, kind, tags, content]) == event.hash_bytes == hex(event.id)` and
+  `event.pubkey == derived_xonly_key`, instead of trusting the wire `hash_bytes`.
 - **Pinned vectors.** No test pins a `WireSignTask::BitcoinTransaction` or `WireSignTask::Nostr`
   payload, a DKG transcript beyond the single-receiver vectors, or a `GroupSignReq` and its
   `SignSessionId`. A second implementation also has to reproduce `schnorr_fun 0.13.0`'s FROST and
@@ -1334,8 +1421,9 @@ These findings don't change the wire schema, and they're tracked as library fixe
 
 - **F7.** Filter held `StartKeygen` retries by `lobby.initiator` before `min_by_key` in
   `frostsnap_nostr/src/keygen/lobby.rs`. `nostr-phase0-fixes` adds the filter.
-- **F8.** Validate compressed secp256k1 points, reject duplicate `DeviceId`s, and reject
-  coordinator-ID collisions (`0x02 || xonly_pk`) in `frostsnap_nostr/src/keygen/lobby.rs` and
+- **F8.** Validate compressed secp256k1 points, reject duplicate `DeviceId`s and repeated authors,
+  reject coordinator-ID collisions (`0x02 || xonly_pk`), and gate `KeygenResolved` on
+  `resolved.includes(&local_pubkey)` in `frostsnap_nostr/src/keygen/lobby.rs` and
   `frostsnap_core/src/coordinator/remote_keygen.rs` (`begin_remote_keygen`), returning errors instead
   of panicking. `nostr-phase0-fixes` adds these checks.
 - **F12.** In `GroupSignReq::from_binonces` (`frostsnap_core/src/coordinator/signing.rs`), check
@@ -1345,3 +1433,12 @@ These findings don't change the wire schema, and they're tracked as library fixe
   `n_signatures` and the participant count against the wallet threshold, which avoids
   `schnorr_fun`'s panic in `randomized_coordinator_sign_session` when `nonces.len() < threshold`.
   `nostr-phase0-fixes` adds these checks.
+- **DKG buffer, failed sends and `ConsumeNonces` order.** Keep the unprocessed tail of
+  `RemoteKeygenState.buffered` across phase changes, skip buffered messages that fail, and bound the
+  buffer in `apply_keygen_message` (`frostsnap_core/src/coordinator/remote_keygen.rs`). Delete dead
+  outer event IDs from `client.database()` when `send_prepared_message` gets no relay acks. Stage
+  `ConsumeNonces` before `UseRemoteSignSession`, and wrap `persist_update` in a SQLite transaction in
+  `frostsnap_coordinator/src/frostsnap_persist.rs`. `nostr-phase0-fixes` makes every change here.
+- **Secret `Debug` output.** Give `Nsec`, `NostrIdentity`, `ChannelSecret` and `ChannelKeys`
+  `Debug` impls that redact their secrets. `nostr-phase0-fixes` redacts `Nsec`, which covers
+  `NostrIdentity`.
