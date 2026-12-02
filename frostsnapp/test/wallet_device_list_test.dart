@@ -33,6 +33,10 @@ ConnectedDevice device(
     name: name,
     firmware: FirmwareVersion(
       digest: Sha256Digest(field0: U8Array32(Uint8List(32))),
+      meta: FirmwareMeta(
+        version: VersionNumber(major: 0, minor: 5, patch: 0),
+        environment: Environment.production,
+      ),
     ),
     id: DeviceId(field0: U8Array33(id)),
     recoveryMode: const RecoveryMode.off(),

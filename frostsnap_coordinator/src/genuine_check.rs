@@ -109,7 +109,7 @@ impl GenuineCheck {
         firmware: FirmwareVersion,
         rng: &mut impl RngCore,
     ) -> Option<genuine_check::CoordinatorMessage> {
-        let firmware_supports_check = firmware.features().genuine_check;
+        let firmware_supports_check = crate::firmware::features(&firmware).genuine_check;
         let request = firmware_supports_check.then(|| {
             let challenge = GenuineChallenge::random(rng);
             match self.attested_digest(id) {
@@ -458,7 +458,13 @@ pub(crate) mod test {
     });
 
     pub(crate) fn supported() -> FirmwareVersion {
-        FirmwareVersion::new(Sha256Digest([0xab; 32]))
+        FirmwareVersion {
+            digest: Sha256Digest([0xab; 32]),
+            meta: Some(crate::FirmwareMeta {
+                version: crate::VersionNumber::new(0, 5, 0),
+                environment: crate::Environment::Dev,
+            }),
+        }
     }
 
     pub(crate) struct TestDevice {
