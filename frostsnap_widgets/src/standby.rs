@@ -62,6 +62,36 @@ impl StandbyBlank {
     }
 }
 
+/// Shown while the phone is asking the user to allow USB access
+#[derive(frostsnap_macros::Widget)]
+pub struct StandbyTapAllow {
+    #[widget_delegate]
+    content: Center<Column<(Text, Text)>>,
+}
+
+impl Default for StandbyTapAllow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StandbyTapAllow {
+    pub fn new() -> Self {
+        let text_style = DefaultTextStyle::new(crate::FONT_MED, PALETTE.on_background);
+        let allow_style = DefaultTextStyle::new(crate::FONT_MED, PALETTE.primary);
+
+        let column = Column::builder()
+            .push(Text::new("Tap Allow", allow_style))
+            .gap(4)
+            .push(Text::new("on your phone", text_style))
+            .with_cross_axis_alignment(crate::CrossAxisAlignment::Center);
+
+        Self {
+            content: Center::new(column),
+        }
+    }
+}
+
 /// Standby content showing key information
 #[derive(frostsnap_macros::Widget)]
 pub struct StandbyHasKey {
@@ -127,7 +157,7 @@ pub struct Standby {
         Center<
             Column<(
                 Padding<Image>,
-                Delay<FadeSwitcher<Option<AnyOf<(StandbyBlank, StandbyHasKey)>>>>,
+                Delay<FadeSwitcher<Option<AnyOf<(StandbyBlank, StandbyHasKey, StandbyTapAllow)>>>>,
             )>,
         >,
         Padding<Text>,
@@ -169,13 +199,21 @@ impl Standby {
         self.body().switch_to(Some(AnyOf::new(blank_content)));
     }
 
+    /// Ask the user to allow USB access on their phone
+    pub fn set_tap_allow(&mut self) {
+        self.body()
+            .switch_to(Some(AnyOf::new(StandbyTapAllow::new())));
+    }
+
     /// Set to has-key mode with key information
     pub fn set_key(&mut self, device_name: impl Into<String>, held_share: HeldShare2) {
         let has_key_content = StandbyHasKey::new(device_name, held_share);
         self.body().switch_to(Some(AnyOf::new(has_key_content)));
     }
 
-    fn body(&mut self) -> &mut FadeSwitcher<Option<AnyOf<(StandbyBlank, StandbyHasKey)>>> {
+    fn body(
+        &mut self,
+    ) -> &mut FadeSwitcher<Option<AnyOf<(StandbyBlank, StandbyHasKey, StandbyTapAllow)>>> {
         &mut self.content.children.0.child.children.1.child
     }
 }
