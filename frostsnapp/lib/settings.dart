@@ -13,6 +13,7 @@ import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/logs.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
@@ -886,6 +887,69 @@ class _ServerStatusTile extends StatelessWidget {
   }
 }
 
+/// Delete the wallet's key, and what only this app knew of the wallet: its labels and frozen
+/// coins. The deletion is noted first, then the key goes, then the labels and freezes, so a
+/// wallet that stays never loses them and a deleted one never keeps them. A launch finishes a
+/// deletion the app stopped partway through.
+///
+/// Returns whether the labels and freezes are gone already, or null when the wallet wasn't
+/// deleted, after saying why.
+Future<bool?> _deleteWallet(
+  BuildContext context,
+  WalletContext walletCtx,
+  KeyId keyId,
+) async {
+  final superWallet = walletCtx.superWallet;
+  final masterAppkey = walletCtx.masterAppkey;
+  void refused(Object e) {
+    if (!context.mounted) return;
+    showErrorSnackbar(
+      context,
+      'The wallet wasn\'t deleted. ${displayExceptionMessage(e)}',
+    );
+  }
+
+  try {
+    superWallet.beginForgetWallet(masterAppkey: masterAppkey);
+  } catch (e) {
+    refused(e);
+    return null;
+  }
+  try {
+    await coord.deleteKey(keyId: keyId);
+  } catch (e) {
+    if (coord.getFrostKey(keyId: keyId) != null) {
+      try {
+        superWallet.cancelForgetWallet(masterAppkey: masterAppkey);
+      } catch (_) {
+        // The next launch drops the note, since the key is still there.
+      }
+      refused(e);
+      return null;
+    }
+    // The coordinator drops the key from memory before its database write, so the key may
+    // still be on disk. The note stays, and the next launch finishes or drops it by what the
+    // database holds.
+    if (context.mounted) {
+      showErrorSnackbar(
+        context,
+        'Deleting the wallet failed partway. ${displayExceptionMessage(e)} '
+        'Restart the app to see whether the wallet remains.',
+      );
+    }
+    return null;
+  }
+  try {
+    superWallet.finishForgetWallet(masterAppkey: masterAppkey);
+    return true;
+  } catch (e) {
+    debugPrint(
+      'Forgetting a deleted wallet failed, so the next launch will: $e',
+    );
+    return false;
+  }
+}
+
 class DeleteWalletPage extends StatelessWidget {
   const DeleteWalletPage({super.key});
 
@@ -956,7 +1020,12 @@ class DeleteWalletPage extends StatelessWidget {
                           ),
                           onComplete: () async {
                             final superCtx = SuperWalletContext.of(context);
-                            await coord.deleteKey(keyId: keyId);
+                            final forgotten = await _deleteWallet(
+                              context,
+                              walletCtx,
+                              keyId,
+                            );
+                            if (forgotten == null) return;
                             superCtx?.evictWallet(keyId);
                             Navigator.popUntil(context, (r) => r.isFirst);
                             if (context.mounted) {
@@ -966,7 +1035,10 @@ class DeleteWalletPage extends StatelessWidget {
                                 builder: (context) => AlertDialog(
                                   title: Text('Wallet Deleted'),
                                   content: Text(
-                                    'The wallet has been successfully deleted.',
+                                    forgotten
+                                        ? 'The wallet has been successfully deleted.'
+                                        : 'The wallet has been deleted. Its labels and '
+                                              'frozen coins go the next time the app starts.',
                                   ),
                                   actions: [
                                     TextButton(
