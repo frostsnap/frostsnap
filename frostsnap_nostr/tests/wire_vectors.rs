@@ -15,7 +15,9 @@ use frostsnap_core::schnorr_fun::frost::{ShareImage, ShareIndex, SharedKey};
 use frostsnap_core::schnorr_fun::fun::{KeyPair, Point, Scalar};
 use frostsnap_core::test::TEST_FINGERPRINT;
 use frostsnap_core::{DeviceId, SessionHash};
-use frostsnap_nostr::channel::{ChannelInitData, ParticipantShares};
+use frostsnap_nostr::channel::{
+    ChannelInitData, ChannelKeys, ChannelSecret, LobbyInvite, ParticipantShares, WalletInvite,
+};
 use frostsnap_nostr::channel_runner::{decode_bincode, ChannelMessageDraft, NostrProfile};
 use frostsnap_nostr::keygen::{
     DeviceKind, DeviceRegistration, KeygenLobbyMessage, KeygenProtocolMessage,
@@ -551,5 +553,60 @@ fn nostr_profile_json_wire_encodings_are_pinned() {
     assert_eq!(
         serde_json::from_str::<NostrProfile>(&populated_json).unwrap(),
         populated
+    );
+}
+
+/// Lobby keys bind the host into the channel id and the shared secret, and invite links carry
+/// the host or the accepted creation event. Changing any of these bytes cuts members off from
+/// lobbies and wallets that other versions made.
+#[test]
+fn lobby_channel_keys_and_invite_links_are_pinned() {
+    const HOST_1G: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let host = PublicKey(hex::decode(HOST_1G).unwrap().try_into().unwrap());
+    for (secret, channel_id, shared_secret) in [
+        (
+            [0x5c; 16],
+            "02e0d3ec50a8d6bb31fba6d2dfd4100c9172109c71d698c4c8699feed2f638f1",
+            "179fce87464370ca0714a787e5ce7d35660413b8d20fdd7a1f4b15cf505f1102",
+        ),
+        (
+            [0x42; 16],
+            "14f9dae107979d309859cb1e698c130f37c96d433db40f6a9a3dce2eac48fac9",
+            "69577eaf99853243799afe24d585c3a7c8f02a751cae92eb1931e2e6ed0345e3",
+        ),
+    ] {
+        let keys = ChannelKeys::for_lobby(&ChannelSecret(secret), &host);
+        assert_eq!(keys.channel_id_hex(), channel_id);
+        assert_eq!(hex::encode(keys.shared_secret), shared_secret);
+    }
+
+    let secret_hex = "5c".repeat(16);
+    let lobby = LobbyInvite {
+        secret: ChannelSecret([0x5c; 16]),
+        host,
+    };
+    let wallet = WalletInvite {
+        secret: ChannelSecret([0x5c; 16]),
+        creation_event_id: EventId([0x31; 32]),
+    };
+    assert_eq!(
+        lobby.keygen_link(),
+        format!("frostsnap://keygen/{secret_hex}/{HOST_1G}")
+    );
+    assert_eq!(
+        wallet.link(),
+        format!("frostsnap://channel/{secret_hex}/{}", "31".repeat(32))
+    );
+    assert_eq!(
+        lobby.recovery_link(),
+        format!("frostsnap://recovery/{secret_hex}/{HOST_1G}")
+    );
+    assert_eq!(
+        [
+            lobby.keygen_link().len(),
+            wallet.link().len(),
+            lobby.recovery_link().len()
+        ],
+        [116, 117, 118]
     );
 }
