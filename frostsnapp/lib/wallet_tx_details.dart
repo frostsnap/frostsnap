@@ -24,6 +24,7 @@ import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_receive.dart';
 import 'package:glowy_borders/glowy_borders.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -1052,8 +1053,9 @@ Widget buildDetailsColumn(
           final idx = info.derivationIndex;
           return Column(
             children: [
-              CopyListTile(
-                data: address,
+              // The wallet's own address, so handing it out again goes through Receive,
+              // which requires its label first, rather than straight to the clipboard.
+              ListTile(
                 dense: dense,
                 contentPadding: contentPadding,
                 leading: Text('Received at${idx != null ? ' #$idx' : ''}'),
@@ -1062,6 +1064,17 @@ Widget buildDetailsColumn(
                   style: monospaceTextStyle,
                   textAlign: TextAlign.end,
                 ),
+                trailing: Icon(Icons.chevron_right_rounded),
+                onTap: () {
+                  final shown = info.address(network: walletCtx.network);
+                  final owned = shown == null
+                      ? null
+                      : walletCtx.superWallet.ownedAddressInfo(
+                          masterAppkey: walletCtx.masterAppkey,
+                          address: shown,
+                        );
+                  if (owned != null) showReceivePageFor(context, owned);
+                },
               ),
               CopyListTile(
                 data: '${info.amount}',

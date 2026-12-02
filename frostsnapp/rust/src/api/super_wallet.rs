@@ -6,7 +6,7 @@ use super::{bitcoin::Transaction, signing::UnsignedTx};
 use crate::api::broadcast::Broadcast;
 use crate::frb_generated::{RustAutoOpaque, StreamSink};
 use crate::sink_wrap::SinkWrap;
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, Context as _, Result};
 use bitcoin::Transaction as RTransaction;
 use bitcoin::Txid;
 pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
@@ -17,7 +17,10 @@ pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
 pub use frostsnap_coordinator::verify_address::VerifyAddressProtocolState;
 
-use frostsnap_core::{DeviceId, KeyId, MasterAppkey};
+use frostsnap_core::{
+    tweak::{BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex},
+    DeviceId, KeyId, MasterAppkey,
+};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::RwLock;
@@ -161,15 +164,28 @@ impl SuperWallet {
             .map(|path| path.label())
     }
 
+    /// Reveal the address the user is handing out, a receive address when `receive` and else a
+    /// change address handed out by hand, so neither Receive nor a send's change offers it again
+    /// (see [`CoordSuperWallet::hand_out_address`]). Returns whether it was revealed already.
     pub fn mark_address_shared(
         &self,
         master_appkey: MasterAppkey,
         derivation_index: u32,
+        receive: bool,
     ) -> Result<bool> {
-        self.inner
-            .lock()
-            .unwrap()
-            .mark_address_shared(master_appkey, derivation_index)
+        let account_keychain = if receive {
+            BitcoinAccountKeychain::external()
+        } else {
+            BitcoinAccountKeychain::internal()
+        };
+        let index = NormalIndex::new(derivation_index).ok_or(anyhow!("not a normal index"))?;
+        self.inner.lock().unwrap().hand_out_address(
+            master_appkey,
+            BitcoinBip32Path {
+                account_keychain,
+                index,
+            },
+        )
     }
 
     pub fn rebroadcast(&self, txid: String) -> Result<()> {
