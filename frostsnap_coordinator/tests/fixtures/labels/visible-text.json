@@ -1,0 +1,192 @@
+[
+  {
+    "text": "",
+    "visible": false,
+    "why": "empty"
+  },
+  {
+    "text": " \t ",
+    "visible": false,
+    "why": "spaces and a tab"
+  },
+  {
+    "text": "\u00a0\u3000",
+    "visible": false,
+    "why": "no-break and ideographic spaces"
+  },
+  {
+    "text": "\u0085\u2028",
+    "visible": false,
+    "why": "next line and line separator"
+  },
+  {
+    "text": "\u0001",
+    "visible": false,
+    "why": "a control character"
+  },
+  {
+    "text": "\u00ad",
+    "visible": false,
+    "why": "soft hyphen"
+  },
+  {
+    "text": "\u034f",
+    "visible": false,
+    "why": "combining grapheme joiner"
+  },
+  {
+    "text": "\u061c",
+    "visible": false,
+    "why": "Arabic letter mark"
+  },
+  {
+    "text": "\u115f\u1160",
+    "visible": false,
+    "why": "Hangul choseong and jungseong fillers"
+  },
+  {
+    "text": "\u17b4\u17b5",
+    "visible": false,
+    "why": "Khmer inherent vowels"
+  },
+  {
+    "text": "\u180b\u180e\u180f",
+    "visible": false,
+    "why": "Mongolian variation selectors and vowel separator"
+  },
+  {
+    "text": "\u200b",
+    "visible": false,
+    "why": "zero width space"
+  },
+  {
+    "text": "\u200d",
+    "visible": false,
+    "why": "zero width joiner"
+  },
+  {
+    "text": "\u200e\u200f",
+    "visible": false,
+    "why": "left-to-right and right-to-left marks"
+  },
+  {
+    "text": "\u202e",
+    "visible": false,
+    "why": "right-to-left override"
+  },
+  {
+    "text": "\u2060",
+    "visible": false,
+    "why": "word joiner"
+  },
+  {
+    "text": "\u2066\u2069",
+    "visible": false,
+    "why": "isolate and pop isolate"
+  },
+  {
+    "text": "\u3164",
+    "visible": false,
+    "why": "Hangul filler"
+  },
+  {
+    "text": "\ufe00",
+    "visible": false,
+    "why": "variation selector 1"
+  },
+  {
+    "text": "\ufe0f",
+    "visible": false,
+    "why": "variation selector 16, alone"
+  },
+  {
+    "text": "\ufeff",
+    "visible": false,
+    "why": "byte order mark"
+  },
+  {
+    "text": "\uffa0",
+    "visible": false,
+    "why": "halfwidth Hangul filler"
+  },
+  {
+    "text": "\ufff0",
+    "visible": false,
+    "why": "unassigned default ignorable"
+  },
+  {
+    "text": "\ud82f\udca0",
+    "visible": false,
+    "why": "shorthand format letter overlap"
+  },
+  {
+    "text": "\ud834\udd73",
+    "visible": false,
+    "why": "musical symbol begin beam"
+  },
+  {
+    "text": "\udb40\udc01",
+    "visible": false,
+    "why": "language tag"
+  },
+  {
+    "text": "\udb40\udc20\udb40\udc7f",
+    "visible": false,
+    "why": "tag space and cancel tag"
+  },
+  {
+    "text": "\udb40\udd00",
+    "visible": false,
+    "why": "variation selector 17"
+  },
+  {
+    "text": "\udb43\udfff",
+    "visible": false,
+    "why": "last default ignorable"
+  },
+  {
+    "text": " \u200f\ufe0f \u2066 ",
+    "visible": false,
+    "why": "marks and selectors between spaces"
+  },
+  {
+    "text": "Rent",
+    "visible": true,
+    "why": "a word"
+  },
+  {
+    "text": "\u200fRent\u200f",
+    "visible": true,
+    "why": "right-to-left marks around a word"
+  },
+  {
+    "text": "a\u200bb",
+    "visible": true,
+    "why": "zero width space inside a word"
+  },
+  {
+    "text": "\ud83d\ude00",
+    "visible": true,
+    "why": "an emoji"
+  },
+  {
+    "text": "\u2764\ufe0f",
+    "visible": true,
+    "why": "an emoji with its variation selector"
+  },
+  {
+    "text": "\u3164x",
+    "visible": true,
+    "why": "a filler before a letter"
+  },
+  {
+    "text": "\udb40\udc01x",
+    "visible": true,
+    "why": "a tag before a letter"
+  },
+  {
+    "text": "\u0600",
+    "visible": true,
+    "why": "Arabic number sign, a format character that shows"
+  }
+]

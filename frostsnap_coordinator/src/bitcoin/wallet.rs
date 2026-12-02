@@ -1,4 +1,7 @@
-use super::{chain_sync::ChainClient, coins::FrozenCoins, send::CoinChoice};
+use super::{
+    chain_sync::ChainClient, coins::FrozenCoins, forget::PendingDeletions, labels::Labels,
+    send::CoinChoice,
+};
 use crate::persist::Persisted;
 use anyhow::{anyhow, Context, Result};
 use bdk_chain::{
@@ -50,6 +53,10 @@ pub struct CoordSuperWallet {
     pub(super) chain: Persisted<local_chain::LocalChain>,
     /// Coins the user has frozen. Local to this database — see [`super::coins`].
     pub(super) frozen: Persisted<FrozenCoins>,
+    /// The user's labels, local to this database like freezes. See [`super::labels`].
+    pub(super) labels: Persisted<Labels>,
+    /// Wallet deletions begun and not finished. See [`super::forget`].
+    pub(super) pending_deletions: Persisted<PendingDeletions>,
     pub(super) chain_client: ChainClient,
     pub network: bitcoin::Network,
     pub(super) db: Arc<Mutex<rusqlite::Connection>>,
@@ -91,12 +98,17 @@ impl CoordSuperWallet {
         .context("loading chain from database")?;
         let frozen =
             Persisted::new(&mut *db_, ()).context("loading frozen coins from the database")?;
+        let labels = Persisted::new(&mut *db_, ()).context("loading labels from the database")?;
+        let pending_deletions = Persisted::new(&mut *db_, ())
+            .context("loading pending wallet deletions from the database")?;
         drop(db_);
 
         Ok(Self {
             tx_graph,
             chain,
             frozen,
+            labels,
+            pending_deletions,
             chain_client,
             db,
             network,
@@ -198,6 +210,14 @@ impl CoordSuperWallet {
     }
 
     pub(super) fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
+        // A deletion that couldn't finish once the key was gone finishes before the wallet is
+        // used again, as when the user restores it, so the deleted wallet's labels never show.
+        if let Err(err) = self.finish_gone_deletion(master_appkey) {
+            tracing::error!(
+                err = err.to_string(),
+                "Finishing the deletion of a wallet whose key is gone failed"
+            );
+        }
         if self
             .tx_graph
             .index
