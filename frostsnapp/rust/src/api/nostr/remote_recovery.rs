@@ -35,6 +35,30 @@ pub enum RecoveryAwaitOutcome {
     Closed,
 }
 
+async fn await_outcome(
+    closed: &AtomicBool,
+    cancelled: &AtomicBool,
+    finished_slot: &Mutex<Option<FinishedSlotInner>>,
+    state_changed: &Notify,
+) -> RecoveryAwaitOutcome {
+    loop {
+        let notified = state_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if closed.load(Ordering::SeqCst) {
+            return RecoveryAwaitOutcome::Closed;
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return RecoveryAwaitOutcome::Cancelled;
+        }
+        if let Some(slot) = finished_slot.lock().unwrap().as_ref() {
+            return RecoveryAwaitOutcome::Finished(slot.finished.clone());
+        }
+        notified.await;
+    }
+}
+
 #[frb(ignore)]
 pub(crate) struct FinishedSlotInner {
     pub finished: FinishedRecovery,
@@ -128,7 +152,11 @@ pub struct _RecoveryLobbySnapshot {
 pub(crate) struct RecoveryBridge {
     pub broadcast: Arc<Mutex<Option<BehaviorBroadcast<RecoveryLobbySnapshot>>>>,
     pub finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
-    pub verification_failed: Arc<Mutex<bool>>,
+    /// True when the leader's latest Finish didn't verify, and false again once the lobby
+    /// finishes. A failed Finish isn't the end, since a late share or a new Finish can still
+    /// finish it. The page hears it on its own stream, so it never depends on the order of this
+    /// and the state that comes just before it.
+    pub finish_failed: BehaviorBroadcast<bool>,
     pub cancelled: Arc<AtomicBool>,
     pub cancelled_pre_state: Arc<Mutex<bool>>,
     pub ready: Arc<Notify>,
@@ -140,7 +168,7 @@ impl RecoveryBridge {
         Self {
             broadcast: Arc::new(Mutex::new(None)),
             finished_slot: Arc::new(Mutex::new(None)),
-            verification_failed: Arc::new(Mutex::new(false)),
+            finish_failed: BehaviorBroadcast::seeded(false),
             cancelled: Arc::new(AtomicBool::new(false)),
             cancelled_pre_state: Arc::new(Mutex::new(false)),
             ready: Arc::new(Notify::new()),
@@ -152,7 +180,7 @@ impl RecoveryBridge {
         RecoveryBridgeSink {
             broadcast: self.broadcast.clone(),
             finished_slot: self.finished_slot.clone(),
-            verification_failed: self.verification_failed.clone(),
+            finish_failed: self.finish_failed.clone(),
             cancelled: self.cancelled.clone(),
             cancelled_pre_state: self.cancelled_pre_state.clone(),
             ready: self.ready.clone(),
@@ -165,7 +193,7 @@ impl RecoveryBridge {
 pub(crate) struct RecoveryBridgeSink {
     broadcast: Arc<Mutex<Option<BehaviorBroadcast<RecoveryLobbySnapshot>>>>,
     finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
-    verification_failed: Arc<Mutex<bool>>,
+    finish_failed: BehaviorBroadcast<bool>,
     cancelled: Arc<AtomicBool>,
     cancelled_pre_state: Arc<Mutex<bool>>,
     ready: Arc<Notify>,
@@ -202,10 +230,11 @@ impl Sink<RecoveryLobbyEvent> for RecoveryBridgeSink {
                     key_name,
                     purpose,
                 });
+                self.finish_failed.add(&false);
                 self.state_changed.notify_waiters();
             }
             RecoveryLobbyEvent::FinishVerificationFailed => {
-                *self.verification_failed.lock().unwrap() = true;
+                self.finish_failed.add(&true);
                 self.state_changed.notify_waiters();
             }
             RecoveryLobbyEvent::Cancelled { .. } => {
@@ -223,6 +252,8 @@ impl Sink<RecoveryLobbyEvent> for RecoveryBridgeSink {
 
 broadcast_handle! { pub struct RecoveryLobbyStateBcast(pub BehaviorBroadcast<RecoveryLobbySnapshot>); }
 
+broadcast_handle! { pub struct FinishFailedBcast(pub BehaviorBroadcast<bool>); }
+
 #[frb(opaque)]
 pub struct RemoteRecoveryLobbyHandle {
     inner: RecoveryLobbyHandle,
@@ -231,7 +262,7 @@ pub struct RemoteRecoveryLobbyHandle {
     #[allow(dead_code)]
     client: Client,
     finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
-    verification_failed: Arc<Mutex<bool>>,
+    finish_failed: BehaviorBroadcast<bool>,
     cancelled: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     state_changed: Arc<Notify>,
@@ -278,7 +309,7 @@ impl RemoteRecoveryLobbyHandle {
             state_broadcast: broadcast,
             client,
             finished_slot: bridge.finished_slot.clone(),
-            verification_failed: bridge.verification_failed.clone(),
+            finish_failed: bridge.finish_failed.clone(),
             cancelled: bridge.cancelled.clone(),
             closed: Arc::new(AtomicBool::new(false)),
             state_changed: bridge.state_changed.clone(),
@@ -376,26 +407,23 @@ impl RemoteRecoveryLobbyHandle {
         self.state_changed.notify_waiters();
     }
 
-    pub async fn await_finished(&self) -> Result<RecoveryAwaitOutcome> {
-        loop {
-            let notified = self.state_changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+    /// Waits until the lobby finishes, is cancelled or is closed. A Finish that fails to verify
+    /// doesn't end the wait. [`Self::sub_finish_failed`] reports it instead.
+    pub async fn await_finished(&self) -> RecoveryAwaitOutcome {
+        await_outcome(
+            &self.closed,
+            &self.cancelled,
+            &self.finished_slot,
+            &self.state_changed,
+        )
+        .await
+    }
 
-            if self.closed.load(Ordering::SeqCst) {
-                return Ok(RecoveryAwaitOutcome::Closed);
-            }
-            if self.cancelled.load(Ordering::SeqCst) {
-                return Ok(RecoveryAwaitOutcome::Cancelled);
-            }
-            if *self.verification_failed.lock().unwrap() {
-                return Err(anyhow!("finish verification failed"));
-            }
-            if let Some(slot) = self.finished_slot.lock().unwrap().as_ref() {
-                return Ok(RecoveryAwaitOutcome::Finished(slot.finished.clone()));
-            }
-            notified.await;
-        }
+    /// Whether the leader's latest Finish failed to verify, as a stream of its own. A later
+    /// Finish, or a late share for a held one, can still finish the lobby.
+    #[frb(sync)]
+    pub fn sub_finish_failed(&self) -> FinishFailedBcast {
+        FinishFailedBcast::new(self.finish_failed.clone())
     }
 
     /// The shares of ours the recovered wallet would be saved with. Fails with the reason when
@@ -642,6 +670,48 @@ fn require_relay_success(
 mod tests {
     use super::*;
     use core::num::NonZeroU32;
+
+    /// The leader can follow a failed Finish with one that works, so the wait goes on, and the
+    /// failure clears once the lobby finishes.
+    #[test]
+    fn await_finished_survives_a_failed_finish() {
+        let bridge = RecoveryBridge::new();
+        let sink = bridge.sink();
+        let closed = AtomicBool::new(false);
+        sink.send(RecoveryLobbyEvent::FinishVerificationFailed);
+        assert_eq!(bridge.finish_failed.latest(), Some(true));
+
+        let finished = FinishedRecovery {
+            access_structure_ref: AccessStructureRef {
+                key_id: frostsnap_core::KeyId([1; 32]),
+                access_structure_id: frostsnap_core::AccessStructureId([2; 32]),
+            },
+            share_refs: vec![eid(1)],
+        };
+        let late_sink = sink.clone();
+        let late_finished = finished.clone();
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            late_sink.send(RecoveryLobbyEvent::Finished(
+                late_finished,
+                ras_with_key(test_shared_key(3, 5)),
+                "wallet".into(),
+                PURPOSE,
+            ));
+        });
+        let outcome = futures::executor::block_on(await_outcome(
+            &closed,
+            &bridge.cancelled,
+            &bridge.finished_slot,
+            &bridge.state_changed,
+        ));
+        finisher.join().unwrap();
+
+        assert!(
+            matches!(outcome, RecoveryAwaitOutcome::Finished(f) if f.share_refs == finished.share_refs)
+        );
+        assert_eq!(bridge.finish_failed.latest(), Some(false));
+    }
     use frostsnap_core::schnorr_fun::frost::ShareIndex;
     use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
 

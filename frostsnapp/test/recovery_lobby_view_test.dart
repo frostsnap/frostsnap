@@ -152,7 +152,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -188,7 +187,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -234,7 +232,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {
             pressed += 1;
           },
@@ -252,49 +249,164 @@ void main() {
     expect(pressed, 1);
   });
 
+  RecoveryLobbyState finishState({
+    PendingFinish? pendingFinish,
+    bool finished = false,
+    bool tooManyShares = false,
+    bool recoveryFound = true,
+  }) => RecoveryLobbyState(
+    metadata: _meta(),
+    leader: _pk(0x11),
+    participants: {
+      me: _participant(seed: 0x11, posted: [_eid(1)]),
+    },
+    shares: const [],
+    currentRecovery: recoveryFound
+        ? RecoveredKey(
+            accessStructureRef: _asref(),
+            winningShareRefs: [_eid(1)],
+          )
+        : null,
+    finished: finished
+        ? FinishedRecovery(accessStructureRef: _asref(), shareRefs: [_eid(1)])
+        : null,
+    cancelled: false,
+    tooManyShares: tooManyShares,
+    pendingFinish: pendingFinish,
+  );
+
+  Widget finishView(
+    RecoveryLobbyState state, {
+    bool isLeader = true,
+    bool finishFailed = false,
+    Future<void> Function()? onFinish,
+  }) => _wrap(
+    RecoveryLobbyView(
+      snapshot: _snap(state),
+      isLeader: isLeader,
+      myPubkey: isLeader ? me : peer1,
+      inviteLink: 'frostsnap://recovery/deadbeef',
+      finishing: false,
+      persisting: false,
+      error: null,
+      recoveredRef: null,
+      finishFailed: finishFailed,
+      onFinish: onFinish ?? () async {},
+      onCancel: () async {},
+      onLeave: () async {},
+    ),
+  );
+
   testWidgets(
-    'leader Recover disabled when verification failed even if recovery available',
+    'waiting card shows missing shares and disables the leader button',
     (tester) async {
-      final state = RecoveryLobbyState(
-        metadata: _meta(),
-        leader: _pk(0x11),
-        participants: {
-          me: _participant(seed: 0x11, posted: [_eid(1)]),
-        },
-        shares: const [],
-        currentRecovery: RecoveredKey(
-          accessStructureRef: _asref(),
-          winningShareRefs: [_eid(1)],
-        ),
-        finished: null,
-        cancelled: false,
-        tooManyShares: false,
-      );
-      await tester.pumpWidget(
-        _wrap(
-          RecoveryLobbyView(
-            snapshot: _snap(state),
-            isLeader: true,
-            myPubkey: me,
-            inviteLink: 'frostsnap://recovery/deadbeef',
-            finishing: false,
-            persisting: false,
-            error: null,
-            recoveredRef: null,
-            verificationFailed: true,
-            onFinish: () async {},
-            onCancel: () async {},
-            onLeave: () async {},
-          ),
-        ),
+      final pending = PendingFinish(missing: 2, total: 3, gaveUp: false);
+      await tester.pumpWidget(finishView(finishState(pendingFinish: pending)));
+
+      expect(find.text('Finishing recovery'), findsOneWidget);
+      expect(
+        find.text('Waiting for 2 of 3 key shares from the relays.'),
+        findsOneWidget,
       );
       final button = tester.widget<FilledButton>(
-        _filledButtonWithText('Waiting for key shares'),
+        _filledButtonWithText('Finishing…'),
       );
       expect(button.onPressed, isNull);
       expect(find.text('Recover'), findsNothing);
+      expect(find.text('Cancel lobby'), findsOneWidget);
+
+      final one = PendingFinish(missing: 1, total: 1, gaveUp: false);
+      await tester.pumpWidget(finishView(finishState(pendingFinish: one)));
+      expect(
+        find.text('Waiting for 1 of 1 key share from the relays.'),
+        findsOneWidget,
+      );
     },
   );
+
+  testWidgets('gave-up card keeps Recover enabled for the leader', (
+    tester,
+  ) async {
+    var pressed = 0;
+    final pending = PendingFinish(missing: 1, total: 2, gaveUp: true);
+    await tester.pumpWidget(
+      finishView(
+        finishState(pendingFinish: pending),
+        onFinish: () async => pressed++,
+      ),
+    );
+
+    expect(find.text('Key shares missing'), findsOneWidget);
+    expect(
+      find.text(
+        "Frostsnap couldn't find 1 of the key shares the leader picked. "
+        'Tap Recover to try again.',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(_filledButtonWithText('Recover'));
+    await tester.pump();
+    expect(pressed, 1);
+
+    await tester.pumpWidget(
+      finishView(finishState(pendingFinish: pending), isLeader: false),
+    );
+    expect(find.textContaining('Ask the leader to try again.'), findsOneWidget);
+  });
+
+  testWidgets('invalid card asks the joiner to wait for the leader', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      finishView(finishState(), isLeader: false, finishFailed: true),
+    );
+    expect(find.text("Finish doesn't match"), findsOneWidget);
+    expect(
+      find.text(
+        "The leader's finish message doesn't match the posted shares. "
+        'Ask the leader to try again.',
+      ),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(finishView(finishState(), finishFailed: true));
+    expect(find.textContaining('Tap Recover to try again.'), findsOneWidget);
+    final button = tester.widget<FilledButton>(
+      _filledButtonWithText('Recover'),
+    );
+    expect(button.onPressed, isNotNull);
+  });
+
+  testWidgets('late Finished clears the error card', (tester) async {
+    final gaveUp = PendingFinish(missing: 1, total: 2, gaveUp: true);
+    await tester.pumpWidget(
+      finishView(finishState(pendingFinish: gaveUp), finishFailed: true),
+    );
+    expect(find.text('Key shares missing'), findsOneWidget);
+
+    await tester.pumpWidget(
+      finishView(finishState(finished: true), finishFailed: true),
+    );
+    expect(find.text('Key shares missing'), findsNothing);
+    expect(find.text("Finish doesn't match"), findsNothing);
+    expect(find.text('Finishing recovery'), findsNothing);
+  });
+
+  testWidgets('a lobby with too many shares to search says so', (tester) async {
+    await tester.pumpWidget(
+      finishView(finishState(tooManyShares: true, recoveryFound: false)),
+    );
+    expect(find.text('Too many key shares'), findsOneWidget);
+    expect(
+      find.textContaining(
+        "start a new recovery and send its link only to the wallet's members",
+      ),
+      findsOneWidget,
+    );
+
+    await tester.pumpWidget(finishView(finishState(tooManyShares: true)));
+    expect(find.text('Too many key shares'), findsNothing);
+  });
 
   testWidgets('finished + persisting shows saving banner', (tester) async {
     final state = RecoveryLobbyState(
@@ -321,7 +433,6 @@ void main() {
           persisting: true,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -360,7 +471,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: _asref(),
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -392,7 +502,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -429,7 +538,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {
@@ -468,7 +576,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {
             cancels += 1;
@@ -510,7 +617,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -552,7 +658,6 @@ void main() {
             persisting: false,
             error: null,
             recoveredRef: null,
-            verificationFailed: false,
             onFinish: () async {},
             onCancel: () async {},
             onLeave: () async {},
@@ -591,7 +696,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -633,7 +737,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -680,7 +783,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -718,7 +820,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -754,7 +855,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -804,7 +904,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -846,7 +945,6 @@ void main() {
     persisting: false,
     error: null,
     recoveredRef: null,
-    verificationFailed: false,
     onFinish: () async {},
     onCancel: () async {},
     onLeave: () async {},
@@ -905,7 +1003,6 @@ void main() {
           persisting: false,
           error: 'database is locked',
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},
@@ -949,7 +1046,6 @@ void main() {
           persisting: false,
           error: null,
           recoveredRef: null,
-          verificationFailed: false,
           onFinish: () async {},
           onCancel: () async {},
           onLeave: () async {},

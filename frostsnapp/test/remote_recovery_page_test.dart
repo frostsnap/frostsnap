@@ -75,6 +75,15 @@ class _FakeCoordinator extends _Fake implements Coordinator {
 
 class _FakeNostrClient extends _Fake implements NostrClient {}
 
+class _FakeFailedBcast extends _Fake implements FinishFailedBcast {
+  _FakeFailedBcast(this.stream);
+
+  final Stream<bool> stream;
+
+  @override
+  Stream<bool> watch() => stream;
+}
+
 class _FakeBcast extends _Fake implements RecoveryLobbyStateBcast {
   _FakeBcast(this.stream);
 
@@ -103,6 +112,11 @@ class _FakeHandle extends _Fake implements RemoteRecoveryLobbyHandle {
   @override
   Future<RecoveryAwaitOutcome> awaitFinished() =>
       Completer<RecoveryAwaitOutcome>().future;
+
+  final finishFailed = StreamController<bool>.broadcast();
+
+  @override
+  FinishFailedBcast subFinishFailed() => _FakeFailedBcast(finishFailed.stream);
 
   @override
   String inviteLink() => 'frostsnap://recovery/00';
@@ -236,6 +250,41 @@ void main() {
 
       expect(find.textContaining("can't be saved"), findsNothing);
       expect(find.text('Save wallet'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a failed finish that comes right after its state shows the mismatch card',
+    (tester) async {
+      final handle = _FakeHandle();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RemoteRecoveryPage.joined(
+              coord: _FakeCoordinator(),
+              nostrClient: _FakeNostrClient(),
+              handle: handle,
+              encryptionKey: SymmetricKey(field0: U8Array32(Uint8List(32))),
+            ),
+          ),
+        ),
+      );
+      // The library sends the state first and the failure right after it.
+      handle.states.add(
+        RecoveryLobbySnapshot(
+          state: _state(finished: false),
+          members: const [],
+        ),
+      );
+      handle.finishFailed.add(true);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text("Finish doesn't match"), findsOneWidget);
+
+      handle.finishFailed.add(false);
+      await tester.pump();
+      await tester.pump();
+      expect(find.text("Finish doesn't match"), findsNothing);
     },
   );
 

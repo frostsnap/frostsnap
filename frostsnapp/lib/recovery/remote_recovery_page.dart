@@ -151,12 +151,13 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   bool _isLeader = true;
   PublicKey? _myPubkey;
   StreamSubscription<RecoveryLobbySnapshot>? _sub;
+  StreamSubscription<bool>? _finishFailedSub;
   RecoveryLobbySnapshot? _snapshot;
   bool _finishing = false;
   bool _persisting = false;
   String? _error;
   AccessStructureRef? _recoveredRef;
-  bool _verificationFailed = false;
+  bool _finishFailed = false;
   bool _postedThisSession = false;
   List<SharePost>? _sharesToSave;
   String? _saveBlockedReason;
@@ -184,6 +185,11 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
     _isLeader = isLeader;
     _myPubkey = handle.myPubkey();
     _sub = handle.subState().watch().listen(_onState);
+    // A failed Finish comes on its own stream, right after the state that goes with it, so the
+    // page never reads the flag before the bridge has set it.
+    _finishFailedSub = handle.subFinishFailed().watch().listen((failed) {
+      if (mounted) setState(() => _finishFailed = failed);
+    });
     unawaited(
       handle.announcePresence().catchError((Object e) {
         debugPrint('announcePresence failed: $e');
@@ -195,6 +201,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   @override
   void dispose() {
     _sub?.cancel();
+    _finishFailedSub?.cancel();
     _handle?.close();
     super.dispose();
   }
@@ -263,27 +270,19 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   }
 
   Future<void> _watchFinished(RemoteRecoveryLobbyHandle handle) async {
-    try {
-      final outcome = await handle.awaitFinished();
-      switch (outcome) {
-        case RecoveryAwaitOutcome_Finished():
-          if (!mounted) return;
-          setState(() {
-            if (_sharesToSave == null && _saveBlockedReason == null) {
-              _checkSave();
-            }
-          });
-        case RecoveryAwaitOutcome_Cancelled():
-        case RecoveryAwaitOutcome_Closed():
-          return;
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _verificationFailed = true;
-        _error =
-            "The leader's finish message does not match the posted shares. Aborting.";
-      });
+    final outcome = await handle.awaitFinished();
+    switch (outcome) {
+      case RecoveryAwaitOutcome_Finished():
+        if (!mounted) return;
+        setState(() {
+          _finishFailed = false;
+          if (_sharesToSave == null && _saveBlockedReason == null) {
+            _checkSave();
+          }
+        });
+      case RecoveryAwaitOutcome_Cancelled():
+      case RecoveryAwaitOutcome_Closed():
+        return;
     }
   }
 
@@ -330,6 +329,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
 
   Future<void> _stopAfterTakeover() async {
     _sub?.cancel();
+    _finishFailedSub?.cancel();
     _handle?.close();
     await showDialog<void>(
       context: context,
@@ -639,7 +639,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
                     persisting: _persisting,
                     error: _error,
                     recoveredRef: _recoveredRef,
-                    verificationFailed: _verificationFailed,
+                    finishFailed: _finishFailed,
                     onFinish: _finish,
                     onCancel: _cancel,
                     onLeave: _leave,

@@ -46,7 +46,10 @@ class RecoveryLobbyView extends StatelessWidget {
   final bool persisting;
   final String? error;
   final AccessStructureRef? recoveredRef;
-  final bool verificationFailed;
+
+  /// Whether the leader's latest Finish failed to verify. The lobby goes on, so the leader can
+  /// try again.
+  final bool finishFailed;
   final Future<void> Function() onFinish;
   final Future<void> Function() onCancel;
   final Future<void> Function() onLeave;
@@ -75,7 +78,7 @@ class RecoveryLobbyView extends StatelessWidget {
     required this.persisting,
     required this.error,
     required this.recoveredRef,
-    required this.verificationFailed,
+    this.finishFailed = false,
     required this.onFinish,
     required this.onCancel,
     required this.onLeave,
@@ -147,6 +150,10 @@ class RecoveryLobbyView extends StatelessWidget {
                       onTap: () => showInviteDialog(context, inviteLink),
                     ),
                   ],
+                  if (_finishCard(s) case final card?) ...[
+                    const SizedBox(height: 16),
+                    card,
+                  ],
                   if (s.finished != null) ...[
                     const SizedBox(height: 16),
                     _FinishedBanner(
@@ -213,7 +220,6 @@ class RecoveryLobbyView extends StatelessWidget {
         recoveredRef == null &&
         saveBlockedReason == null &&
         sharesToSave != null &&
-        !verificationFailed &&
         save != null) {
       return FilledButton.icon(
         icon: persisting
@@ -236,9 +242,11 @@ class RecoveryLobbyView extends StatelessWidget {
       );
     }
     if (isLeader) {
-      final canRecover = s.currentRecovery != null && !verificationFailed;
+      // A held Finish still waits for its shares, so another one would only race it.
+      final holding = s.pendingFinish?.gaveUp == false;
+      final canRecover = s.currentRecovery != null && !holding;
       return FilledButton.icon(
-        icon: finishing
+        icon: finishing || holding
             ? const SizedBox(
                 width: 16,
                 height: 16,
@@ -248,6 +256,8 @@ class RecoveryLobbyView extends StatelessWidget {
         label: Text(
           finishing
               ? 'Finalizing…'
+              : holding
+              ? 'Finishing…'
               : (canRecover ? 'Recover' : 'Waiting for key shares'),
         ),
         onPressed: canRecover && !finishing ? () => onFinish() : null,
@@ -257,6 +267,53 @@ class RecoveryLobbyView extends StatelessWidget {
       onPressed: null,
       child: Text('Waiting for recovery'),
     );
+  }
+
+  /// What the leader's Finish is waiting for or why it didn't work, and a lobby holding more
+  /// shares than it can search. A finished lobby shows none of these.
+  Widget? _finishCard(RecoveryLobbyState s) {
+    if (s.finished != null || s.cancelled) return null;
+    final retry = isLeader
+        ? 'Tap Recover to try again.'
+        : 'Ask the leader to try again.';
+    final pending = s.pendingFinish;
+    if (pending != null && !pending.gaveUp) {
+      final shares = pending.total == 1 ? 'key share' : 'key shares';
+      return _LobbyNotice(
+        title: 'Finishing recovery',
+        body:
+            'Waiting for ${pending.missing} of ${pending.total} $shares from '
+            'the relays.',
+        busy: true,
+      );
+    }
+    if (pending != null) {
+      return _LobbyNotice(
+        title: 'Key shares missing',
+        body:
+            "Frostsnap couldn't find ${pending.missing} of the key shares the "
+            'leader picked. $retry',
+      );
+    }
+    if (finishFailed) {
+      return _LobbyNotice(
+        title: "Finish doesn't match",
+        body:
+            "The leader's finish message doesn't match the posted shares. "
+            '$retry',
+      );
+    }
+    if (s.tooManyShares && s.currentRecovery == null) {
+      return const _LobbyNotice(
+        title: 'Too many key shares',
+        body:
+            'This lobby holds more key shares than Frostsnap can search, so '
+            "it can't find the wallet by itself. Anyone with this lobby's "
+            'link can post shares here, so start a new recovery and send its '
+            "link only to the wallet's members.",
+      );
+    }
+    return null;
   }
 
   List<Widget> _participantCards(RecoveryLobbyState s) {
@@ -574,6 +631,63 @@ class _ShareProgress extends StatelessWidget {
                 ],
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// A card about the leader's Finish or the share pool. It shows a spinner while the lobby
+/// waits, and an error look otherwise.
+class _LobbyNotice extends StatelessWidget {
+  final String title;
+  final String body;
+  final bool busy;
+
+  const _LobbyNotice({
+    required this.title,
+    required this.body,
+    this.busy = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = busy
+        ? theme.colorScheme.onSurfaceVariant
+        : theme.colorScheme.error;
+    return Card.filled(
+      margin: EdgeInsets.zero,
+      color: theme.colorScheme.surfaceContainerHighest,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            busy
+                ? const SizedBox(
+                    width: 24,
+                    height: 24,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(Icons.error_outline, color: color),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: theme.textTheme.titleMedium),
+                  const SizedBox(height: 4),
+                  Text(
+                    body,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ],
         ),
       ),
