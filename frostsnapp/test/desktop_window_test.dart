@@ -1017,4 +1017,20 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
+
+  testWidgets('the wallet menu\'s Coins entry opens the Coins tab', (
+    tester,
+  ) async {
+    await loadAppFonts(tester);
+    await pumpHome(tester, desktopDefaultWindowSize);
+    await tester.tap(find.byTooltip('More actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.textContaining('Coins ('));
+    await settle(tester);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CoinsTable), findsOneWidget);
+    expect(stripView(tester), WalletView.coins);
+    expect(find.textContaining('Coins ('), findsNothing, reason: 'menu shut');
+  }, variant: desktops);
 }
