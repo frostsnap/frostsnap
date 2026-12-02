@@ -75,14 +75,23 @@ impl<T: Clone, S: BroadcastSink<T>> Broadcast<T, S> {
 /// RxJS's `BehaviorSubject`.
 pub struct BehaviorBroadcast<T, S = StreamSink<T>> {
     inner: Broadcast<T, S>,
-    latest: Arc<RwLock<T>>,
+    latest: Arc<RwLock<Option<T>>>,
 }
 
 impl<T, S> BehaviorBroadcast<T, S> {
     pub fn seeded(initial: T) -> Self {
         Self {
             inner: Broadcast::default(),
-            latest: Arc::new(RwLock::new(initial)),
+            latest: Arc::new(RwLock::new(Some(initial))),
+        }
+    }
+
+    /// Holds no value until the first [`Self::add`], so a sink registered before then gets
+    /// nothing replayed.
+    pub fn empty() -> Self {
+        Self {
+            inner: Broadcast::default(),
+            latest: Default::default(),
         }
     }
 
@@ -104,21 +113,29 @@ impl<T, S> Clone for BehaviorBroadcast<T, S> {
     }
 }
 
+impl<T: Clone, S> BehaviorBroadcast<T, S> {
+    pub(crate) fn latest(&self) -> Option<T> {
+        self.latest.read().unwrap().clone()
+    }
+}
+
 impl<T: Clone, S: BroadcastSink<T>> BehaviorBroadcast<T, S> {
     pub fn register(&self, sink: S) -> SinkRegistrationId {
         // `add` holds the write lock across updating `latest` and fanning out, so holding the
         // read lock across the cached emit and the insert means a new sink sees every value
         // exactly once and in order: either before it's cached or through the fan-out.
         let latest = self.latest.read().unwrap();
-        if !sink.deliver(latest.clone()) {
-            tracing::event!(Level::ERROR, "Failed to emit cached value to new sink");
+        if let Some(latest) = latest.as_ref() {
+            if !sink.deliver(latest.clone()) {
+                tracing::event!(Level::ERROR, "Failed to emit cached value to new sink");
+            }
         }
         self.inner.register(sink)
     }
 
     pub fn add(&self, data: &T) {
         let mut latest = self.latest.write().unwrap();
-        *latest = data.clone();
+        *latest = Some(data.clone());
         self.inner.add(data);
     }
 }
@@ -190,5 +207,16 @@ mod tests {
 
         bcast.add(&43);
         assert_eq!(sink.received(), [42, 43]);
+    }
+
+    #[test]
+    fn an_empty_behavior_broadcast_gives_a_new_sink_nothing_until_the_first_add() {
+        let bcast = BehaviorBroadcast::<i32, Recorder>::empty();
+        let sink = Recorder::default();
+        bcast.register(sink.clone());
+        assert!(sink.received().is_empty());
+
+        bcast.add(&1);
+        assert_eq!(sink.received(), [1]);
     }
 }

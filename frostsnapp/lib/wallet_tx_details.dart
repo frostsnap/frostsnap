@@ -8,11 +8,12 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/animated_check.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/id_ext.dart';
-import 'package:frostsnap/wallet_key_mismatch.dart';
 import 'package:frostsnap/psbt.dart';
+import 'package:frostsnap/signing_driver.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
@@ -51,7 +52,7 @@ sealed class TxNeedsSignatures extends TxSigningParams {
     required super.unsignedTx,
   });
 
-  Stream<SigningState> startSigning();
+  Future<SigningSessionHandle> startSigning();
 }
 
 /// Signing a transaction the caller has just built.
@@ -63,7 +64,7 @@ class StartSigning extends TxNeedsSignatures {
   });
 
   @override
-  Stream<SigningState> startSigning() => coord.startSigningTx(
+  Future<SigningSessionHandle> startSigning() => coord.startSigningTx(
     accessStructureRef: accessStructureRef,
     unsignedTx: unsignedTx,
     devices: devices,
@@ -106,7 +107,7 @@ class RestoreSigning extends TxNeedsSignatures {
   }
 
   @override
-  Stream<SigningState> startSigning() =>
+  Future<SigningSessionHandle> startSigning() =>
       coord.tryRestoreSigningSession(sessionId: sessionId);
 }
 
@@ -356,8 +357,8 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
   SignSessionId? ssid;
   late final StreamSubscription<TxState> txStateSub;
   StreamSubscription<DeviceListUpdate>? devicesSub;
-  StreamSubscription<SigningState>? signingSub;
-  bool signingErrorHandled = false;
+  SigningSessionHandle? signingHandle;
+  SigningDriver? signingDriver;
   SigningState? signingState;
   bool? broadcastDone;
   Set<DeviceId> connectedDevices = <DeviceId>{};
@@ -397,8 +398,6 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
   Future<void> onSigningSessionData(SigningState data) async {
     if (!mounted) return;
 
-    // This only runs on a signing session's stream, so the params are there for the whole
-    // body. Naming them once is what lets everything below read them without asserting.
     // This only runs on a signing session's stream, so the params are there and are one of
     // the two states that have one. Naming them once is what lets everything below read them
     // without asserting.
@@ -406,6 +405,12 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     if (signingParams is! TxNeedsSignatures) return;
 
     if (signingParams is! StartSigning) this.isFirstRun = false;
+
+    // A global cancel aborted it.
+    if (data.aborted != null) {
+      _onCancelSigning();
+      return;
+    }
 
     final signatures = data.finishedSignatures;
 
@@ -450,23 +455,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
       if (psbt != null) this.psbt = psbt;
     });
 
-    final encryptionKey = await existingWalletKey(
-      context: mounted ? context : null,
-      accessStructureRef: signingParams.accessStructureRef,
-      action: 'sign this transaction',
-    );
-    if (encryptionKey != null) {
-      data.connectedButNeedRequest.forEach(
-        (id) => coord.requestDeviceSign(
-          deviceId: id,
-          sessionId: data.sessionId,
-          encryptionKey: encryptionKey,
-        ),
-      );
-    }
     await actionDialogController?.batchRemoveActionNeeded(data.gotShares);
-
-    return null;
   }
 
   onDeviceListData(DeviceListUpdate data) {
@@ -486,22 +475,24 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     // Then pop this page; `dispose()` handles the Rust-side protocol cancel.
     await actionDialogController?.clearAllActionsNeeded();
     if (!mounted) return;
-    Navigator.pop(context);
+    closeOwnRoute(context);
   }
 
-  // Reached from the synchronous catch and from the stream's onError; whichever
-  // comes first wins so the same failure isn't shown twice.
-  void _onSigningError(Object error) {
-    if (signingErrorHandled) return;
-    signingErrorHandled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      showErrorSnackbar(
-        context,
-        'Signing failed: ${displayExceptionMessage(error)}',
-      );
-      Navigator.popUntil(context, (r) => r.isFirst);
-    });
+  /// Stops the dispatcher now rather than whenever the garbage collector finalizes the
+  /// handle. The session stays in the coordinator, so the transaction can be reopened.
+  void _releaseSigning(SigningSessionHandle handle) {
+    handle.cancel();
+    handle.dispose();
+  }
+
+  void _stopSigning() {
+    signingDriver?.close();
+    signingDriver = null;
+    final signingHandle = this.signingHandle;
+    if (signingHandle != null) {
+      _releaseSigning(signingHandle);
+      this.signingHandle = null;
+    }
   }
 
   @override
@@ -521,42 +512,49 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
 
     txStateSub = widget.txStates.listen(onTxStateData);
 
-    try {
-      final signingParams = widget.signingParams;
-      switch (signingParams) {
-        case TxNeedsSignatures():
-          // `devices` is invariant for both start and restore — for restore we
-          // hydrated it synchronously from the active session. Seed the dialog
-          // controller up front so we never go through the lazy / nullable
-          // pattern mid-stream.
-          actionDialogController = _buildActionDialogController(
-            signingParams.devices,
+    final signingParams = widget.signingParams;
+    switch (signingParams) {
+      case TxNeedsSignatures():
+        // `devices` is invariant for both start and restore — for restore we
+        // hydrated it synchronously from the active session. Seed the dialog
+        // controller up front so we never go through the lazy / nullable
+        // pattern mid-stream.
+        actionDialogController = _buildActionDialogController(
+          signingParams.devices,
+        );
+        devicesSub = GlobalStreams.deviceListSubject.listen(onDeviceListData);
+        broadcastDone = false;
+        () async {
+          final SigningSessionHandle handle;
+          try {
+            handle = await signingParams.startSigning();
+          } catch (error) {
+            if (!mounted) return;
+            showErrorSnackbar(
+              context,
+              'Signing failed: ${displayExceptionMessage(error)}',
+            );
+            closeOwnRoute(context);
+            return;
+          }
+          if (!mounted) {
+            _releaseSigning(handle);
+            return;
+          }
+          signingHandle = handle;
+          signingDriver = SigningDriver(
+            context: context,
+            handle: handle,
+            accessStructureRef: signingParams.accessStructureRef,
+            action: 'sign this transaction',
+            onState: onSigningSessionData,
           );
-          devicesSub = GlobalStreams.deviceListSubject.listen(onDeviceListData);
-          broadcastDone = false;
-          late final StreamSubscription<SigningState> sub;
-          sub = signingParams.startSigning().listen(
-            (state) {
-              // Ensure `onSigningSessionData` is called sequentially.
-              sub.pause();
-              onSigningSessionData(state).whenComplete(sub.resume);
-            },
-            // A session that failed to start arrives here rather than at the
-            // call: frb drops the `Result` of a stream-returning call, so rust
-            // puts the failure onto the stream instead. Without this the error
-            // is an unhandled zone error and the screen sits on a session that
-            // never began.
-            onError: _onSigningError,
-          );
-          signingSub = sub;
-        case SigningFinished():
-          // Signing is over; there is no stream to follow, only a transaction to send.
-          broadcastDone = false;
-        case null:
-          break;
-      }
-    } catch (e) {
-      _onSigningError(e);
+        }();
+      case SigningFinished():
+        // Signing is over; there is no stream to follow, only a transaction to send.
+        broadcastDone = false;
+      case null:
+        break;
     }
   }
 
@@ -564,10 +562,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
   void dispose() {
     devicesSub?.cancel();
     devicesSub = null;
-    if (signingSub?.cancel() != null) {
-      coord.cancelProtocol();
-      signingSub = null;
-    }
+    _stopSigning();
     txStateSub.cancel();
     actionDialogController?.dispose();
     super.dispose();
@@ -630,7 +625,9 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
                 secondChild: buildSignAndBroadcastCard(context),
                 crossFadeState:
                     (signingDone &&
-                        (broadcastDone ?? txDetails.tx.timestamp() != null))
+                        (txDetails.isConfirmed ||
+                            (broadcastDone ??
+                                txDetails.tx.timestamp() != null)))
                     ? CrossFadeState.showFirst
                     : CrossFadeState.showSecond,
                 duration: Durations.medium3,
@@ -859,6 +856,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
   }
 
   showCancelSigningDialog(BuildContext context) async {
+    if (signingHandle == null) return;
     final result = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -877,11 +875,14 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         ],
       ),
     );
-    if (result ?? false) {
-      if (ssid == null) return;
-      await coord.cancelSignSession(ssid: ssid!);
-      if (context.mounted) Navigator.pop(context);
-    }
+    if (result != true || !mounted) return;
+    // Another confirmation can have stopped signing while this one was up.
+    final handle = signingHandle;
+    if (handle == null) return;
+    final sessionId = handle.sessionId();
+    _stopSigning();
+    await coord.cancelSignSession(ssid: sessionId);
+    if (mounted) closeOwnRoute(context);
   }
 
   bool isBroadcasting = false;

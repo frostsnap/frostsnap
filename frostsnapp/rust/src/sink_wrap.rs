@@ -30,37 +30,6 @@ impl<T: SseEncode> BroadcastSink<T> for StreamSink<T> {
 // it if you don't believe me.
 pub struct SinkWrap<T>(pub StreamSink<T>);
 
-/// Runs something that consumes `sink`, putting a failure to start onto that same stream.
-///
-/// frb compiles a stream-returning function into a fire-and-forget call: it drops the `Result`
-/// rather than handing it back, so an error returned from one of them reaches nobody and the
-/// screen goes on waiting for a session that was never created. A `StreamSink` is a handle to a
-/// Dart port and clones for free, so the error path keeps one and the failure arrives where the
-/// screen is already listening.
-///
-/// Once the error is on the stream this returns `Ok(())`: the dropped `Result` would otherwise
-/// surface the same failure a second time as an unhandled zone error. Only a failure to deliver
-/// is returned.
-///
-/// `T: Clone` is frb's, not ours: it derives `Clone` on a sink that holds `T` only in a
-/// `PhantomData`, and the derive asks for it anyway.
-pub fn report_start_failure<T: SseEncode + Clone>(
-    sink: StreamSink<T>,
-    start: impl FnOnce(SinkWrap<T>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let error_sink = sink.clone();
-    match start(SinkWrap(sink)) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let message = error.to_string();
-            error_sink.add_error(error).map_err(|send_error| {
-                anyhow::anyhow!("failed to deliver stream start error ({send_error}): {message}")
-            })?;
-            Ok(())
-        }
-    }
-}
-
 macro_rules! bridge_sink {
     ($type:ty) => {
         impl<A: Into<$type> + Send + 'static> frostsnap_coordinator::Sink<A> for SinkWrap<$type> {

@@ -2,6 +2,19 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/theme.dart';
 import 'dart:async';
 
+/// Closes the route that `context` belongs to, even when a route above it hasn't closed yet, such
+/// as a dialog this flow opened that is still being dismissed. `Navigator.pop` would close that one
+/// instead. A route that is already gone is left alone.
+void closeOwnRoute<T>(BuildContext context, [T? result]) {
+  final route = ModalRoute.of(context);
+  if (route == null || !route.isActive) return;
+  if (route.isCurrent) {
+    Navigator.of(context).pop(result);
+  } else {
+    Navigator.of(context).removeRoute(route, result);
+  }
+}
+
 Future<T?> showDeviceActionDialog<T>({
   required BuildContext context,
   required Widget Function(BuildContext) builder,
@@ -9,23 +22,26 @@ Future<T?> showDeviceActionDialog<T>({
 }) async {
   var failed = false;
   BuildContext? dialogContext;
+  // `complete` can resolve before the sheet first builds; the builder closes it then.
+  var completed = false;
+  T? completedWith;
+  var closeScheduled = false;
 
-  complete
-      ?.then((result) {
-        if (dialogContext != null && dialogContext!.mounted) {
-          Navigator.pop(dialogContext!, result);
-        }
-      })
-      .catchError((error) {
-        if (!failed && context.mounted) {
-          ScaffoldMessenger.of(
-            context,
-          ).showSnackBar(SnackBar(content: Text("ERROR: $error")));
-          if (dialogContext != null && dialogContext!.mounted) {
-            Navigator.pop(dialogContext!);
-          }
-        }
-      });
+  void close(T? result) {
+    completed = true;
+    completedWith = result;
+    final sheet = dialogContext;
+    if (sheet != null && sheet.mounted) closeOwnRoute(sheet, result);
+  }
+
+  complete?.then(close).catchError((error) {
+    if (!failed && context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text("ERROR: $error")));
+      close(null);
+    }
+  });
 
   final theme = Theme.of(context);
   final result = await showAppBottomSheet<T>(
@@ -34,6 +50,13 @@ Future<T?> showDeviceActionDialog<T>({
     backgroundColor: Colors.transparent,
     builder: (BuildContext dialogContext_) {
       dialogContext = dialogContext_;
+      if (completed && !closeScheduled) {
+        closeScheduled = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (dialogContext_.mounted)
+            closeOwnRoute(dialogContext_, completedWith);
+        });
+      }
       return Align(
         alignment: Alignment.bottomCenter,
         child: Stack(

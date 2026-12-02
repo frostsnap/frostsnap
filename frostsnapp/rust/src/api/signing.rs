@@ -2,15 +2,16 @@ use super::signer_selection::SignerSelection;
 use super::super_wallet::{PsbtValidationError, SuperWallet};
 use super::{
     bitcoin::{Psbt, RTransaction, Transaction, TxOutInfo},
+    broadcast::BehaviorBroadcast,
     coordinator::{AccessStructure, Coordinator},
 };
-use crate::{
-    frb_generated::StreamSink,
-    sink_wrap::{report_start_failure, SinkWrap},
-};
+use crate::{coordinator::FfiCoordinator, frb_generated::StreamSink, sink_wrap::SinkWrap};
 use anyhow::{anyhow, Result};
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::frostsnap_core::coordinator::FrostCoordinator;
+use frostsnap_coordinator::persist::Persisted;
 pub use frostsnap_coordinator::signing::SigningState;
+use frostsnap_coordinator::signing::{DispatcherCommand, SigningDispatcher};
 pub use frostsnap_core::bitcoin_transaction::{ScopedTo, TransactionTemplate};
 pub use frostsnap_core::coordinator::ActiveSignSession;
 pub use frostsnap_core::coordinator::{SignSessionProgress, StartSign};
@@ -19,7 +20,9 @@ use frostsnap_core::{
     message::EncodedSignature, AccessStructureRef, DeviceId, KeyId, SignSessionId, SymmetricKey,
     WireSignTask,
 };
-use std::collections::HashSet;
+use frostsnapp_macros::broadcast_handle;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{mpsc::Sender, Arc, Mutex};
 use tracing::{event, Level};
 
 /// An outgoing Bitcoin transaction that has not been successfully broadcast.
@@ -274,48 +277,169 @@ pub struct FinishedSigning {
     pub signatures: Vec<EncodedSignature>,
 }
 
+broadcast_handle! { pub struct SigningStateBcast(pub BehaviorBroadcast<SigningState>); }
+
+/// One signing session in flight.
+///
+/// Dropping this ends the session, so hold it for as long as you watch [`Self::sub_state`] and
+/// release it when you are done with the session rather than leaving that to the garbage
+/// collector.
+pub struct SigningSessionHandle {
+    coordinator: Arc<Mutex<Persisted<FrostCoordinator>>>,
+    db: Arc<Mutex<rusqlite::Connection>>,
+    /// `None` once cancelled. Requests and [`Self::cancel`] take `&mut self`, so frb's
+    /// `RustAutoOpaque` write lock keeps a request from persisting a sign request after `cancel`
+    /// returns.
+    commands: Option<Sender<DispatcherCommand>>,
+    state: BehaviorBroadcast<SigningState>,
+    session_id: SignSessionId,
+    key_id: KeyId,
+}
+
+impl SigningSessionHandle {
+    #[frb(sync)]
+    pub fn sub_state(&self) -> SigningStateBcast {
+        SigningStateBcast::new(self.state.clone())
+    }
+
+    #[frb(sync)]
+    pub fn session_id(&self) -> SignSessionId {
+        self.session_id
+    }
+
+    #[frb(sync)]
+    pub fn key_id(&self) -> KeyId {
+        self.key_id
+    }
+
+    /// Fails once this handle is cancelled or its session has been aborted or has finished.
+    #[frb(sync)]
+    pub fn request_device_sign(
+        &mut self,
+        device_id: DeviceId,
+        encryption_key: SymmetricKey,
+    ) -> Result<()> {
+        let ended = || anyhow!("this signing session has ended");
+        // The only ends from outside this handle are a global cancel and finishing, and both
+        // happen under `coordinator`. Holding it until the request is queued keeps a request out
+        // of core once its session has ended.
+        let mut coordinator = self.coordinator.lock().unwrap();
+        let commands = self.commands.as_ref().ok_or_else(ended)?;
+        if self
+            .state
+            .latest()
+            .is_some_and(|state| state.aborted.is_some() || state.finished_signatures.is_some())
+        {
+            return Err(ended());
+        }
+        // A finished session leaves core before its dispatcher hears that it finished, and core
+        // panics on a session or device it doesn't have.
+        let session = coordinator
+            .active_signing_sessions_by_ssid()
+            .get(&self.session_id)
+            .ok_or_else(ended)?;
+        if !session.init.nonces.contains_key(&device_id) {
+            return Err(anyhow!("that device is not part of this signing session"));
+        }
+        let sign_req = coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
+            Ok(coordinator.request_device_sign(self.session_id, device_id, encryption_key))
+        })?;
+        commands
+            .send(DispatcherCommand::SendSignRequest(Box::new(sign_req)))
+            .map_err(|_| ended())
+    }
+
+    /// Aborts this session and sends Cancel to every device; later requests through this handle
+    /// fail. The session stays in the coordinator to be resumed;
+    /// `Coordinator::cancel_sign_session` drops it.
+    #[frb(sync)]
+    pub fn cancel(&mut self) {
+        if let Some(commands) = self.commands.take() {
+            // An error means the dispatcher is already gone, which is what was asked for.
+            let _ = commands.send(DispatcherCommand::Cancel);
+        }
+    }
+}
+
+impl SigningSessionHandle {
+    pub(crate) fn install(
+        ffi: &FfiCoordinator,
+        mut dispatcher: SigningDispatcher,
+        commands: Sender<DispatcherCommand>,
+        state: BehaviorBroadcast<SigningState>,
+    ) -> Self {
+        let handle = Self {
+            coordinator: ffi.coordinator.clone(),
+            db: ffi.db.clone(),
+            commands: Some(commands),
+            state,
+            session_id: dispatcher.session_id,
+            key_id: dispatcher.key_id,
+        };
+        dispatcher.emit_state();
+        ffi.start_protocol(dispatcher);
+        handle
+    }
+}
+
 impl Coordinator {
     pub fn start_signing(
         &self,
         access_structure_ref: AccessStructureRef,
         devices: Vec<DeviceId>,
         message: String,
-        sink: StreamSink<SigningState>,
-    ) -> Result<()> {
-        report_start_failure(sink, |sink| {
-            self.0.start_signing(
-                access_structure_ref,
-                devices.into_iter().collect(),
-                WireSignTask::Test { message },
-                sink,
-            )
-        })
+    ) -> Result<SigningSessionHandle> {
+        self.start_signing_task(
+            access_structure_ref,
+            devices.into_iter().collect(),
+            WireSignTask::Test { message },
+        )
     }
 
     /// Borrows rather than takes: frb disposes the Dart handle for a value it moves, and the
     /// caller still needs this one — the same transaction answers for the review screen and
-    /// receives the signatures when they arrive. Nothing here wants ownership; the template is
-    /// cloned onto the wire either way.
+    /// receives the signatures when they arrive.
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
         unsigned_tx: &UnsignedTx,
         devices: Vec<DeviceId>,
-        sink: StreamSink<SigningState>,
-    ) -> Result<()> {
-        report_start_failure(sink, |sink| {
-            self.0.start_signing(
-                access_structure_ref,
-                devices.into_iter().collect(),
-                WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
-                sink,
-            )
-        })
+    ) -> Result<SigningSessionHandle> {
+        self.start_signing_task(
+            access_structure_ref,
+            devices.into_iter().collect(),
+            WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
+        )
     }
 
-    #[frb(sync)]
-    pub fn nonces_available(&self, id: DeviceId) -> u32 {
-        self.0.nonces_available(id)
+    fn start_signing_task(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        devices: BTreeSet<DeviceId>,
+        task: WireSignTask,
+    ) -> Result<SigningSessionHandle> {
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let session_id =
+            coordinator.staged_mutate(&mut self.0.db.lock().unwrap(), |coordinator| {
+                Ok(coordinator.start_sign(
+                    access_structure_ref,
+                    task,
+                    &devices,
+                    &mut rand::thread_rng(),
+                )?)
+            })?;
+        let key_id = access_structure_ref.key_id;
+        let state = BehaviorBroadcast::empty();
+        let (dispatcher, commands) = SigningDispatcher::new(
+            devices,
+            key_id,
+            session_id,
+            Box::new(self.0.with_signing_signal(key_id, state.clone())),
+        );
+        drop(coordinator);
+        Ok(SigningSessionHandle::install(
+            &self.0, dispatcher, commands, state,
+        ))
     }
 
     #[frb(sync)]
@@ -326,11 +450,27 @@ impl Coordinator {
     pub fn try_restore_signing_session(
         &self,
         session_id: SignSessionId,
-        sink: StreamSink<SigningState>,
-    ) -> Result<()> {
-        report_start_failure(sink, |sink| {
-            self.0.try_restore_signing_session(session_id, sink)
-        })
+    ) -> Result<SigningSessionHandle> {
+        let coordinator = self.0.coordinator.lock().unwrap();
+        let session = coordinator
+            .active_signing_sessions_by_ssid()
+            .get(&session_id)
+            .ok_or(anyhow!("this signing session no longer exists"))?;
+        let state = BehaviorBroadcast::empty();
+        let (dispatcher, commands) = SigningDispatcher::restore_signing_session(
+            session,
+            Box::new(self.0.with_signing_signal(session.key_id, state.clone())),
+        );
+        // Installed before releasing `coordinator`: a share or signature the worker takes in
+        // after the snapshot above must reach this dispatcher, not an empty stack.
+        let handle = SigningSessionHandle::install(&self.0, dispatcher, commands, state);
+        drop(coordinator);
+        Ok(handle)
+    }
+
+    #[frb(sync)]
+    pub fn nonces_available(&self, id: DeviceId) -> u32 {
+        self.0.nonces_available(id)
     }
 
     #[frb(sync)]
@@ -496,17 +636,6 @@ impl Coordinator {
                 !canonical_txids.contains(&txid)
             })
             .collect()
-    }
-
-    #[frb(sync)]
-    pub fn request_device_sign(
-        &self,
-        device_id: DeviceId,
-        session_id: SignSessionId,
-        encryption_key: SymmetricKey,
-    ) -> Result<()> {
-        self.0
-            .request_device_sign(device_id, session_id, encryption_key)
     }
 
     pub fn cancel_sign_session(&self, ssid: SignSessionId) -> Result<()> {
