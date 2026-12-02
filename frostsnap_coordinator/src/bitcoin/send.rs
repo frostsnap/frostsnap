@@ -20,6 +20,7 @@ use frostsnap_core::{
     tweak::{BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex},
     MasterAppkey,
 };
+use rand::{seq::SliceRandom, Rng};
 use std::collections::{BTreeMap, BTreeSet};
 use tracing::{event, Level};
 
@@ -581,6 +582,9 @@ impl CoordSuperWallet {
     /// a plan can outlive a sync that spends one of its coins. The plan is dead then; the
     /// caller builds a new one.
     ///
+    /// Input order and the change output's position are random, so committing the same plan
+    /// twice gives two different transactions.
+    ///
     /// [`FrostCoordinator::reserved_change_indices`]:
     ///     frostsnap_core::coordinator::FrostCoordinator::reserved_change_indices
     pub fn commit_send(
@@ -594,8 +598,12 @@ impl CoordSuperWallet {
             .map_err(|err| anyhow!("a planned input is no longer spendable: {err}"))?;
 
         let mut template = TransactionTemplate::new();
+        let mut rng = rand::thread_rng();
 
-        for &(bip32_path, outpoint, _) in &plan.selected {
+        // Selection hands coins back in derivation order; a fixed order is a fingerprint.
+        let mut selected = plan.selected.clone();
+        selected.shuffle(&mut rng);
+        for &(bip32_path, outpoint, _) in &selected {
             let prev_tx = self
                 .tx_graph
                 .graph()
@@ -612,7 +620,7 @@ impl CoordSuperWallet {
                 .expect("must be able to add input");
         }
 
-        if let Some(value) = plan.change_value {
+        let mut change = if let Some(value) = plan.change_value {
             let internal = (plan.master_appkey, BitcoinAccountKeychain::internal());
             let reserved: BTreeSet<u32> = reserved_change.into_iter().collect();
             let mut db = self.db.lock().unwrap();
@@ -634,7 +642,7 @@ impl CoordSuperWallet {
                 })
             })?;
 
-            template.push_owned_output(
+            Some((
                 Amount::from_sat(value),
                 LocalSpk {
                     master_appkey: plan.master_appkey,
@@ -644,10 +652,20 @@ impl CoordSuperWallet {
                             .expect("bdk never reveals a change spk past BIP32_MAX_INDEX"),
                     },
                 },
-            );
-        }
+            ))
+        } else {
+            None
+        };
 
-        for txo in &plan.recipients {
+        // Change at a fixed position tells a chain observer which output is ours. Recipients
+        // keep the order the user gave them, as in Bitcoin Core.
+        let change_position = rng.gen_range(0..=plan.recipients.len());
+        for (position, txo) in plan.recipients.iter().enumerate() {
+            if position == change_position {
+                if let Some((value, owner)) = change.take() {
+                    template.push_owned_output(value, owner);
+                }
+            }
             // A recipient can be an address of our own: pasting one is how a user moves coins
             // between their own wallets. Claim it here or the signing device has nothing to name
             // it by, and the user is asked to approve a bare address the app already told them
@@ -666,6 +684,9 @@ impl CoordSuperWallet {
                     .expect("spk_path resolved this path from this very script"),
                 None => template.push_foreign_output(txo.clone()),
             }
+        }
+        if let Some((value, owner)) = change {
+            template.push_owned_output(value, owner);
         }
 
         Ok(template)
@@ -1084,6 +1105,43 @@ pub(crate) mod test {
             .next()
             .expect("send has a change output");
         assert_eq!(change_index, 1);
+    }
+
+    /// A fixed input or change position lets a chain observer pick out our transactions and our
+    /// change. Each order is drawn per commit, so 64 commits show more than one.
+    #[test]
+    fn input_order_and_change_position_vary_between_commits() {
+        let mut f = Fixture::new();
+        for (i, height) in (0..3).zip(100..) {
+            f.fund(i, 10_000, height);
+        }
+        let recipient = f.recipient.script_pubkey();
+
+        let mut input_orders = BTreeSet::new();
+        let mut change_positions = BTreeSet::new();
+        for _ in 0..64 {
+            let plan = f.plan(25_000);
+            let tx = f
+                .wallet
+                .commit_send(&plan, [])
+                .unwrap()
+                .to_rust_bitcoin_tx();
+            assert_eq!(tx.input.len(), 3, "the send needs every coin");
+            input_orders.insert(
+                tx.input
+                    .iter()
+                    .map(|txin| txin.previous_output)
+                    .collect::<Vec<_>>(),
+            );
+            change_positions.insert(
+                tx.output
+                    .iter()
+                    .position(|txo| txo.script_pubkey != recipient)
+                    .expect("send has a change output"),
+            );
+        }
+        assert!(input_orders.len() > 1, "inputs are shuffled");
+        assert_eq!(change_positions, [0, 1].into(), "change can land anywhere");
     }
 
     /// The external-keychain indices the policy would force-spend, straight off the fixture.
@@ -1775,15 +1833,17 @@ pub(crate) mod test {
         let template = f.wallet.commit_send(&plan, []).unwrap();
         let prompt = template.as_seen_by(f.master_appkey).user_prompt(NETWORK);
 
-        // Change first, then the recipient, both ours: with nothing foreign left to contrast it
-        // against, the change output stops being the skippable half of an ordinary send and is
-        // disclosed too.
+        // Change and recipient, both ours: with nothing foreign left to contrast it against, the
+        // change output stops being the skippable half of an ordinary send and is disclosed too.
+        // Sorted by amount because change sits at a random position.
+        let mut shown = prompt
+            .recipients
+            .iter()
+            .map(|r| (r.amount.to_sat(), r.owned))
+            .collect::<Vec<_>>();
+        shown.sort_by_key(|&(amount, _)| amount);
         assert_eq!(
-            prompt
-                .recipients
-                .iter()
-                .map(|r| (r.amount.to_sat(), r.owned))
-                .collect::<Vec<_>>(),
+            shown,
             vec![
                 (
                     plan.change_value.expect("send has change"),
