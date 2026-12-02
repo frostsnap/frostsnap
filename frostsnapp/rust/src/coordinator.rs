@@ -59,6 +59,9 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
+/// What a step in progress shows when the coordinator couldn't save its changes.
+const SAVE_FAILED_MESSAGE: &str = "Saving failed, so this step stopped. Start it again.";
+
 pub struct FfiCoordinator {
     usb_manager: Mutex<Option<UsbSerialManager>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
@@ -324,6 +327,8 @@ impl FfiCoordinator {
                             }
                             DeviceChange::GenuineCheck { from, message } => {
                                 if let Some(g) = &mut genuine {
+                                    // The next request goes out only once the check's state is
+                                    // saved, so a device never answers a step the database lost.
                                     let result = g.mutate2(&mut *db, |check, update| {
                                         match check.recv(
                                             from,
@@ -331,29 +336,34 @@ impl FfiCoordinator {
                                             update,
                                             &mut rand::thread_rng(),
                                         ) {
-                                            Ok(Some(request)) => {
-                                                usb_sender.send(CoordinatorSendMessage::to(
-                                                    from,
-                                                    request.into(),
-                                                ));
+                                            Ok(request) => Ok(request),
+                                            Err(error) => {
+                                                event!(
+                                                    Level::WARN,
+                                                    device = from.to_string(),
+                                                    error = error.to_string(),
+                                                    "ignoring a genuine check response that did not verify"
+                                                );
+                                                Ok(None)
                                             }
-                                            Ok(None) => {}
-                                            Err(error) => event!(
-                                                Level::WARN,
-                                                device = from.to_string(),
-                                                error = error.to_string(),
-                                                "ignoring a genuine check response that did not verify"
-                                            ),
                                         }
-                                        Ok(())
                                     });
-                                    if let Err(e) = result {
-                                        event!(
-                                            Level::ERROR,
-                                            device = from.to_string(),
-                                            error = e.to_string(),
-                                            "failed to persist the genuine check"
-                                        );
+                                    match result {
+                                        Ok(Some(request)) => {
+                                            usb_sender.send(CoordinatorSendMessage::to(
+                                                from,
+                                                request.into(),
+                                            ));
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            event!(
+                                                Level::ERROR,
+                                                device = from.to_string(),
+                                                error = e.to_string(),
+                                                "failed to persist the genuine check"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -377,32 +387,38 @@ impl FfiCoordinator {
                     match app_message.body {
                         AppMessageBody::Core(core_message) => {
                             let core_message = *core_message;
+                            // Replies go out only once the changes behind them are saved. A failed
+                            // write rolls the coordinator back, and its replies would describe
+                            // state the coordinator no longer has.
                             let result = coordinator.staged_mutate(&mut *db, |coordinator| {
-                                match coordinator
+                                let messages = coordinator
                                     .recv_device_message(app_message.from, core_message)
-                                {
-                                    Ok(messages) => {
-                                        coordinator_outbox.extend(messages);
-                                    }
-                                    Err(e) => {
+                                    .unwrap_or_else(|e| {
                                         event!(
                                             Level::ERROR,
                                             from = app_message.from.to_string(),
                                             "Failed to process message: {}",
                                             e
                                         );
-                                    }
-                                }
-
-                                Ok(())
+                                        Vec::new()
+                                    });
+                                Ok(messages)
                             });
 
-                            if let Err(e) = result {
-                                event!(
-                                    Level::ERROR,
-                                    error = e.to_string(),
-                                    "failed to persist changes from device message"
-                                );
+                            match result {
+                                Ok(messages) => coordinator_outbox.extend(messages),
+                                Err(e) => {
+                                    event!(
+                                        Level::ERROR,
+                                        error = e.to_string(),
+                                        "failed to persist changes from device message, so its replies were dropped"
+                                    );
+                                    // The coordinator went back to its saved state, so a keygen
+                                    // or restoration in progress lost its place.
+                                    if ui_stack.abort_all(SAVE_FAILED_MESSAGE) {
+                                        usb_sender.send_cancel_all();
+                                    }
+                                }
                             }
                         }
                         AppMessageBody::Misc(comms_misc) => {
@@ -742,19 +758,34 @@ impl FfiCoordinator {
             let mut coordinator = self.coordinator.lock().unwrap();
             let mut db = self.db.lock().unwrap();
             let mut ui_stack = self.ui_stack.lock().unwrap();
-            let keygen = ui_stack
+            let participant_set: BTreeSet<DeviceId> = ui_stack
                 .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
-                .ok_or(anyhow!("somehow UI was not in KeyGen state"))?;
+                .ok_or(anyhow!("somehow UI was not in KeyGen state"))?
+                .devices()
+                .iter()
+                .copied()
+                .collect();
 
-            let participant_set: BTreeSet<DeviceId> = keygen.devices().iter().copied().collect();
-
-            let finalized_keygen = coordinator.staged_mutate(&mut db, |coordinator| {
+            let finalized = coordinator.staged_mutate(&mut db, |coordinator| {
                 Ok(coordinator.finalize_keygen(
                     keygen_id,
                     symmetric_key,
                     &mut rand::thread_rng(),
                 )?)
-            })?;
+            });
+            let finalized_keygen = match finalized {
+                Ok(finalized_keygen) => finalized_keygen,
+                Err(e) => {
+                    // A failed write reloads the saved state, which has no keygen in progress,
+                    // so the keygen on screen can't finish.
+                    if !coordinator.has_pending_keygen(keygen_id)
+                        && ui_stack.abort_all(SAVE_FAILED_MESSAGE)
+                    {
+                        self.usb_sender.send_cancel_all();
+                    }
+                    return Err(e);
+                }
+            };
             let access_structure_ref = finalized_keygen.access_structure_ref;
 
             self.usb_sender.send_from_core(finalized_keygen);
@@ -771,7 +802,9 @@ impl FfiCoordinator {
                 self.commit_device_name_locally(&mut db, commit.id, &commit.name);
             }
 
-            keygen.keygen_finalized(access_structure_ref);
+            if let Some(keygen) = ui_stack.get_mut::<frostsnap_coordinator::keygen::KeyGen>() {
+                keygen.keygen_finalized(access_structure_ref);
+            }
             access_structure_ref
         };
 

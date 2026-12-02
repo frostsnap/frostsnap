@@ -10,7 +10,16 @@ use rusqlite::{
     ToSql,
 };
 
-pub struct Persisted<T>(T);
+pub struct Persisted<T> {
+    value: T,
+    /// Set when a write failed and reloading the committed state failed too. `value` may then
+    /// hold changes the database never saw, so `staged_mutate` refuses to run again.
+    diverged: bool,
+}
+
+/// What `staged_mutate` says once memory and the database may disagree.
+const DIVERGED: &str =
+    "a database write failed and the app couldn't reload its saved state, so restart the app";
 
 impl<T> Persisted<T> {
     pub fn mutate<C, R, U>(
@@ -22,46 +31,93 @@ impl<T> Persisted<T> {
         T: Persist<C>,
         U: Into<T::Update>,
     {
-        let (ret, update) = (mutator)(&mut self.0)?;
-        self.0.persist_update(db, update.into())?;
+        let (ret, update) = (mutator)(&mut self.value)?;
+        self.value.persist_update(db, update.into())?;
         Ok(ret)
     }
 
+    /// Runs `mutator` and writes the update it built. When the mutator or the write fails,
+    /// memory goes back to the value from before the call, so an `Err` means nothing happened.
+    /// The values this serves are small, so a copy of the old value is the rollback.
     pub fn mutate2<C, R>(
         &mut self,
         db: &mut C,
         mutator: impl FnOnce(&mut T, &mut T::Update) -> Result<R>,
     ) -> Result<R>
     where
-        T: Persist<C>,
+        T: Persist<C> + Clone,
         T::Update: Default,
     {
+        let before = self.value.clone();
         let mut update = T::Update::default();
-        let result = (mutator)(&mut self.0, &mut update);
-        self.0.persist_update(db, update)?;
+        let result = (mutator)(&mut self.value, &mut update)
+            .and_then(|ret| self.value.persist_update(db, update).map(|()| ret));
+        if result.is_err() {
+            self.value = before;
+        }
         result
     }
 
+    /// Runs `mutator` and writes what it staged. When the write fails, memory goes back to the
+    /// last committed state, so an `Err` means nothing happened and callers act only on state
+    /// the database kept.
+    ///
+    /// The reload rebuilds only what the database holds. A failed write therefore also drops
+    /// state that lives only in memory, such as a keygen or a restoration in progress, and the
+    /// user starts that keygen or restoration again. That's the safe outcome for a rare database
+    /// failure.
     pub fn staged_mutate<C, R>(
         &mut self,
         db: &mut C,
         mutator: impl FnOnce(&mut T) -> Result<R>,
     ) -> Result<R>
     where
-        T: Persist<C> + TakeStaged<T::Update>,
+        T: Persist<C, LoadParams = ()> + TakeStaged<T::Update>,
     {
-        let ret = mutator(&mut self.0)?;
-        let update = self.0.take_staged_update();
-        if let Some(update) = update {
-            self.0.persist_update(db, update)?;
+        if self.diverged {
+            return Err(anyhow::anyhow!(DIVERGED));
+        }
+        let ret = match mutator(&mut self.value) {
+            Ok(ret) => ret,
+            Err(mutator_error) => {
+                // A mutator that failed part way may have applied and staged changes. They go
+                // too, so the next flush can't write them.
+                if self.value.take_staged_update().is_some() {
+                    return Err(self.reload(db, mutator_error));
+                }
+                return Err(mutator_error);
+            }
+        };
+        if let Some(update) = self.value.take_staged_update() {
+            if let Err(write_error) = self.value.persist_update(db, update) {
+                return Err(self.reload(db, write_error));
+            }
         }
         Ok(ret)
+    }
+
+    /// Puts memory back to the committed state after `error`, and returns `error`. If the
+    /// reload fails too, later calls are refused.
+    fn reload<C>(&mut self, db: &mut C, error: anyhow::Error) -> anyhow::Error
+    where
+        T: Persist<C, LoadParams = ()>,
+    {
+        match T::load(db, ()) {
+            Ok(committed) => {
+                self.value = committed;
+                error
+            }
+            Err(load_error) => {
+                self.diverged = true;
+                error.context(format!("{DIVERGED}: {load_error}"))
+            }
+        }
     }
 
     #[allow(non_snake_case)]
     /// Scary uppercase method that allows you opt-out of persisting anything at the end of a mutation
     pub fn MUTATE_NO_PERSIST(&mut self) -> &mut T {
-        &mut self.0
+        &mut self.value
     }
 
     pub fn multi<'a, 'b, B>(
@@ -76,7 +132,22 @@ impl<T> Persisted<T> {
         T: Persist<C>,
     {
         T::migrate(db)?;
-        Ok(Persisted(T::load(db, params)?))
+        Ok(Persisted {
+            value: T::load(db, params)?,
+            diverged: false,
+        })
+    }
+}
+
+#[cfg(test)]
+impl<T> Persisted<T> {
+    /// Wraps a value whose committed state is already in the database, so a test can start
+    /// from state that lives only in memory.
+    pub(crate) fn from_value(value: T) -> Self {
+        Self {
+            value,
+            diverged: false,
+        }
     }
 }
 
@@ -99,9 +170,9 @@ macro_rules! impl_multi {
                 )+
             {
                 #[allow(non_snake_case)]
-                let (ret, ($($uname),+)) = mutator($(&mut self.0.$index.0),+)?;
+                let (ret, ($($uname),+)) = mutator($(&mut self.0.$index.value),+)?;
                 $(
-                    self.0.$index.0.persist_update(db, $uname.into())?;
+                    self.0.$index.value.persist_update(db, $uname.into())?;
                 )+
                 Ok(ret)
             }
@@ -127,7 +198,7 @@ impl_multi!(A UA 0, B UB 1, C UC 2, D UD 3, E UE 4, F UF 5, G UG 6, H UH 7, I UI
 
 impl<T> AsRef<T> for Persisted<T> {
     fn as_ref(&self) -> &T {
-        &self.0
+        &self.value
     }
 }
 
@@ -135,7 +206,7 @@ impl<T> Deref for Persisted<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.value
     }
 }
 

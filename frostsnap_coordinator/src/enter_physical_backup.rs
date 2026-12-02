@@ -48,6 +48,11 @@ impl UiProtocol for EnterPhysicalBackup {
         self.abort = Some("entering backup canceled".into());
     }
 
+    fn abort_with(&mut self, reason: &str) {
+        self.abort = Some(reason.into());
+        self.emit_state();
+    }
+
     fn is_complete(&self) -> Option<crate::Completion> {
         if self.saved {
             Some(crate::Completion::Success)
@@ -128,4 +133,27 @@ pub struct EnterPhysicalBackupState {
     pub entered: Option<restoration::PhysicalBackupPhase>,
     pub saved: bool,
     pub abort: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UiStack;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn aborting_the_stack_tells_the_user_why() {
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let seen = states.clone();
+        let sink = ().inspect(move |state: &EnterPhysicalBackupState| {
+            seen.lock().unwrap().push(state.abort.clone())
+        });
+        let mut stack = UiStack::default();
+        stack.push(EnterPhysicalBackup::new(sink, DeviceId([2; 33])));
+        let _ = stack.abort_all("Saving failed");
+        assert_eq!(
+            states.lock().unwrap().last().cloned().flatten().as_deref(),
+            Some("Saving failed")
+        );
+    }
 }

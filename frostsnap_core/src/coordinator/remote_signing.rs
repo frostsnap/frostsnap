@@ -77,6 +77,26 @@ impl State {
         Some(mutation)
     }
 
+    /// The `ConsumeNonces` that spends the nonces an `Open` reservation holds for its device.
+    pub(crate) fn reservation_consumption(
+        &self,
+        id: RemoteSignSessionId,
+        device_id: DeviceId,
+    ) -> Option<super::SigningMutation> {
+        let session = self.remote_sign_sessions.get(&(id, device_id))?;
+        if !matches!(session.status, RemoteSignStatus::Open) {
+            return None;
+        }
+        Some(super::SigningMutation::ConsumeNonces {
+            device_id,
+            stream_id: session.nonce_state.stream_id,
+            up_to_but_not_including: session
+                .nonce_state
+                .index
+                .checked_add(session.binonces.len() as u32)?,
+        })
+    }
+
     pub fn all_used_nonce_streams(&self) -> BTreeSet<crate::nonce_stream::NonceStreamId> {
         self.remote_sign_sessions
             .values()
@@ -359,6 +379,15 @@ impl FrostCoordinator {
         })
     }
 
+    /// True while the nonce stream still starts at the reservation, so none of its nonces
+    /// have gone to the device. A log cut off between `ConsumeNonces` and
+    /// `UseRemoteSignSession` leaves an `Open` reservation whose nonces are already spent.
+    fn reserved_nonces_unspent(&self, device_id: DeviceId, session: &RemoteSignSession) -> bool {
+        self.nonce_cache
+            .stream_start(device_id, session.nonce_state.stream_id)
+            .is_some_and(|start| start <= session.nonce_state.index)
+    }
+
     pub fn cancel_remote_sign_session(&mut self, id: RemoteSignSessionId) {
         self.mutate(Mutation::RemoteSigning(
             RemoteSigningMutation::CancelRemoteSignSession { id },
@@ -413,7 +442,7 @@ impl FrostCoordinator {
         }
 
         match &session.status {
-            RemoteSignStatus::Open => true,
+            RemoteSignStatus::Open => self.reserved_nonces_unspent(device_id, session),
             RemoteSignStatus::Used {
                 sign_session_id, ..
             } => group_request.session_id() == *sign_session_id,
@@ -500,6 +529,9 @@ impl FrostCoordinator {
 
         let local_nonces_for_device = match &remote_session.status {
             RemoteSignStatus::Open => {
+                if !self.reserved_nonces_unspent(device_id, &remote_session) {
+                    return Err(StartSignError::ReservationNoncesSpent);
+                }
                 let sessions = build_sign_sessions(
                     &remote_session.sign_task,
                     &signing_key,
@@ -529,17 +561,9 @@ impl FrostCoordinator {
                     sent_req_to_device: [device_id].into_iter().collect(),
                 };
 
-                self.mutate(Mutation::RemoteSigning(
-                    RemoteSigningMutation::UseRemoteSignSession {
-                        id,
-                        device_id,
-                        sign_session_id: session_id,
-                        active,
-                    },
-                ));
-                // The device may use these nonces as soon as the request leaves, so record the
-                // usage now and untied to the key, as the local path does, so it survives
-                // deleting the key.
+                // ConsumeNonces goes first, as in local signing. Apps write both rows in one
+                // transaction, and if a log still ends between them the reservation stays
+                // Open with spent nonces, which the check above refuses.
                 self.mutate(Mutation::Signing(super::SigningMutation::ConsumeNonces {
                     device_id,
                     stream_id: remote_session.nonce_state.stream_id,
@@ -549,6 +573,14 @@ impl FrostCoordinator {
                         .checked_add(remote_session.binonces.len() as u32)
                         .expect("no overflow"),
                 }));
+                self.mutate(Mutation::RemoteSigning(
+                    RemoteSigningMutation::UseRemoteSignSession {
+                        id,
+                        device_id,
+                        sign_session_id: session_id,
+                        active,
+                    },
+                ));
 
                 remote_session.nonce_state
             }

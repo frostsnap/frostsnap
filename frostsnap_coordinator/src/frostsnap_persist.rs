@@ -73,6 +73,10 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
         conn: &mut rusqlite::Connection,
         update: Self::Update,
     ) -> anyhow::Result<()> {
+        // One transaction per batch, so a crash or a failed write never keeps half of it.
+        // Remote signing relies on this to write `ConsumeNonces` and `UseRemoteSignSession`
+        // together.
+        let db_tx = conn.transaction()?;
         for coordinator::StagedMutation {
             mutation,
             tied_to_key,
@@ -82,7 +86,7 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
                 coordinator::Mutation::Keygen(coordinator::keys::KeyMutation::DeleteKey(
                     key_id,
                 )) => {
-                    conn.execute(
+                    db_tx.execute(
                         "DELETE FROM fs_coordinator_mutations WHERE tied_to_key=?1",
                         params![key_id],
                     )?;
@@ -90,19 +94,20 @@ impl Persist<rusqlite::Connection> for FrostCoordinator {
                 coordinator::Mutation::Restoration(RestorationMutation::DeleteRestoration {
                     restoration_id,
                 }) => {
-                    conn.execute(
+                    db_tx.execute(
                         "DELETE FROM fs_coordinator_mutations WHERE tied_to_restoration=?1",
                         params![restoration_id],
                     )?;
                 }
                 mutation => {
-                    conn.execute(
+                    db_tx.execute(
                         "INSERT INTO fs_coordinator_mutations (tied_to_key, tied_to_restoration, mutation, version) VALUES (?1, ?2, ?3, 0)",
                         params![tied_to_key, mutation.tied_to_restoration(), BincodeWrapper(mutation)],
                     )?;
                 }
             }
         }
+        db_tx.commit()?;
         Ok(())
     }
 }
@@ -250,13 +255,339 @@ impl Persist<rusqlite::Connection> for DeviceNames {
         conn: &mut rusqlite::Connection,
         update: Self::Update,
     ) -> anyhow::Result<()> {
+        // One transaction, so a failed write keeps none of the batch.
+        let db_tx = conn.transaction()?;
         for (id, name) in update {
-            conn.execute(
+            db_tx.execute(
                 "INSERT OR REPLACE INTO fs_devices (id, name) VALUES (?1, ?2)",
                 params![id, name],
             )?;
         }
 
+        db_tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persist::Persisted;
+    use frostsnap_core::coordinator::remote_signing::{RemoteSignSessionId, RemoteSignStatus};
+    use frostsnap_core::coordinator::signing::RemoteSignRandomness;
+    use frostsnap_core::coordinator::{signing::SigningMutation, Mutation};
+    use frostsnap_core::device::KeyPurpose;
+    use frostsnap_core::nonce_stream::{NonceStreamId, NonceStreamSegment};
+    use frostsnap_core::schnorr_fun::{
+        binonce::Nonce,
+        fun::{g, marker::*, Point, Scalar, G},
+    };
+    use frostsnap_core::test::{RunSingleCoordinator, TestEnv, TEST_ENCRYPTION_KEY};
+    use frostsnap_core::WireSignTask;
+    use rand::SeedableRng;
+
+    fn point(seed: u32) -> Point {
+        let scalar = Scalar::<Secret, NonZero>::from(core::num::NonZeroU32::new(seed).unwrap());
+        g!(scalar * G).normalize()
+    }
+
+    fn device(seed: u8) -> DeviceId {
+        DeviceId::new(point(u32::from(seed) * 3 + 1))
+    }
+
+    fn new_nonces(seed: u8) -> Mutation {
+        let seed32 = u32::from(seed) * 3;
+        Mutation::Signing(SigningMutation::NewNonces {
+            device_id: device(seed),
+            nonce_segment: NonceStreamSegment {
+                stream_id: NonceStreamId([seed; 16]),
+                nonces: [Nonce([point(seed32 + 2), point(seed32 + 3)])].into(),
+                index: 0,
+            },
+        })
+    }
+
+    fn mutation_rows(conn: &rusqlite::Connection) -> usize {
+        conn.query_row("SELECT COUNT(*) FROM fs_coordinator_mutations", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    /// Makes every insert fail, the way a full disk would.
+    const FAIL_INSERTS: &str =
+        "CREATE TRIGGER fail_inserts BEFORE INSERT ON fs_coordinator_mutations
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;";
+
+    #[test]
+    fn failed_write_rolls_back_and_a_later_flush_writes_none_of_it() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+        // Fail the second insert of a batch, so a write that kept half the batch would show.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_insert BEFORE INSERT ON fs_coordinator_mutations
+             WHEN (SELECT COUNT(*) FROM fs_coordinator_mutations) >= 1
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+
+        let result = coordinator.staged_mutate(&mut conn, |coordinator| {
+            coordinator.mutate(new_nonces(1));
+            coordinator.mutate(new_nonces(2));
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(mutation_rows(&conn), 0, "half a batch must never persist");
+        assert_eq!(
+            &*coordinator,
+            &FrostCoordinator::load(&mut conn, ()).unwrap()
+        );
+
+        // An unrelated flush later writes its own mutation and nothing of the failed batch.
+        conn.execute_batch("DROP TRIGGER fail_second_insert")
+            .unwrap();
+        coordinator
+            .staged_mutate(&mut conn, |coordinator| {
+                coordinator.mutate(new_nonces(3));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(mutation_rows(&conn), 1);
+        assert!(coordinator.nonces_available(device(1)).is_empty());
+        assert!(!coordinator.nonces_available(device(3)).is_empty());
+        assert_eq!(
+            &*coordinator,
+            &FrostCoordinator::load(&mut conn, ()).unwrap()
+        );
+    }
+
+    #[test]
+    fn failed_write_without_a_reload_refuses_later_mutations() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+        // With the table gone, both the write and the reload fail.
+        conn.execute_batch("ALTER TABLE fs_coordinator_mutations RENAME TO moved")
+            .unwrap();
+        let result = coordinator.staged_mutate(&mut conn, |coordinator| {
+            coordinator.mutate(new_nonces(1));
+            Ok(())
+        });
+        assert!(result.is_err());
+
+        conn.execute_batch("ALTER TABLE moved RENAME TO fs_coordinator_mutations")
+            .unwrap();
+        let refused = coordinator
+            .staged_mutate(&mut conn, |_| Ok(()))
+            .unwrap_err();
+        assert!(refused.to_string().contains("restart the app"), "{refused}");
+    }
+
+    #[test]
+    fn sign_request_retried_after_a_failed_write_persists_before_it_returns() {
+        let mut env = TestEnv::default();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(64);
+        let mut run = RunSingleCoordinator::start_after_keygen_and_nonces(
+            3,
+            2,
+            &mut env,
+            &mut rng,
+            2,
+            KeyPurpose::Test,
+        );
+        run.restart_coordinator();
+
+        // Give the database everything the run's coordinator logged, then load it from there.
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+        FrostCoordinator::new()
+            .persist_update(&mut conn, run.coordinator_log.iter().cloned().collect())
+            .unwrap();
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+
+        let devices: Vec<_> = run.devices.keys().copied().collect();
+        let access_structure_ref = coordinator
+            .iter_access_structures()
+            .next()
+            .unwrap()
+            .access_structure_ref();
+        let id = RemoteSignSessionId::new([0x64; 32]);
+        let offers = coordinator
+            .staged_mutate(&mut conn, |coordinator| {
+                Ok(devices[..2]
+                    .iter()
+                    .map(|&d| {
+                        coordinator
+                            .offer_to_sign(
+                                id,
+                                access_structure_ref,
+                                WireSignTask::Test {
+                                    message: "retry".into(),
+                                },
+                                d,
+                            )
+                            .unwrap()
+                            .participant_binonces
+                    })
+                    .collect::<Vec<_>>())
+            })
+            .unwrap();
+        let randomness = RemoteSignRandomness([0x65; 32]);
+        let sign = |coordinator: &mut FrostCoordinator| {
+            Ok(coordinator.sign_with_nonce_reservation(
+                id,
+                devices[0],
+                &offers,
+                &randomness,
+                TEST_ENCRYPTION_KEY,
+            )?)
+        };
+
+        conn.execute_batch(FAIL_INSERTS).unwrap();
+        assert!(coordinator.staged_mutate(&mut conn, sign).is_err());
+        // Memory is back at the committed state, so the reservation is open and unspent.
+        assert!(matches!(
+            coordinator
+                .get_remote_sign_session(id, devices[0])
+                .unwrap()
+                .status,
+            RemoteSignStatus::Open
+        ));
+        assert!(coordinator.can_sign_with_nonce_reservation(&offers, &randomness, id, devices[0]));
+
+        conn.execute_batch("DROP TRIGGER fail_inserts").unwrap();
+        coordinator.staged_mutate(&mut conn, sign).unwrap();
+        // The request only came back after the nonce use reached the database.
+        let committed = FrostCoordinator::load(&mut conn, ()).unwrap();
+        assert!(matches!(
+            committed
+                .get_remote_sign_session(id, devices[0])
+                .unwrap()
+                .status,
+            RemoteSignStatus::Used { .. }
+        ));
+        assert!(!committed.can_sign_with_nonce_reservation(
+            &[offers[0].clone(), offers[1].clone()],
+            &RemoteSignRandomness([0x66; 32]),
+            id,
+            devices[0]
+        ));
+    }
+
+    /// Approves each device's keygen but never finalizes the keygen.
+    #[derive(Default)]
+    struct HoldFinalize {
+        ready: Option<frostsnap_core::KeygenId>,
+    }
+
+    impl frostsnap_core::test::Env for HoldFinalize {
+        fn user_react_to_coordinator(
+            &mut self,
+            _run: &mut frostsnap_core::test::Run,
+            _coordinator_index: usize,
+            message: frostsnap_core::coordinator::CoordinatorToUserMessage,
+            _rng: &mut impl rand_core::RngCore,
+        ) {
+            use frostsnap_core::coordinator::{
+                CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage,
+            };
+            if let CoordinatorToUserMessage::KeyGen {
+                keygen_id,
+                inner:
+                    CoordinatorToUserKeyGenMessage::KeyGenAck {
+                        all_acks_received: true,
+                        ..
+                    },
+            } = message
+            {
+                self.ready = Some(keygen_id);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_write_ends_a_keygen_in_progress() {
+        use frostsnap_core::coordinator::BeginKeygen;
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(65);
+        let mut env = HoldFinalize::default();
+        let mut run = RunSingleCoordinator::generate(2, &mut rng);
+        let devices: Vec<_> = run.devices.keys().copied().collect();
+        let begin = run
+            .coordinator
+            .begin_keygen(
+                BeginKeygen::new(devices, 2, "wallet".into(), KeyPurpose::Test, &mut rng),
+                &mut rng,
+            )
+            .unwrap();
+        run.extend(begin);
+        run.run_until_finished(&mut env, &mut rng).unwrap();
+        let keygen_id = env.ready.expect("every device acked");
+        run.check_mutations();
+
+        // The database holds what the coordinator logged, and memory also holds the keygen.
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+        FrostCoordinator::new()
+            .persist_update(&mut conn, run.coordinator_log.iter().cloned().collect())
+            .unwrap();
+        let mut coordinator = Persisted::from_value(run.coordinator.clone());
+
+        conn.execute_batch(FAIL_INSERTS).unwrap();
+        let finalize = |coordinator: &mut FrostCoordinator| {
+            Ok(coordinator.finalize_keygen(
+                keygen_id,
+                TEST_ENCRYPTION_KEY,
+                &mut rand::rngs::StdRng::seed_from_u64(66),
+            )?)
+        };
+        assert!(coordinator.staged_mutate(&mut conn, finalize).is_err());
+        assert_eq!(coordinator.iter_keys().count(), 0);
+        assert_eq!(
+            &*coordinator,
+            &FrostCoordinator::load(&mut conn, ()).unwrap()
+        );
+
+        // The keygen is gone, so the user starts it again.
+        conn.execute_batch("DROP TRIGGER fail_inserts").unwrap();
+        assert!(coordinator.staged_mutate(&mut conn, finalize).is_err());
+        assert_eq!(coordinator.iter_keys().count(), 0);
+    }
+
+    #[test]
+    fn a_mutator_that_fails_after_staging_leaves_nothing_behind() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+        let failed = coordinator.staged_mutate(&mut conn, |coordinator| {
+            coordinator.mutate(new_nonces(1));
+            Err::<(), _>(anyhow::anyhow!("stopped part way"))
+        });
+        assert!(failed.is_err());
+        assert!(coordinator.nonces_available(device(1)).is_empty());
+
+        coordinator.staged_mutate(&mut conn, |_| Ok(())).unwrap();
+        assert_eq!(mutation_rows(&conn), 0);
+    }
+
+    #[test]
+    fn device_names_write_keeps_no_partial_batch() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut names = Persisted::<DeviceNames>::new(&mut conn, ()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second_name BEFORE INSERT ON fs_devices
+             WHEN (SELECT COUNT(*) FROM fs_devices) >= 1
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        let failed = names.staged_mutate(&mut conn, |names| {
+            names.insert(device(1), "one".into());
+            names.insert(device(2), "two".into());
+            Ok(())
+        });
+        assert!(failed.is_err());
+        let rows: usize = conn
+            .query_row("SELECT COUNT(*) FROM fs_devices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "half a batch must never persist");
+        assert_eq!(names.get(device(1)), None);
     }
 }

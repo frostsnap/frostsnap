@@ -616,13 +616,18 @@ impl super::FrostCoordinator {
 
         while core::mem::discriminant(&state.phase) != phase_tag && !state.buffered.is_empty() {
             phase_tag = core::mem::discriminant(&state.phase);
-            let buffered = core::mem::take(&mut state.buffered);
-            for msg in buffered {
+            let mut buffered = core::mem::take(&mut state.buffered).into_iter();
+            while let Some(msg) = buffered.next() {
                 let tag = core::mem::discriminant(&state.phase);
-                let extra =
-                    process_remote_keygen_msg(state, keygen_id, msg, self.keygen_fingerprint)?;
-                outgoing.extend(extra);
+                match process_remote_keygen_msg(state, keygen_id, msg, self.keygen_fingerprint) {
+                    Ok(extra) => outgoing.extend(extra),
+                    Err(e) => {
+                        state.buffered.extend(buffered);
+                        return Err(e);
+                    }
+                }
                 if core::mem::discriminant(&state.phase) != tag {
+                    state.buffered.extend(buffered);
                     break;
                 }
             }

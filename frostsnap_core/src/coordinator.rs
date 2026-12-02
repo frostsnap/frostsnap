@@ -457,10 +457,23 @@ impl FrostCoordinator {
                     .map(Mutation::Restoration);
             }
             RemoteSigning(inner) => {
-                return self
-                    .remote_signing
-                    .apply_mutation(inner)
-                    .map(Mutation::RemoteSigning);
+                // A log written before ConsumeNonces came first can hold a Use with no
+                // ConsumeNonces. Applying the Use spends the reservation's nonces too, so such a
+                // log can't hand them out again. In a newer log they're spent already, and this
+                // changes nothing.
+                let consume = match &inner {
+                    remote_signing::RemoteSigningMutation::UseRemoteSignSession {
+                        id,
+                        device_id,
+                        ..
+                    } => self.remote_signing.reservation_consumption(*id, *device_id),
+                    _ => None,
+                };
+                let applied = self.remote_signing.apply_mutation(inner)?;
+                if let Some(consume) = consume {
+                    self.apply_mutation(Mutation::Signing(consume));
+                }
+                return Some(Mutation::RemoteSigning(applied));
             }
         }
 
@@ -1641,6 +1654,11 @@ impl FrostCoordinator {
         &self.finished_signing_sessions
     }
 
+    /// Whether a keygen with this id is in progress.
+    pub fn has_pending_keygen(&self, keygen_id: KeygenId) -> bool {
+        self.pending_keygens.contains_key(&keygen_id)
+    }
+
     pub fn cancel_keygen(&mut self, keygen_id: KeygenId) {
         let _ = self.pending_keygens.remove(&keygen_id);
     }
@@ -1974,6 +1992,9 @@ pub enum StartSignError {
     /// The confirmed binonce set doesn't carry the binonces this device reserved, under its
     /// own share index, so the device's share could never verify.
     ReservationNotInSession,
+    /// The reservation is still open but its nonces were already spent, so handing them to
+    /// the device again could reuse a nonce.
+    ReservationNoncesSpent,
 }
 
 impl fmt::Display for StartSignError {
@@ -2021,6 +2042,10 @@ impl fmt::Display for StartSignError {
             StartSignError::ReservationNotInSession => write!(
                 f,
                 "the signing session doesn't include the nonces this device reserved"
+            ),
+            StartSignError::ReservationNoncesSpent => write!(
+                f,
+                "the nonces this device reserved were already spent"
             ),
         }
     }

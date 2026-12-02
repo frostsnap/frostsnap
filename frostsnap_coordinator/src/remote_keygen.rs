@@ -88,6 +88,10 @@ impl UiProtocol for RemoteKeyGen {
         self.abort("Remote keygen cancelled".into());
     }
 
+    fn abort_with(&mut self, reason: &str) {
+        self.abort(reason.into());
+    }
+
     fn is_complete(&self) -> Option<Completion> {
         if self.state.finished.is_some() {
             Some(Completion::Success)

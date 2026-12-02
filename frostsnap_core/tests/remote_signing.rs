@@ -856,3 +856,304 @@ fn group_sign_req_from_binonces_validates_inputs() {
         FromBinoncesError::DuplicateShareIndex(idx1)
     );
 }
+
+#[test]
+fn sign_with_nonce_reservation_stages_consume_nonces_before_use_session() {
+    use frostsnap_core::coordinator::{
+        remote_signing::RemoteSigningMutation, signing::SigningMutation, Mutation,
+    };
+
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([88u8; 32]);
+    let mut run = RunSingleCoordinator::start_after_keygen_and_nonces(
+        2,
+        2,
+        &mut env,
+        &mut rng,
+        2,
+        KeyPurpose::Test,
+    );
+
+    let devices: Vec<_> = run.devices.keys().copied().collect();
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let sign_task = WireSignTask::Test {
+        message: "mutation order".into(),
+    };
+    let id = RemoteSignSessionId::new([0x44; 32]);
+    let all_binonces: Vec<_> = devices
+        .iter()
+        .map(|&d| {
+            run.coordinator
+                .offer_to_sign(id, access_structure_ref, sign_task.clone(), d)
+                .unwrap()
+                .participant_binonces
+        })
+        .collect();
+    let before_len = run.coordinator.staged_mutations().len();
+
+    run.coordinator
+        .sign_with_nonce_reservation(
+            id,
+            devices[0],
+            &all_binonces,
+            &RemoteSignRandomness([0x55; 32]),
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+
+    let staged: Vec<_> = run
+        .coordinator
+        .staged_mutations()
+        .iter()
+        .skip(before_len)
+        .map(|m| m.mutation.clone())
+        .collect();
+    assert_eq!(staged.len(), 2);
+    assert!(
+        matches!(
+            staged[0],
+            Mutation::Signing(SigningMutation::ConsumeNonces { .. })
+        ),
+        "ConsumeNonces must be staged before UseRemoteSignSession; got {:?}",
+        staged[0]
+    );
+    assert!(
+        matches!(
+            staged[1],
+            Mutation::RemoteSigning(RemoteSigningMutation::UseRemoteSignSession { .. })
+        ),
+        "UseRemoteSignSession must be staged second; got {:?}",
+        staged[1]
+    );
+}
+
+/// Signs one reservation of a 2-of-3 key with devices 0 and 1, after persisting every mutation
+/// up to the offers. Returns the run, the offers and the reservation id.
+fn offered_two_of_three(
+    seed: u8,
+) -> (
+    RunSingleCoordinator,
+    Vec<frostsnap_core::coordinator::signing::ParticipantBinonces>,
+    RemoteSignSessionId,
+) {
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([seed; 32]);
+    let mut run = RunSingleCoordinator::start_after_keygen_and_nonces(
+        3,
+        2,
+        &mut env,
+        &mut rng,
+        2,
+        KeyPurpose::Test,
+    );
+    let devices: Vec<_> = run.devices.keys().copied().collect();
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let sign_task = WireSignTask::Test {
+        message: "persistence".into(),
+    };
+    let id = RemoteSignSessionId::new([seed; 32]);
+    let offers = devices
+        .iter()
+        .map(|&d| {
+            run.coordinator
+                .offer_to_sign(id, access_structure_ref, sign_task.clone(), d)
+                .unwrap()
+                .participant_binonces
+        })
+        .collect();
+    run.restart_coordinator();
+    (run, offers, id)
+}
+
+#[test]
+fn a_log_cut_after_consume_nonces_never_hands_the_nonces_out_again() {
+    use frostsnap_core::coordinator::{signing::SigningMutation, Mutation};
+
+    let (mut run, offers, id) = offered_two_of_three(61);
+    let dev0 = *run.devices.keys().next().unwrap();
+    let subset_a = vec![offers[0].clone(), offers[1].clone()];
+    run.coordinator
+        .sign_with_nonce_reservation(
+            id,
+            dev0,
+            &subset_a,
+            &RemoteSignRandomness([0x61; 32]),
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+
+    // Only ConsumeNonces reaches the log before the app dies.
+    let consume = run.coordinator.take_staged_mutations().pop_front().unwrap();
+    assert!(matches!(
+        consume.mutation,
+        Mutation::Signing(SigningMutation::ConsumeNonces { .. })
+    ));
+    run.coordinator_log.push(consume);
+    let mut replayed = run.start_coordinator.clone();
+    for logged in &run.coordinator_log {
+        replayed.apply_mutation(logged.mutation.clone());
+    }
+    run.coordinator = replayed;
+    assert!(matches!(
+        run.coordinator
+            .get_remote_sign_session(id, dev0)
+            .unwrap()
+            .status,
+        RemoteSignStatus::Open
+    ));
+
+    // A different subset would build a new session over the same nonces.
+    let subset_b = vec![offers[0].clone(), offers[2].clone()];
+    let randomness_b = RemoteSignRandomness([0x62; 32]);
+    assert!(!run
+        .coordinator
+        .can_sign_with_nonce_reservation(&subset_b, &randomness_b, id, dev0));
+    assert!(matches!(
+        run.coordinator.sign_with_nonce_reservation(
+            id,
+            dev0,
+            &subset_b,
+            &randomness_b,
+            TEST_ENCRYPTION_KEY,
+        ),
+        Err(StartSignError::ReservationNoncesSpent)
+    ));
+}
+
+/// A log written before `ConsumeNonces` came first can hold a Use without its
+/// `ConsumeNonces`. Replaying it must still spend the nonces, or cancelling the session would
+/// offer them again.
+#[test]
+fn a_legacy_log_with_use_and_no_consume_never_offers_the_nonces_again() {
+    use frostsnap_core::coordinator::{remote_signing::RemoteSigningMutation, Mutation};
+
+    let (mut run, offers, id) = offered_two_of_three(63);
+    let dev0 = *run.devices.keys().next().unwrap();
+    let subset = vec![offers[0].clone(), offers[1].clone()];
+    run.coordinator
+        .sign_with_nonce_reservation(
+            id,
+            dev0,
+            &subset,
+            &RemoteSignRandomness([0x63; 32]),
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+
+    // The old app logged only the Use.
+    let use_session = run
+        .coordinator
+        .take_staged_mutations()
+        .into_iter()
+        .find(|staged| {
+            matches!(
+                staged.mutation,
+                Mutation::RemoteSigning(RemoteSigningMutation::UseRemoteSignSession { .. })
+            )
+        })
+        .unwrap();
+    run.coordinator_log.push(use_session);
+    let mut replayed = run.start_coordinator.clone();
+    for logged in &run.coordinator_log {
+        replayed.apply_mutation(logged.mutation.clone());
+    }
+    run.coordinator = replayed;
+    assert!(matches!(
+        run.coordinator
+            .get_remote_sign_session(id, dev0)
+            .unwrap()
+            .status,
+        RemoteSignStatus::Used { .. }
+    ));
+
+    // Cancelling frees the stream, and a new offer must not carry the exposed nonces.
+    run.coordinator.cancel_remote_sign_session(id);
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let again = run
+        .coordinator
+        .offer_to_sign(
+            RemoteSignSessionId::new([0x64; 32]),
+            access_structure_ref,
+            WireSignTask::Test {
+                message: "after a legacy log".into(),
+            },
+            dev0,
+        )
+        .unwrap()
+        .participant_binonces;
+    assert_ne!(again.binonces, offers[0].binonces);
+}
+
+#[test]
+fn a_retry_after_a_failed_write_stages_the_nonce_use_again() {
+    use frostsnap_core::coordinator::{
+        remote_signing::RemoteSigningMutation, signing::SigningMutation, Mutation,
+    };
+
+    let (mut run, offers, id) = offered_two_of_three(63);
+    let dev0 = *run.devices.keys().next().unwrap();
+    let subset = vec![offers[0].clone(), offers[1].clone()];
+    let randomness = RemoteSignRandomness([0x63; 32]);
+    let first = run
+        .coordinator
+        .sign_with_nonce_reservation(id, dev0, &subset, &randomness, TEST_ENCRYPTION_KEY)
+        .unwrap();
+
+    // The write fails, so the app drops the batch and goes back to what its log holds.
+    run.coordinator.take_staged_mutations();
+    let mut committed = run.start_coordinator.clone();
+    for logged in &run.coordinator_log {
+        committed.apply_mutation(logged.mutation.clone());
+    }
+    run.coordinator = committed;
+    assert!(matches!(
+        run.coordinator
+            .get_remote_sign_session(id, dev0)
+            .unwrap()
+            .status,
+        RemoteSignStatus::Open
+    ));
+
+    let retry = run
+        .coordinator
+        .sign_with_nonce_reservation(id, dev0, &subset, &randomness, TEST_ENCRYPTION_KEY)
+        .unwrap();
+    assert_eq!(retry, first);
+    let staged: Vec<_> = run
+        .coordinator
+        .staged_mutations()
+        .iter()
+        .map(|m| m.mutation.clone())
+        .collect();
+    assert!(matches!(
+        staged.as_slice(),
+        [
+            Mutation::Signing(SigningMutation::ConsumeNonces { .. }),
+            Mutation::RemoteSigning(RemoteSigningMutation::UseRemoteSignSession { .. }),
+        ]
+    ));
+
+    run.restart_coordinator();
+    assert!(matches!(
+        run.coordinator
+            .get_remote_sign_session(id, dev0)
+            .unwrap()
+            .status,
+        RemoteSignStatus::Used { .. }
+    ));
+}

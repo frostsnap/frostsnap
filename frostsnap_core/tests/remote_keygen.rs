@@ -682,3 +682,106 @@ fn certification_from_invalid_device_id_returns_error() {
         "certification with invalid DeviceId must return Err instead of panicking"
     );
 }
+
+#[test]
+fn buffered_acks_behind_phase_completing_certifications_are_preserved() {
+    use frostsnap_core::test::TEST_ENCRYPTION_KEY;
+
+    // Run 1: deterministic reference execution that records every RemoteKeygen broadcast.
+    let mut rng1 = ChaCha20Rng::seed_from_u64(200);
+    let mut run1 = Run::generate_remote(&[1, 1], &mut rng1);
+    let begin1 = BeginKeygen::new(
+        run1.all_device_ids(),
+        2,
+        "buffer tail".into(),
+        KeyPurpose::Test,
+        &mut rng1,
+    );
+    let keygen_id = begin1.keygen_id;
+    run1.start_remote_keygen(begin1, &mut rng1);
+
+    let mut all_broadcasts: Vec<RemoteKeygenMessage> = Vec::new();
+    run1.run_until(&mut DefaultEnv, &mut rng1, |run| {
+        for msg in &run.message_queue {
+            if let Send::Broadcast {
+                from,
+                payload: BroadcastPayload::RemoteKeygen(payload),
+                ..
+            } = msg
+            {
+                let rk = RemoteKeygenMessage {
+                    from: *from,
+                    payload: payload.clone(),
+                };
+                if !all_broadcasts.contains(&rk) {
+                    all_broadcasts.push(rk);
+                }
+            }
+        }
+        false
+    })
+    .unwrap();
+
+    let mut inputs_for_0 = Vec::new();
+    let mut certs_for_0 = Vec::new();
+    let mut acks_for_0 = Vec::new();
+    let coord0_id = run1.coordinator_ids()[0];
+    for msg in all_broadcasts {
+        if msg.from == coord0_id {
+            continue; // coord 0 already added its own input & cert
+        }
+        match msg.payload {
+            RemoteKeygenPayload::Input(_) => inputs_for_0.push(msg),
+            RemoteKeygenPayload::Certification(_) => certs_for_0.push(msg),
+            RemoteKeygenPayload::Ack(_) => acks_for_0.push(msg),
+        }
+    }
+    assert!(!inputs_for_0.is_empty());
+    assert!(!certs_for_0.is_empty());
+    assert_eq!(acks_for_0.len(), 2);
+
+    // Run 2: same deterministic seed. Start keygen on coord 0 directly; leave it in
+    // WaitingForInputs while buffering ALL Certifications followed by ALL Acks, then
+    // inject the Inputs. The last Certification flips WaitingForCertificates -> WaitingForAcks;
+    // the buffered Acks behind it must not be dropped.
+    let mut rng2 = ChaCha20Rng::seed_from_u64(200);
+    let mut run2 = Run::generate_remote(&[1, 1], &mut rng2);
+    let begin2 = BeginKeygen::new(
+        run2.all_device_ids(),
+        2,
+        "buffer tail".into(),
+        KeyPurpose::Test,
+        &mut rng2,
+    );
+    let coord_ids = run2.coordinator_ids();
+    let local_devs = run2.participants[0].devices.keys().copied().collect();
+    let kp0 = run2.participants[0].keypair;
+    run2.participants[0]
+        .coordinator
+        .begin_remote_keygen(begin2, &coord_ids, &local_devs, kp0, &mut rng2)
+        .unwrap();
+
+    for cert in certs_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, cert)
+            .unwrap();
+    }
+    for ack in acks_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, ack)
+            .unwrap();
+    }
+    for input in inputs_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, input)
+            .unwrap();
+    }
+
+    run2.participants[0]
+        .coordinator
+        .finalize_remote_keygen(keygen_id, TEST_ENCRYPTION_KEY, &mut rng2)
+        .expect("buffered Acks behind phase-completing Certifications must reach NeedsFinalize");
+}

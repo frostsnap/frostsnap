@@ -39,7 +39,7 @@ impl FromStr for ElectrumEnabled {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Settings {
     pub electrum_servers: BTreeMap<bitcoin::Network, String>,
     pub backup_electrum_servers: BTreeMap<bitcoin::Network, String>,
@@ -280,11 +280,13 @@ impl Persist<rusqlite::Connection> for Settings {
         conn: &mut rusqlite::Connection,
         update: Self::Update,
     ) -> anyhow::Result<()> {
+        // One transaction, so a failed write keeps none of the batch.
+        let tx = conn.transaction()?;
         for mutation in update {
             match mutation {
                 Mutation::SetDeveloperMode { value } => {
                     event!(Level::DEBUG, value = value, "changed developer mode");
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params!["developer_mode", value.to_string()],
                     )?;
@@ -296,7 +298,7 @@ impl Persist<rusqlite::Connection> for Settings {
                         url,
                         "set electrum server for network"
                     );
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params![format!("electrum_server_{}", network), url.to_string()],
                     )?;
@@ -308,14 +310,14 @@ impl Persist<rusqlite::Connection> for Settings {
                         url,
                         "set backup electrum server for network"
                     );
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params![format!("backup_electrum_server_{}", network), url.to_string()],
                     )?;
                 }
                 Mutation::SetHideBalance { value } => {
                     event!(Level::DEBUG, value = value, "changed hide balance");
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params!["hide_balance", value.to_string()],
                     )?;
@@ -327,7 +329,7 @@ impl Persist<rusqlite::Connection> for Settings {
                         enabled = enabled.to_string(),
                         "set electrum enabled for network"
                     );
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
                         params![format!("electrum_enabled_{}", network), enabled.to_string()],
                     )?;
@@ -335,6 +337,44 @@ impl Persist<rusqlite::Connection> for Settings {
             }
         }
 
+        tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persist::Persisted;
+
+    #[test]
+    fn failed_mutate2_leaves_the_value_unchanged() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+
+        // A mutator that fails after changing the value changes nothing.
+        let failed = settings.mutate2(&mut conn, |settings, update| {
+            settings.set_developer_mode(true, update);
+            Err::<(), _>(anyhow::anyhow!("stopped"))
+        });
+        assert!(failed.is_err());
+        assert!(!settings.developer_mode);
+
+        // A batch whose second write fails keeps neither write, in memory or on disk.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_developer_mode BEFORE INSERT ON fs_app_global_settings
+             WHEN NEW.key = 'developer_mode'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        let failed = settings.mutate2(&mut conn, |settings, update| {
+            settings.set_hide_balance(true, update);
+            settings.set_developer_mode(true, update);
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert!(!settings.developer_mode && !settings.hide_balance);
+        let saved = Settings::load(&mut conn, ()).unwrap();
+        assert!(!saved.developer_mode && !saved.hide_balance);
     }
 }

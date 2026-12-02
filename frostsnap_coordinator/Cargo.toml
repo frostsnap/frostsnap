@@ -41,3 +41,4 @@ genuine-check = []
 
 [dev-dependencies]
 tempfile = "3.8"
+frostsnap_core = { workspace = true, features = ["coordinator", "rusqlite", "test-util"] }

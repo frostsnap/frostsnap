@@ -126,6 +126,13 @@ impl SigningDispatcher {
 }
 
 impl UiProtocol for SigningDispatcher {
+    fn abort_with(&mut self, reason: &str) {
+        self.outbox_to_devices.clear();
+        if self.abort(reason) {
+            self.emit_state();
+        }
+    }
+
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
         if let CoordinatorToUserMessage::Signing(message) = message {
             match message {
