@@ -13,6 +13,7 @@ import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/logs.dart';
+import 'package:frostsnap/nostr_chat/channel_setup.dart';
 import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/nostr_chat/profile_settings_page.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -192,11 +193,15 @@ class SettingsPage extends StatelessWidget {
                                 title: title,
                                 value: snap.data ?? false,
                                 onChanged: (value) async {
-                                  await nostr.nostrSettings
-                                      .setCoordinationUiEnabled(
-                                        accessStructureRef: asRef,
-                                        enabled: value,
-                                      );
+                                  if (value) {
+                                    await enableSharedWallet(context, frostKey);
+                                  } else {
+                                    await nostr.nostrSettings
+                                        .setCoordinationUiEnabled(
+                                          accessStructureRef: asRef,
+                                          enabled: false,
+                                        );
+                                  }
                                 },
                               ),
                             );

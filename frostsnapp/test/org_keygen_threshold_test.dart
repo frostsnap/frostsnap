@@ -66,9 +66,15 @@ class _CapturingLobbyHandle implements RemoteLobbyHandle {
   final PublicKey _myPubkey;
   int? startedThreshold;
   List<SelectedCoordinator>? startedSelected;
+  bool closed = false;
 
   @override
   PublicKey myPubkey() => _myPubkey;
+
+  @override
+  void close() {
+    closed = true;
+  }
 
   @override
   Future<void> startKeygen({
@@ -172,6 +178,63 @@ void main() {
 
       await streamCtrl.close();
       ctrl.dispose();
+      expect(handle.closed, isTrue);
+    },
+  );
+
+  test(
+    'bounces from review to lobby with notice when participant leaves below threshold',
+    () async {
+      final host = _pk(1);
+      final peerA = _pk(2);
+      final peerB = _pk(3);
+      final handle = _CapturingLobbyHandle(host);
+      final streamCtrl = StreamController<LobbySnapshot>();
+      final ctrl = LobbyAndKeygenController(
+        handle: handle,
+        isHost: true,
+        walletName: 'Treasury',
+        deviceSetup: DeviceSetupController(
+          protocol: const _FakeDeviceSetupProtocol(),
+        ),
+        stateStream: streamCtrl.stream,
+      );
+
+      ctrl.applyLobbySnapshot(
+        _snapshot({
+          host: _ready(1, [_dev(1, 'Host')]),
+          peerA: _ready(2, [_dev(2, 'Alice')]),
+          peerB: _ready(3, [_dev(3, 'Bob')]),
+        }),
+      );
+      ctrl.goToReview();
+      expect(ctrl.step, LobbyAndKeygenStep.review);
+      ctrl.setPendingThreshold(3);
+      expect(ctrl.displayThreshold, 3);
+
+      // Bob leaves while host is on the Review step -> must bounce back to
+      // Lobby with an explicit notice instead of silently downgrading 3-of-3.
+      ctrl.applyLobbySnapshot(
+        _snapshot({
+          host: _ready(1, [_dev(1, 'Host')]),
+          peerA: _ready(2, [_dev(2, 'Alice')]),
+        }),
+      );
+      expect(ctrl.step, LobbyAndKeygenStep.lobby);
+      expect(ctrl.displayThreshold, 2);
+      expect(
+        ctrl.thresholdNotice,
+        contains('review the updated signing threshold'),
+      );
+
+      // Returning to Review clears the notice.
+      ctrl.goToReview();
+      expect(ctrl.step, LobbyAndKeygenStep.review);
+      expect(ctrl.thresholdNotice, isNull);
+
+      await streamCtrl.close();
+      ctrl.dispose();
+      expect(handle.closed, isTrue);
     },
   );
 }

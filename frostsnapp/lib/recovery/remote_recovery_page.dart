@@ -155,6 +155,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   @override
   void dispose() {
     _sub?.cancel();
+    _handle?.close();
     super.dispose();
   }
 
@@ -203,9 +204,15 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
         identity: identity,
         result: result,
       );
-      if (!mounted) return;
+      if (!mounted) {
+        handle.close();
+        return;
+      }
       final encryptionKey = await SecureKeyProvider.getEncryptionKey();
-      if (!mounted) return;
+      if (!mounted) {
+        handle.close();
+        return;
+      }
       setState(() => _attachHandle(handle, encryptionKey, isLeader: true));
     } catch (e) {
       if (!mounted) return;
@@ -217,7 +224,13 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
 
   Future<void> _watchFinished(RemoteRecoveryLobbyHandle handle) async {
     try {
-      await handle.awaitFinished();
+      final outcome = await handle.awaitFinished();
+      switch (outcome) {
+        case RecoveryAwaitOutcome_Finished():
+        case RecoveryAwaitOutcome_Cancelled():
+        case RecoveryAwaitOutcome_Closed():
+          return;
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {

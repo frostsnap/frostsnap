@@ -61,25 +61,31 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
 
   static const margin = EdgeInsets.only(left: 16.0, right: 16.0, bottom: 16.0);
 
-  bool get _iHaveSigned {
-    final myHex = widget.myPubkey.toHex();
-    return widget.signingState.partials.containsKey(myHex);
+  List<int> get _myOfferedShareIndices {
+    final myOffer = widget.signingState.offers[pubkeyHex(widget.myPubkey)];
+    if (myOffer == null) return const [];
+    return safeOfferShareIndices(myOffer.binonces);
   }
 
+  bool get _iHaveSigned =>
+      widget.signingState.areAllSharesSigned(_myOfferedShareIndices);
+
   bool get _iHaveOffered {
-    final myHex = widget.myPubkey.toHex();
+    final myHex = pubkeyHex(widget.myPubkey);
     return widget.signingState.offers.containsKey(myHex);
   }
 
+  bool get _myOfferIsSelected =>
+      widget.signingState.isParticipantOfferSelected(widget.myPubkey);
+
   List<DeviceId> get _myDevices {
-    final myHex = widget.myPubkey.toHex();
-    final myOffer = widget.signingState.offers[myHex];
-    if (myOffer == null) return [];
+    final indices = _myOfferedShareIndices;
+    if (indices.isEmpty) return [];
     final accessStruct = coord.getAccessStructure(
       asRef: widget.accessStructureRef,
     );
     if (accessStruct == null) return [];
-    return offerShareIndices(binonces: myOffer.binonces)
+    return indices
         .map((idx) {
           for (final deviceId in accessStruct.devices()) {
             if (accessStruct.getDeviceShortShareIndex(deviceId: deviceId) ==
@@ -113,7 +119,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   }
 
   Future<void> _reconcileUnbroadcastShares() async {
-    if (!mounted || _iHaveSigned || _reconciling) return;
+    if (!mounted || _iHaveSigned || _reconciling || !_myOfferIsSelected) return;
 
     final offerSubset = widget.signingState.sealedOfferSubset;
     if (offerSubset == null) return;
@@ -128,6 +134,11 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
     try {
       for (final entry in completed) {
         if (!mounted || _iHaveSigned) break;
+        final shareIndex = safePartialShareIndex(entry.$2);
+        if (shareIndex != null &&
+            widget.signingState.partials.containsKey(shareIndex)) {
+          continue;
+        }
         try {
           await widget.handle.sendSignPartial(
             requestId: widget.signingState.request.eventId,
@@ -144,7 +155,12 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   }
 
   void _ensureDialogController() {
-    if (!mounted || _iHaveSigned || actionDialogController != null) return;
+    if (!mounted ||
+        !_myOfferIsSelected ||
+        _iHaveSigned ||
+        actionDialogController != null) {
+      return;
+    }
     final devices = _myDevices;
     if (devices.isEmpty) return;
 
@@ -171,7 +187,11 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   }
 
   Future<void> _tryStartSigningSession() async {
-    if (!_iHaveOffered || _iHaveSigned || _driver != null || _startingSession) {
+    if (!_iHaveOffered ||
+        !_myOfferIsSelected ||
+        _iHaveSigned ||
+        _driver != null ||
+        _startingSession) {
       return;
     }
 
@@ -272,9 +292,9 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
 
   Widget _buildSignersSection(BuildContext context, ThemeData theme) {
     final state = widget.signingState;
-    final totalSigned = state.partials.length;
+    final totalSigned = state.signedShareCount;
     final threshold = widget.threshold;
-    final myHex = widget.myPubkey.toHex();
+    final myHex = pubkeyHex(widget.myPubkey);
     final myOffer = state.offers[myHex];
     final otherOffers = state.offers.entries
         .where((e) => e.key != myHex)
@@ -323,26 +343,28 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
             alignment: WrapAlignment.center,
             children: [
               if (myOffer != null)
-                _SignerChip(
-                  profile: widget.getProfile(myOffer.author),
-                  pubkey: myOffer.author,
-                  name: 'You',
-                  keyLabel: offerShareIndices(
-                    binonces: myOffer.binonces,
-                  ).map((i) => '#$i').join(', '),
-                  signed: state.partials.containsKey(myHex),
+                Builder(
+                  builder: (_) {
+                    final indices = safeOfferShareIndices(myOffer.binonces);
+                    return _SignerChip(
+                      profile: widget.getProfile(myOffer.author),
+                      pubkey: myOffer.author,
+                      name: 'You',
+                      keyLabel: indices.map((i) => '#$i').join(', '),
+                      signed: state.areAllSharesSigned(indices),
+                    );
+                  },
                 ),
               ...otherOffers.map((entry) {
                 final offer = entry.value;
-                final hasSigned = state.partials.containsKey(entry.key);
+                final indices = safeOfferShareIndices(offer.binonces);
+                final hasSigned = state.areAllSharesSigned(indices);
                 final profile = widget.getProfile(offer.author);
                 return _SignerChip(
                   profile: profile,
                   pubkey: offer.author,
                   name: getDisplayName(profile, offer.author),
-                  keyLabel: offerShareIndices(
-                    binonces: offer.binonces,
-                  ).map((i) => '#$i').join(', '),
+                  keyLabel: indices.map((i) => '#$i').join(', '),
                   signed: hasSigned,
                 );
               }),
@@ -354,6 +376,21 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   }
 
   List<Widget> _buildDeviceContent(BuildContext context, ThemeData theme) {
+    if (widget.signingState.sealedData != null && !_myOfferIsSelected) {
+      return [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: Text(
+            'Other co-signers were selected for this round — your devices are not needed.',
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            textAlign: TextAlign.center,
+          ),
+        ),
+      ];
+    }
+
     final devices = _myDevices;
     if (devices.isEmpty) return [];
 
@@ -399,9 +436,12 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
             ? '#$shareIndex $deviceName'
             : deviceName;
         final isConnected = connectedDevices.contains(deviceId);
+        final deviceConfirmedOnGroup =
+            shareIndex != null &&
+            widget.signingState.partials.containsKey(shareIndex);
         final deviceCoreSigned = coreSigned(deviceId);
         final Widget trailing;
-        if (confirmedOnGroup) {
+        if (deviceConfirmedOnGroup) {
           trailing = const AnimatedCheckCircle();
         } else if (deviceCoreSigned) {
           trailing = Row(

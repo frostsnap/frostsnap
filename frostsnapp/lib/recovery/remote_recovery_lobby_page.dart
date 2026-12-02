@@ -435,6 +435,18 @@ class _KeyShareList extends StatelessWidget {
   }
 }
 
+/// Short human-comparable wallet check code (`XXXX-XXXX`) derived from the
+/// recovered `AccessStructureId` for out-of-band verification with co-signers.
+String recoveryCheckCode(AccessStructureId id) {
+  final bytes = id.field0;
+  final buf = StringBuffer();
+  for (var i = 0; i < 4 && i < bytes.length; i++) {
+    if (i == 2) buf.write('-');
+    buf.write(bytes[i].toRadixString(16).padLeft(2, '0').toUpperCase());
+  }
+  return buf.toString();
+}
+
 class _ShareProgress extends StatelessWidget {
   final RecoveryLobbyState state;
   const _ShareProgress({required this.state});
@@ -445,6 +457,9 @@ class _ShareProgress extends StatelessWidget {
     final total = state.shares.length;
     final threshold = state.metadata.thresholdHint;
     final recovered = state.currentRecovery != null;
+    final checkAsId =
+        state.finished?.accessStructureRef.accessStructureId ??
+        state.currentRecovery?.accessStructureRef.accessStructureId;
     return Card.filled(
       margin: EdgeInsets.zero,
       color: recovered
@@ -452,32 +467,73 @@ class _ShareProgress extends StatelessWidget {
           : theme.colorScheme.surfaceContainerHighest,
       child: Padding(
         padding: const EdgeInsets.all(16),
-        child: Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(
-              recovered ? Icons.check_circle : Icons.hourglass_top,
-              color: recovered
-                  ? theme.colorScheme.primary
-                  : theme.colorScheme.onSurfaceVariant,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    recovered ? 'Recovery available' : 'Waiting for key shares',
-                    style: theme.textTheme.titleMedium,
+            Row(
+              children: [
+                Icon(
+                  recovered ? Icons.check_circle : Icons.hourglass_top,
+                  color: recovered
+                      ? theme.colorScheme.primary
+                      : theme.colorScheme.onSurfaceVariant,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        recovered
+                            ? 'Recovery available'
+                            : 'Waiting for key shares',
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      Text(
+                        threshold == null
+                            ? '$total key shares posted'
+                            : '$total of $threshold key shares posted',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ],
                   ),
-                  Text(
-                    threshold == null
-                        ? '$total key shares posted'
-                        : '$total of $threshold key shares posted',
-                    style: theme.textTheme.bodySmall,
+                ),
+              ],
+            ),
+            if (checkAsId != null) ...[
+              const SizedBox(height: 12),
+              const Divider(height: 1),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Icon(
+                    Icons.verified_user_outlined,
+                    size: 16,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Wallet check code: ${recoveryCheckCode(checkAsId)}',
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontFamily: 'monospace',
+                          ),
+                        ),
+                        Text(
+                          'Compare this code with co-signers before trusting the recovered wallet.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ],
               ),
-            ),
+            ],
           ],
         ),
       ),

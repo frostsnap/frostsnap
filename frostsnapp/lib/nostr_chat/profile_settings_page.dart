@@ -369,20 +369,67 @@ class _NetworkTransportSectionState extends State<_NetworkTransportSection> {
   }
 
   Future<void> _resetDefaults() async {
-    _relaysController.clear();
-    _proxyController.clear();
-    await _saveTransport();
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final nostr = NostrContext.of(context);
+      _relaysController.clear();
+      _proxyController.clear();
+      await nostr.nostrSettings.resetNetworkSettings();
+      await nostr.reconnectClient();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Network settings reset to defaults')),
+      );
+      widget.onChanged();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final defaults = defaultRelayUrls();
+    final configError = NostrContext.of(context).nostrSettings.configError();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Text('Relays & Proxy', style: theme.textTheme.titleMedium),
         const SizedBox(height: 6),
+        if (configError != null) ...[
+          Card.filled(
+            color: theme.colorScheme.errorContainer,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.gpp_maybe_outlined,
+                    color: theme.colorScheme.onErrorContainer,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      configError,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         Text(
           'Leave relay URLs empty to use default relays (${defaults.join(", ")}). '
           'Enter one wss:// or .onion ws:// URL per line to use private relays.',

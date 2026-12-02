@@ -366,6 +366,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
   NostrClient? _client;
   ChannelHandle? _handle;
   ConnectionState _connectionState = const ConnectionState.connecting();
+  String? _connectError;
+  int _connectGeneration = 0;
+  int? _receiveFloorIndex;
   ReplyTarget? _replyingTo;
   ({AccessStructureRef asRef, String testMessage, List<DeviceId> devices})?
   _pendingSignRequest;
@@ -405,10 +408,48 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     final nostr = NostrContext.of(context);
     if (_nostrContext == null) {
       _nostrContext = nostr;
+      _nostrContext!.transportGeneration.addListener(_onTransportChanged);
       _memberPubkeys = nostr.hasIdentity ? [nostr.myPubkey] : [];
-      _connect();
+      _initReceiveFloor();
+      unawaited(_connect());
       _subscribeTxStream();
     }
+  }
+
+  void _initReceiveFloor() {
+    if (_receiveFloorIndex != null) return;
+    final walletCtx = WalletContext.of(context);
+    if (walletCtx == null) return;
+    _receiveFloorIndex = walletCtx.superWallet
+        .nextAddress(masterAppkey: walletCtx.masterAppkey)
+        .index;
+  }
+
+  void _advanceReceiveFloor(int candidateFloor) {
+    final current = _receiveFloorIndex;
+    if (current == null || candidateFloor > current) {
+      _receiveFloorIndex = candidateFloor;
+    }
+  }
+
+  void _onTransportChanged() {
+    if (!mounted) return;
+    unawaited(_reconnectChannel());
+  }
+
+  Future<void> _reconnectChannel() async {
+    _subscription?.cancel();
+    _subscription = null;
+    _handle?.close();
+    _handle = null;
+    _client = null;
+    if (!mounted) return;
+    setState(() {
+      _connectError = null;
+      _connectionState = const ConnectionState.connecting();
+    });
+    widget.chrome?.updateConnectionState(_connectionState);
+    await _connect();
   }
 
   void _subscribeTxStream() {
@@ -432,6 +473,12 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     final handle = _handle;
     if (handle == null) return;
     for (final tx in state.txs) {
+      for (final out in tx.recipients()) {
+        final idx = out.derivationIndex;
+        if (out.isMine && idx != null) {
+          _advanceReceiveFloor(idx + 1);
+        }
+      }
       // Local-only pump. Runner folds correlations against the
       // chat-side maps it maintains and emits TxObservation events
       // that drive timeline insertion.
@@ -462,20 +509,45 @@ class _ChatPageBodyState extends State<ChatPageBody> {
   }
 
   Future<void> _connect() async {
+    final gen = ++_connectGeneration;
     final nostr = _nostrContext!;
-    final identity = await nostr.ensureIdentity(context);
-    if (identity == null || !mounted) return;
-    if (!_memberPubkeys.contains(_myPubkey)) {
-      setState(() => _memberPubkeys = [..._memberPubkeys, _myPubkey]);
+    if (mounted) {
+      setState(() => _connectError = null);
     }
-    _client = await nostr.nostrClient;
-    _handle = await _client!.connectToChannel(
-      identity: identity,
-      params: widget.channelParams,
-    );
-    final stream = _handle!.events().watch();
-    _subscription = stream.listen(_handleEvent);
-    await _handle!.start();
+    try {
+      final identity = await nostr.ensureIdentity(context);
+      if (identity == null || !mounted || gen != _connectGeneration) return;
+      if (!_memberPubkeys.contains(_myPubkey)) {
+        setState(() => _memberPubkeys = [..._memberPubkeys, _myPubkey]);
+      }
+      final client = await nostr.nostrClient;
+      if (!mounted || gen != _connectGeneration) return;
+      final handle = await client.connectToChannel(
+        identity: identity,
+        params: widget.channelParams,
+      );
+      if (!mounted || gen != _connectGeneration) {
+        handle.close();
+        return;
+      }
+      _client = client;
+      _handle = handle;
+      final stream = handle.events().watch();
+      _subscription = stream.listen(_handleEvent);
+      await handle.start();
+      if (!mounted || gen != _connectGeneration) {
+        handle.close();
+        return;
+      }
+    } catch (e) {
+      debugPrint('Chat channel connect failed: $e');
+      if (!mounted || gen != _connectGeneration) return;
+      setState(() {
+        _connectError = '$e';
+        _connectionState = ConnectionState.disconnected(reason: '$e');
+      });
+      widget.chrome?.updateConnectionState(_connectionState);
+    }
   }
 
   NostrProfile? _getProfile(PublicKey pubkey) {
@@ -509,9 +581,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
   DeviceId? _getMyDevice(SigningRequestState? state) {
     if (state == null) return null;
-    final myOffer = state.offers[_myPubkey.toHex()];
+    final myOffer = state.offers[pubkeyHex(_myPubkey)];
     if (myOffer == null) return null;
-    for (final idx in offerShareIndices(binonces: myOffer.binonces)) {
+    for (final idx in safeOfferShareIndices(myOffer.binonces)) {
       final device = _deviceForShareIndex(widget.accessStructureRef, idx);
       if (device != null) return device;
     }
@@ -652,7 +724,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
         );
         _receiveCardById[messageId] = card;
         _insertTimelineItem(TimelineReceiveAddress(card));
-        if (!isMe && card.status == MessageStatus.sent) {
+        if (isMe) {
+          _advanceReceiveFloor(derivationIndex + 1);
+        } else if (card.status == MessageStatus.sent) {
           _maybeMarkAddressSharedForPeer(card);
         }
 
@@ -815,16 +889,21 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                 case SigningEvent_Offer(:final requestId, :final author):
                   if (requestId == event.eventId) {
                     _signingRequests[event.eventId]!.addOffer(
-                      author.toHex(),
+                      pubkeyHex(author),
                       itemEvent,
                     );
                   }
-                case SigningEvent_Partial(:final requestId, :final author):
+                case SigningEvent_Partial(:final requestId):
                   if (requestId == event.eventId) {
-                    _signingRequests[event.eventId]!.addPartial(
-                      author.toHex(),
-                      itemEvent,
+                    final shareIdx = safePartialShareIndex(
+                      itemEvent.signatureShares,
                     );
+                    if (shareIdx != null) {
+                      _signingRequests[event.eventId]!.addPartial(
+                        shareIdx,
+                        itemEvent,
+                      );
+                    }
                   }
                 default:
                   break;
@@ -834,42 +913,49 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           case SigningEvent_Offer():
             final state = _signingRequests[event.requestId];
             if (state != null) {
-              state.addOffer(event.author.toHex(), event);
+              state.addOffer(pubkeyHex(event.author), event);
             }
             final threshold = _getThreshold(event.requestId);
             _insertTimelineItem(
               TimelineSigning(
                 event,
-                progressCount: state?.offers.length,
+                progressCount: state?.offeredShareCount,
                 progressTotal: threshold > 0 ? threshold : null,
               ),
             );
           case SigningEvent_Partial():
             final state = _signingRequests[event.requestId];
             if (state != null) {
-              final authorHex = event.author.toHex();
+              final shareIdx = safePartialShareIndex(event.signatureShares);
+              if (shareIdx != null) {
+                state.addPartial(shareIdx, event);
+              }
+              final authorHex = pubkeyHex(event.author);
               final offer = state.offers[authorHex];
-              if (offer != null && (event.timestamp - offer.timestamp) < 300) {
+              if (offer != null &&
+                  (event.timestamp - offer.timestamp) < 300 &&
+                  state.areAllSharesSigned(
+                    safeOfferShareIndices(offer.binonces),
+                  )) {
                 _timeline.removeWhere(
                   (item) =>
                       item is TimelineSigning &&
                       item.event is SigningEvent_Offer &&
-                      (item.event as SigningEvent_Offer).author.toHex() ==
+                      pubkeyHex((item.event as SigningEvent_Offer).author) ==
                           authorHex &&
-                      (item.event as SigningEvent_Offer).requestId.toHex() ==
-                          event.requestId.toHex(),
+                      (item.event as SigningEvent_Offer).requestId ==
+                          event.requestId,
                 );
               }
-              state.addPartial(authorHex, event);
               final threshold = _getThreshold(event.requestId);
               _insertTimelineItem(
                 TimelineSigning(
                   event,
-                  progressCount: state.partials.length,
+                  progressCount: state.signedShareCount,
                   progressTotal: threshold > 0 ? threshold : null,
                 ),
               );
-              if (state.partials.length >= threshold) {
+              if (state.isCompleteForThreshold(threshold)) {
                 final details = _signingDetailsFor(state.request.signTask);
                 if (details is SigningDetails_Transaction) {
                   final txid = details.transaction.txid;
@@ -975,7 +1061,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     SigningRequestState? best;
     for (final state in _signingRequests.values) {
       if (state.cancelled) continue;
-      if (state.partials.length >= threshold) continue;
+      if (state.isCompleteForThreshold(threshold)) continue;
       if (state.sealedData == null) continue;
       if (best == null || state.timestamp.isAfter(best.timestamp)) {
         best = state;
@@ -986,6 +1072,42 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
   Widget _buildTimeline(ThemeData theme, {bool hasTaskCard = false}) {
     if (_timeline.isEmpty) {
+      if (_connectError != null) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.cloud_off_rounded,
+                  size: 36,
+                  color: theme.colorScheme.error,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  'Unable to connect to shared wallet',
+                  style: theme.textTheme.titleMedium,
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _connectError!,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                FilledButton.tonal(
+                  onPressed: () => unawaited(_reconnectChannel()),
+                  child: const Text('Retry'),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
       return Center(
         child: _connectionState is ConnectionState_Connected
             ? Text(
@@ -1207,7 +1329,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       return SigningErrorCard(text: 'Unknown signing request');
     }
     final myPubkey = _myPubkey;
-    final iOffered = state.offers.containsKey(myPubkey.toHex());
+    final iOffered = state.offers.containsKey(pubkeyHex(myPubkey));
     final accessStruct = coord.getAccessStructure(
       asRef: widget.accessStructureRef,
     );
@@ -1215,7 +1337,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     final reqIsMe = state.request.author == myPubkey;
     final idHex = request.eventId.toHex();
     final key = _timelineKeys.putIfAbsent(idHex, () => GlobalKey());
-    final isComplete = state.partials.length >= threshold;
+    final isComplete = state.isCompleteForThreshold(threshold);
     return SigningRequestCard(
       key: key,
       state: state,
@@ -1305,7 +1427,8 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       label: 'offered to sign',
       messagePill: _signingPillWidget(offer.requestId),
       suffix: () {
-        final indices = offerShareIndices(binonces: offer.binonces);
+        final indices = safeOfferShareIndices(offer.binonces);
+        if (indices.isEmpty) return '';
         return 'with ${indices.length == 1 ? 'key #${indices.first}' : 'keys ${indices.map((i) => '#$i').join(', ')}'}';
       }(),
       timestamp: DateTime.fromMillisecondsSinceEpoch(offer.timestamp * 1000),
@@ -1379,7 +1502,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     await showBottomSheetOrDialog(
       context,
       title: Text(
-        state.offers.length + 1 >= threshold ? 'Sign' : 'Offer to Sign',
+        state.offeredShareCount + 1 >= threshold ? 'Sign' : 'Offer to Sign',
       ),
       builder: (context, scrollController) {
         if (walletCtx != null) {
@@ -1520,19 +1643,6 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                 borderRadius: BorderRadius.circular(24),
               ),
               tileColor: theme.colorScheme.surfaceContainer,
-              leading: const Icon(Icons.draw),
-              title: const Text('Sign Message'),
-              onTap: () {
-                Navigator.pop(context);
-                _proposeTestSign();
-              },
-            ),
-            const SizedBox(height: 8),
-            ListTile(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(24),
-              ),
-              tileColor: theme.colorScheme.surfaceContainer,
               leading: const Icon(Icons.currency_bitcoin),
               title: const Text('Send Bitcoin'),
               onTap: () {
@@ -1557,46 +1667,6 @@ class _ChatPageBodyState extends State<ChatPageBody> {
         );
       },
     );
-  }
-
-  Future<void> _proposeTestSign() async {
-    final testMessage = await showDialog<String>(
-      context: context,
-      builder: (context) {
-        final controller = TextEditingController();
-        return AlertDialog(
-          title: const Text('Sign Message'),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            decoration: const InputDecoration(labelText: 'Message to sign'),
-            onSubmitted: (value) => Navigator.pop(context, value),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, controller.text),
-              child: const Text('Attach'),
-            ),
-          ],
-        );
-      },
-    );
-    if (testMessage == null || testMessage.trim().isEmpty) return;
-
-    setState(() {
-      _pendingTxSignRequest = null;
-      _pendingReceiveAttachment = null;
-      _pendingSignRequest = (
-        asRef: widget.accessStructureRef,
-        testMessage: testMessage.trim(),
-        devices: <DeviceId>[],
-      );
-    });
-    _inputFocusNode.requestFocus();
   }
 
   void _proposeReceiveAddress() {
@@ -1677,18 +1747,15 @@ class _ChatPageBodyState extends State<ChatPageBody> {
   }
 
   /// Receiver-side: advance the local wallet's reveal cursor when
-  /// a peer publishes a usable index. Out-of-window indices (a
-  /// malicious or buggy peer pushing very far) are silently
-  /// ignored — the bubble still renders the derived address; we
-  /// just don't advance our cursor.
+  /// a peer publishes a usable index within `_receiveIndexLookahead` of the
+  /// anchored `_receiveFloorIndex`. Peer kind-7800 messages never advance the
+  /// floor, preventing unbounded cumulative cursor walk.
   void _maybeMarkAddressSharedForPeer(ReceiveAddressCardModel card) {
     if (card.markedShared) return;
-    final walletCtx = WalletContext.of(context);
-    if (walletCtx == null) return;
-    final localNext = walletCtx.superWallet
-        .nextAddress(masterAppkey: walletCtx.masterAppkey)
-        .index;
-    if (card.derivationIndex > localNext + _receiveIndexLookahead) return;
+    _initReceiveFloor();
+    final floor = _receiveFloorIndex;
+    if (floor == null) return;
+    if (card.derivationIndex > floor + _receiveIndexLookahead) return;
     unawaited(_markAddressSharedFor(card));
   }
 
@@ -1781,6 +1848,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           );
         }
       } else if (pendingReceive != null) {
+        _advanceReceiveFloor(pendingReceive.index + 1);
         await _handle!.sendReceiveAddress(
           derivationIndex: pendingReceive.index,
           memo: content,
@@ -1848,7 +1916,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       SigningEvent_Request(:final signTask, :final message) =>
         '${signingDetailsText(_signingDetailsFor(signTask))}${message.isNotEmpty ? '\n$message' : ''}',
       SigningEvent_Offer(:final binonces, :final author) =>
-        '${_displayName(author)} offered to sign with ${offerShareIndices(binonces: binonces).map((i) => 'key #$i').join(', ')}',
+        '${_displayName(author)} offered to sign with ${safeOfferShareIndices(binonces).map((i) => 'key #$i').join(', ')}',
       SigningEvent_Partial(:final author) => '${_displayName(author)} signed',
       SigningEvent_Cancel(:final author) =>
         '${_displayName(author)} cancelled the signing request',
@@ -1877,7 +1945,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       SigningEvent_Request(:final signTask) =>
         'Signing request: ${signingDetailsText(_signingDetailsFor(signTask))}',
       SigningEvent_Offer(:final binonces) =>
-        'Sign offer — ${offerShareIndices(binonces: binonces).map((i) => 'key #$i').join(', ')}',
+        'Sign offer — ${safeOfferShareIndices(binonces).map((i) => 'key #$i').join(', ')}',
       SigningEvent_Partial() => 'Signed',
       SigningEvent_Cancel() => 'Cancelled',
       SigningEvent_RoundConfirmed() ||
@@ -1921,6 +1989,8 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
   @override
   void dispose() {
+    _connectGeneration += 1;
+    _nostrContext?.transportGeneration.removeListener(_onTransportChanged);
     _subscription?.cancel();
     _txSubscription?.cancel();
     _handle?.close();
@@ -1948,10 +2018,16 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
     final myPubkey = _myPubkey;
     final isRequester = activeRequest.request.author == myPubkey;
-    final alreadySigned = activeRequest.partials.containsKey(myPubkey.toHex());
+    final myOffer = activeRequest.offers[pubkeyHex(myPubkey)];
+    final myIndices = myOffer != null
+        ? safeOfferShareIndices(myOffer.binonces)
+        : const <int>[];
+    final alreadySigned = activeRequest.areAllSharesSigned(myIndices);
+    final myOfferSelected = activeRequest.isParticipantOfferSelected(myPubkey);
     final sealed = activeRequest.sealedData;
     final myDevice = _getMyDevice(activeRequest);
-    final canSign = sealed != null && myDevice != null && !alreadySigned;
+    final canSign =
+        sealed != null && myOfferSelected && myDevice != null && !alreadySigned;
 
     if (!canSign && !isRequester) return const SizedBox.shrink();
 
@@ -2254,7 +2330,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                     child: TextField(
                       controller: _messageController,
                       focusNode: _inputFocusNode,
-                      autofocus: true,
+                      autofocus: widget.autofocus,
                       enabled: isConnected,
                       minLines: 1,
                       maxLines: 6,
@@ -2849,7 +2925,7 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
   }
 
   Set<int> get _offeredShareIndices => widget.state.offers.values
-      .expand((o) => offerShareIndices(binonces: o.binonces))
+      .expand((o) => safeOfferShareIndices(o.binonces))
       .toSet();
 
   /// Devices the user can still offer with: ready AND share index not yet offered.
@@ -2893,7 +2969,7 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
     final nsec = await NostrContext.of(context).ensureIdentity(context);
     if (nsec == null || !mounted) return;
 
-    final nSelectedByOthers = widget.state.offers.length;
+    final nSelectedByOthers = widget.state.offeredShareCount;
     final willMeetThreshold =
         nSelectedByOthers + _selectedDevices.length >= widget.threshold;
 
@@ -2914,7 +2990,7 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
         );
         allBinonces.add(binonces);
       }
-      await widget.handle.sendSignOffer(
+      final myOfferEventId = await widget.handle.sendSignOffer(
         requestId: widget.state.request.eventId,
         binonces: allBinonces,
       );
@@ -2929,7 +3005,8 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
         if (widget.state.sealedData != null) break;
       }
 
-      if (widget.state.sealedData == null) {
+      if (widget.state.sealedData == null ||
+          !widget.state.isOfferSelected(myOfferEventId)) {
         if (mounted) Navigator.pop(context);
         return;
       }

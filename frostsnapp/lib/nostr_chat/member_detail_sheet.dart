@@ -89,7 +89,7 @@ class MemberDetailSheet extends StatelessWidget {
               if (profile?.nip05 != null && profile!.nip05!.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 _LabeledCopyField(
-                  label: 'Verified address',
+                  label: 'Nostr address (unverified)',
                   value: profile!.nip05!,
                   onCopy: () => copyToClipboard(profile!.nip05!),
                 ),

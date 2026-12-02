@@ -765,4 +765,52 @@ void main() {
     // unavailable — but self must never render as a pubkey.
     expect(find.text('You'), findsOneWidget);
   });
+
+  testWidgets('displays wallet check code when recovery is available', (
+    tester,
+  ) async {
+    final asIdBytes = Uint8List(32);
+    asIdBytes[0] = 0x1A;
+    asIdBytes[1] = 0x2B;
+    asIdBytes[2] = 0x3C;
+    asIdBytes[3] = 0x4D;
+    final asRef = AccessStructureRef(
+      keyId: KeyId(field0: U8Array32(Uint8List(32))),
+      accessStructureId: AccessStructureId(field0: U8Array32(asIdBytes)),
+    );
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {
+        me: _participant(seed: 0x11, posted: [_eid(1)]),
+      },
+      shares: const [],
+      currentRecovery: RecoveredKey(
+        accessStructureRef: asRef,
+        winningShareRefs: [_eid(1)],
+      ),
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: true,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    expect(find.text('Wallet check code: 1A2B-3C4D'), findsOneWidget);
+  });
 }

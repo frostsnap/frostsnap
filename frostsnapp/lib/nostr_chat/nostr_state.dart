@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:frostsnap/nostr_chat/nostr_profile.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/nostr.dart';
 import 'package:frostsnap/stream_ext.dart';
@@ -17,6 +18,12 @@ class NostrContext extends InheritedWidget {
   final Map<String, BehaviorSubject<NostrProfile?>> _profileCache = {};
   final Set<String> _fetchingProfiles = {};
   NostrClient? _client;
+  Future<NostrClient>? _connectingClient;
+  int _clientGeneration = 0;
+
+  /// Increments whenever relay or SOCKS5 proxy settings are applied and the
+  /// underlying [NostrClient] is recreated, so active channels rebind cleanly.
+  final ValueNotifier<int> transportGeneration = ValueNotifier<int>(0);
 
   NostrContext({super.key, required this.nostrSettings, required super.child}) {
     identityStream = nostrSettings.subIdentity().toBehaviorSubject();
@@ -69,14 +76,14 @@ class NostrContext extends InheritedWidget {
 
   /// Stream of local/in-channel profile updates for [pubkey].
   Stream<NostrProfile?> profileStream(PublicKey pubkey) {
-    final hex = pubkey.toHex();
+    final hex = pubkeyHex(pubkey);
     _ensureProfileSubject(hex, pubkey);
     return _profileCache[hex]!.stream;
   }
 
   /// Cached local/in-channel profile for [pubkey] (may be null).
   NostrProfile? getProfile(PublicKey pubkey) {
-    final hex = pubkey.toHex();
+    final hex = pubkeyHex(pubkey);
     _ensureProfileSubject(hex, pubkey);
     return _profileCache[hex]!.value;
   }
@@ -90,7 +97,7 @@ class NostrContext extends InheritedWidget {
 
   /// Cache-only local lookup (never queries public relays for kind 0).
   Future<void> _fetchProfileFromCache(PublicKey pubkey) async {
-    final hex = pubkey.toHex();
+    final hex = pubkeyHex(pubkey);
     if (_fetchingProfiles.contains(hex)) return;
     _fetchingProfiles.add(hex);
 
@@ -110,7 +117,7 @@ class NostrContext extends InheritedWidget {
   /// Update the profile cache from channel events.
   void updateProfilesFromChannel(List<GroupMember> members) {
     for (final member in members) {
-      final hex = member.pubkey.toHex();
+      final hex = pubkeyHex(member.pubkey);
       if (!_profileCache.containsKey(hex)) {
         _profileCache[hex] = BehaviorSubject.seeded(member.profile);
       } else if (member.profile != null) {
@@ -121,7 +128,7 @@ class NostrContext extends InheritedWidget {
 
   /// Update the profile cache for a single member from an in-channel profile.
   void updateMemberProfile(PublicKey pubkey, NostrProfile profile) {
-    final hex = pubkey.toHex();
+    final hex = pubkeyHex(pubkey);
     if (!_profileCache.containsKey(hex)) {
       _profileCache[hex] = BehaviorSubject.seeded(profile);
     } else {
@@ -130,20 +137,60 @@ class NostrContext extends InheritedWidget {
   }
 
   /// Lazily initialized shared client configured with persisted relay URLs and
-  /// optional SOCKS5 proxy.
-  Future<NostrClient> get nostrClient async {
-    _client ??= await NostrClient.connectWithConfig(
-      relays: nostrSettings.effectiveRelayUrls(),
-      socks5Proxy: nostrSettings.socks5Proxy(),
+  /// optional SOCKS5 proxy. Deduplicates concurrent initialization and fails
+  /// closed if persisted transport settings were corrupted on load.
+  Future<NostrClient> get nostrClient {
+    final existing = _client;
+    if (existing != null) return Future.value(existing);
+    final inflight = _connectingClient;
+    if (inflight != null) return inflight;
+
+    final gen = _clientGeneration;
+    late final Future<NostrClient> future;
+    future = NostrClient.connectFromSettings(settings: nostrSettings).then(
+      (client) async {
+        if (identical(_connectingClient, future)) {
+          _connectingClient = null;
+        }
+        if (gen != _clientGeneration) {
+          await client.shutdown();
+          return nostrClient;
+        }
+        _client = client;
+        return client;
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (identical(_connectingClient, future)) {
+          _connectingClient = null;
+        }
+        Error.throwWithStackTrace(error, stackTrace);
+      },
     );
-    return _client!;
+    _connectingClient = future;
+    return future;
   }
 
-  /// Drop the cached client so the next access reconnects with updated relay
-  /// or SOCKS5 proxy settings from Advanced Settings.
+  /// Shut down any active or in-flight client and reconnect with updated relay
+  /// or SOCKS5 proxy settings from Advanced Settings, notifying active
+  /// channels to rebind onto the new transport.
   Future<void> reconnectClient() async {
+    _clientGeneration += 1;
+    final old = _client;
     _client = null;
+    final pending = _connectingClient;
+    _connectingClient = null;
+
+    if (old != null) {
+      await old.shutdown();
+    }
+    if (pending != null) {
+      try {
+        final stale = await pending;
+        await stale.shutdown();
+      } catch (_) {}
+    }
     await nostrClient;
+    transportGeneration.value = _clientGeneration;
   }
 
   @override

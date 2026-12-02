@@ -174,10 +174,32 @@ class LobbyAndKeygenController extends ChangeNotifier {
   LobbyState? get lobbyState => _snapshot?.state;
   StreamSubscription<LobbySnapshot>? _stateSub;
 
+  String? _thresholdNotice;
+  String? get thresholdNotice => _thresholdNotice;
+
+  void clearThresholdNotice() {
+    if (_thresholdNotice != null) {
+      _thresholdNotice = null;
+      notifyListeners();
+    }
+  }
+
   @visibleForTesting
   void applyLobbySnapshot(LobbySnapshot snapshot) {
+    final prevPending = _pendingThreshold;
     _snapshot = snapshot;
-    _clampPendingThreshold();
+    final total = totalDevices;
+    if (_step == LobbyAndKeygenStep.review &&
+        prevPending != null &&
+        total < prevPending) {
+      _clampPendingThreshold();
+      _isAnimationForward = false;
+      _step = LobbyAndKeygenStep.lobby;
+      _thresholdNotice =
+          'A participant left — review the updated signing threshold before starting.';
+    } else {
+      _clampPendingThreshold();
+    }
     notifyListeners();
   }
 
@@ -267,6 +289,7 @@ class LobbyAndKeygenController extends ChangeNotifier {
   void goToReview() {
     final s = _snapshot?.state;
     if (s == null || !s.allReady()) return;
+    _thresholdNotice = null;
     _pendingThreshold ??= recommendedThreshold;
     _isAnimationForward = true;
     _step = LobbyAndKeygenStep.review;
@@ -349,9 +372,17 @@ class LobbyAndKeygenController extends ChangeNotifier {
     }
   }
 
-  /// Local-only teardown; no protocol message is published.
+  bool _keygenCancelled = false;
+  String? _keygenError;
+  String? get keygenError => _keygenError;
+
+  /// Local-only teardown; no protocol message is published. Cancels both an
+  /// active keygen session and any pending `awaitKeygenReady()` wait.
   void cancelKeygen() {
+    _keygenCancelled = true;
     _keygenSession?.cancel();
+    handle.close();
+    notifyListeners();
   }
 
   /// Host-only. Publish `StartKeygen`.
@@ -421,17 +452,31 @@ class LobbyAndKeygenController extends ChangeNotifier {
   bool _keygenStarting = false;
 
   Future<void> startKeygenCeremony() async {
-    if (_keygenStarting || _keygenSession != null) return;
+    if (_keygenStarting || _keygenSession != null || _disposed) return;
     _keygenStarting = true;
+    _keygenCancelled = false;
+    _keygenError = null;
+    notifyListeners();
     try {
       final args = await handle.awaitKeygenReady();
+      if (_disposed || _keygenCancelled) return;
       final session = await coord.startRemoteKeygen(args: args);
+      if (_disposed || _keygenCancelled) {
+        session.cancel();
+        return;
+      }
       _keygenSession = session;
       _keygenStateSub = session.subState().watch().listen((state) {
+        if (_disposed) return;
         _keygenState = state;
         notifyListeners();
       });
       notifyListeners();
+    } catch (e) {
+      if (!_disposed && !_keygenCancelled) {
+        _keygenError = '$e';
+        notifyListeners();
+      }
     } finally {
       _keygenStarting = false;
     }
@@ -446,9 +491,11 @@ class LobbyAndKeygenController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _keygenCancelled = true;
     _keygenStateSub?.cancel();
     _keygenSession?.cancel();
     _stateSub?.cancel();
+    handle.close();
     deviceSetup.removeListener(notifyListeners);
     deviceSetup.dispose();
     super.dispose();
@@ -1034,6 +1081,28 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
                   ),
                 ),
               ),
+            if (_ctrl.thresholdNotice != null)
+              Card.filled(
+                margin: const EdgeInsets.only(bottom: 12),
+                color: theme.colorScheme.secondaryContainer,
+                child: ListTile(
+                  leading: Icon(
+                    Icons.warning_amber_rounded,
+                    color: theme.colorScheme.onSecondaryContainer,
+                  ),
+                  title: Text(
+                    _ctrl.thresholdNotice!,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSecondaryContainer,
+                    ),
+                  ),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: _ctrl.clearThresholdNotice,
+                    tooltip: 'Dismiss',
+                  ),
+                ),
+              ),
             if (!channelReady)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 48),
@@ -1185,6 +1254,21 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
             const SizedBox(height: 24),
             Text('Participants', style: theme.textTheme.labelLarge),
             const SizedBox(height: 8),
+            if (_ctrl.keygenError != null) ...[
+              Card.filled(
+                margin: const EdgeInsets.only(bottom: 12),
+                color: theme.colorScheme.errorContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    _ctrl.keygenError!,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onErrorContainer,
+                    ),
+                  ),
+                ),
+              ),
+            ],
             if (state != null && pending != null)
               ..._ackParticipantRows(
                 ctrl: _ctrl,
@@ -1238,6 +1322,21 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
                 total: pending.totalDeviceCount(),
               ),
             const SizedBox(height: 12),
+            if (_ctrl.keygenError != null) ...[
+              Card.filled(
+                margin: const EdgeInsets.only(bottom: 12),
+                color: theme.colorScheme.errorContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(
+                    _ctrl.keygenError!,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onErrorContainer,
+                    ),
+                  ),
+                ),
+              ),
+            ],
             if (state != null && pending != null)
               ..._ackParticipantRows(
                 ctrl: _ctrl,

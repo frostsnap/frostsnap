@@ -5,6 +5,7 @@ import 'package:confetti/confetti.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -24,6 +25,7 @@ import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
 import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/coordinator.dart' show KeyState;
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/init.dart';
 import 'package:frostsnap/src/rust/api/log.dart';
@@ -200,6 +202,54 @@ Widget buildMainWidget(
   );
 }
 
+/// Intercepts OS `frostsnap://` deep links above [MaterialApp] so
+/// `_WidgetsAppState.didPushRouteInformation` never attempts to look up the
+/// deep-link URI as a named Flutter route.
+class FrostsnapDeepLinkScope extends StatefulWidget {
+  final Widget Function(BuildContext context, Stream<String> deepLinks) builder;
+
+  const FrostsnapDeepLinkScope({super.key, required this.builder});
+
+  @override
+  State<FrostsnapDeepLinkScope> createState() => _FrostsnapDeepLinkScopeState();
+}
+
+class _FrostsnapDeepLinkScopeState extends State<FrostsnapDeepLinkScope>
+    with WidgetsBindingObserver {
+  final StreamController<String> _deepLinks =
+      StreamController<String>.broadcast();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  Future<bool> didPushRouteInformation(
+    RouteInformation routeInformation,
+  ) async {
+    final trimmed = routeInformation.uri.toString().trim();
+    if (trimmed.startsWith('frostsnap://')) {
+      _deepLinks.add(trimmed);
+      return true;
+    }
+    return super.didPushRouteInformation(routeInformation);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _deepLinks.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return widget.builder(context, _deepLinks.stream);
+  }
+}
+
 class MyApp extends StatefulWidget {
   final String? startupError;
   final String? initialLink;
@@ -240,55 +290,82 @@ class _MyAppState extends State<MyApp> {
   Widget build(BuildContext context) {
     final baseTheme = ThemeData(useMaterial3: true, colorScheme: colorScheme);
 
-    return FutureBuilder(
-      future: googleFontsPending,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
-          return Center(child: CircularProgressIndicator());
-        }
-        final textTheme = GoogleFonts.notoSansTextTheme(baseTheme.textTheme);
+    return FrostsnapDeepLinkScope(
+      builder: (context, deepLinks) => FutureBuilder(
+        future: googleFontsPending,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return Center(child: CircularProgressIndicator());
+          }
+          final textTheme = GoogleFonts.notoSansTextTheme(baseTheme.textTheme);
 
-        return MaterialApp(
-          navigatorKey: rootNavKey,
-          scaffoldMessengerKey: rootScaffoldMessengerKey,
-          title: 'Frostsnap',
-          theme: baseTheme.copyWith(
-            colorScheme: colorScheme,
-            textTheme: textTheme,
-          ),
-          home: widget.startupError == null
-              ? MyHomePage(initialLink: widget.initialLink)
-              : StartupErrorWidget(error: widget.startupError!),
-          debugShowCheckedModeBanner: false,
-        );
-      },
+          return MaterialApp(
+            navigatorKey: rootNavKey,
+            scaffoldMessengerKey: rootScaffoldMessengerKey,
+            title: 'Frostsnap',
+            initialRoute: '/',
+            theme: baseTheme.copyWith(
+              colorScheme: colorScheme,
+              textTheme: textTheme,
+            ),
+            home: widget.startupError == null
+                ? MyHomePage(
+                    initialLink: widget.initialLink,
+                    deepLinks: deepLinks,
+                  )
+                : StartupErrorWidget(error: widget.startupError!),
+            debugShowCheckedModeBanner: false,
+          );
+        },
+      ),
     );
   }
 }
 
 class MyHomePage extends StatefulWidget {
   final String? initialLink;
+  final Stream<String>? deepLinks;
 
-  const MyHomePage({super.key, this.initialLink});
+  @visibleForTesting
+  final Widget? homeChild;
+
+  @visibleForTesting
+  final Stream<KeyState>? keyStream;
+
+  @visibleForTesting
+  final void Function(BuildContext homeDescendantContext, String link)?
+  onDeepLink;
+
+  const MyHomePage({
+    super.key,
+    this.initialLink,
+    this.deepLinks,
+    this.homeChild,
+    this.keyStream,
+    this.onDeepLink,
+  });
 
   @override
   State<MyHomePage> createState() => _MyHomePageState();
 }
 
-class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
+class _MyHomePageState extends State<MyHomePage> {
   late final GlobalKey<ScaffoldState> scaffoldKey;
+  final GlobalKey _homeDescendantKey = GlobalKey();
   late final WalletListController walletListController;
   late final ConfettiController confettiController;
+  StreamSubscription<String>? _deepLinkSub;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
     scaffoldKey = GlobalKey();
     walletListController = WalletListController(
-      keyStream: GlobalStreams.keyStateSubject,
+      keyStream: widget.keyStream ?? GlobalStreams.keyStateSubject,
     );
     confettiController = ConfettiController(duration: Duration(seconds: 4));
+
+    _deepLinkSub = widget.deepLinks?.listen(_maybeHandleDeepLink);
 
     final initial =
         widget.initialLink ??
@@ -297,28 +374,46 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   }
 
   @override
-  Future<bool> didPushRouteInformation(
-    RouteInformation routeInformation,
-  ) async {
-    if (_maybeHandleDeepLink(routeInformation.uri.toString())) {
-      return true;
+  void didUpdateWidget(covariant MyHomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.deepLinks != widget.deepLinks) {
+      _deepLinkSub?.cancel();
+      _deepLinkSub = widget.deepLinks?.listen(_maybeHandleDeepLink);
     }
-    return super.didPushRouteInformation(routeInformation);
+  }
+
+  void _dispatchDeepLink(String trimmed) {
+    final descendantContext = _homeDescendantKey.currentContext;
+    if (!mounted || descendantContext == null) return;
+    final handler = widget.onDeepLink;
+    if (handler != null) {
+      handler(descendantContext, trimmed);
+    } else {
+      WalletAddColumn.showJoinFromLinkDialog(
+        descendantContext,
+        initialLink: trimmed,
+      );
+    }
   }
 
   bool _maybeHandleDeepLink(String raw) {
     final trimmed = raw.trim();
     if (!trimmed.startsWith('frostsnap://')) return false;
+    if (_homeDescendantKey.currentContext != null &&
+        WidgetsBinding.instance.schedulerPhase == SchedulerPhase.idle) {
+      _dispatchDeepLink(trimmed);
+      return true;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      WalletAddColumn.showJoinFromLinkDialog(context, initialLink: trimmed);
+      _dispatchDeepLink(trimmed);
     });
+    WidgetsBinding.instance.scheduleFrame();
     return true;
   }
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    _deepLinkSub?.cancel();
     confettiController.dispose();
     walletListController.dispose();
     super.dispose();
@@ -331,9 +426,10 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
       walletListController: walletListController,
       confettiController: confettiController,
       child: Stack(
+        key: _homeDescendantKey,
         alignment: AlignmentDirectional.center,
         children: [
-          const WalletHome(),
+          widget.homeChild ?? const WalletHome(),
           Center(
             child: ConfettiWidget(
               confettiController: confettiController,

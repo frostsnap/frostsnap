@@ -9,10 +9,37 @@ import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 
+/// Safely extract share indices from peer-supplied `ParticipantBinonces`,
+/// returning an empty list instead of throwing during `build()` on malformed
+/// wire input.
+List<int> safeOfferShareIndices(List<ParticipantBinonces> binonces) {
+  try {
+    return offerShareIndices(binonces: binonces).toList();
+  } catch (e) {
+    debugPrint('Ignoring invalid offer share indices: $e');
+    return const [];
+  }
+}
+
+/// Safely extract the `u32` share index from a `ParticipantSignatureShares`
+/// handle, returning null on out-of-range input.
+int? safePartialShareIndex(ParticipantSignatureShares shares) {
+  try {
+    return partialShareIndex(shares: shares);
+  } catch (e) {
+    debugPrint('Ignoring invalid partial share index: $e');
+    return null;
+  }
+}
+
 class SigningRequestState extends ChangeNotifier {
   final SigningEvent_Request request;
   final Map<String, SigningEvent_Offer> offers = {};
-  final Map<String, SigningEvent_Partial> partials = {};
+
+  /// Partial signature events keyed by distinct `shareIndex` (1-based) so a
+  /// single coordinator operating multiple local devices never overwrites
+  /// device 1's partial with device 2's partial.
+  final Map<int, SigningEvent_Partial> partials = {};
   bool _cancelled = false;
 
   SealedSigningData? _sealedData;
@@ -29,13 +56,46 @@ class SigningRequestState extends ChangeNotifier {
   List<EventId>? get sealedOfferSubset => _sealedOfferSubset;
   ({List<EventId> observed, int threshold})? get pending => _pending;
 
+  /// Total number of offered shares across all observed offers.
+  int get offeredShareCount =>
+      offers.values.fold(0, (sum, offer) => sum + offer.binonces.length);
+
+  /// Distinct share indices with a recorded partial signature.
+  int get signedShareCount => partials.length;
+
+  /// Whether the round has collected at least [threshold] distinct share partials.
+  bool isCompleteForThreshold(int threshold) =>
+      threshold > 0 && partials.length >= threshold;
+
+  /// Whether every share index in [shareIndices] has a recorded partial.
+  bool areAllSharesSigned(Iterable<int> shareIndices) {
+    var count = 0;
+    for (final idx in shareIndices) {
+      count += 1;
+      if (!partials.containsKey(idx)) return false;
+    }
+    return count > 0;
+  }
+
+  /// Whether [offerEventId] was chosen in the confirmed `sealedOfferSubset`.
+  bool isOfferSelected(EventId offerEventId) {
+    final subset = _sealedOfferSubset;
+    return subset != null && subset.contains(offerEventId);
+  }
+
+  /// Whether [pubkey]'s offer was chosen in the confirmed `sealedOfferSubset`.
+  bool isParticipantOfferSelected(PublicKey pubkey) {
+    final offer = offers[pubkeyHex(pubkey)];
+    return offer != null && isOfferSelected(offer.eventId);
+  }
+
   void addOffer(String pubkeyHex, SigningEvent_Offer offer) {
     offers[pubkeyHex] = offer;
     notifyListeners();
   }
 
-  void addPartial(String pubkeyHex, SigningEvent_Partial partial) {
-    partials[pubkeyHex] = partial;
+  void addPartial(int shareIndex, SigningEvent_Partial partial) {
+    partials[shareIndex] = partial;
     notifyListeners();
   }
 
@@ -454,7 +514,7 @@ class SigningRequestCard extends StatelessWidget {
     final theme = Theme.of(context);
     final request = state.request;
     final isCancelled = state.cancelled;
-    final isComplete = state.partials.length >= threshold;
+    final isComplete = state.isCompleteForThreshold(threshold);
     final time = DateTime.fromMillisecondsSinceEpoch(request.timestamp * 1000);
 
     final baseColor = isMe
@@ -603,15 +663,15 @@ class _SigningStatusStrip extends StatelessWidget {
       return FilledButton(
         onPressed: onOfferToSign,
         child: Text(
-          state.offers.length + 1 >= threshold ? 'Sign' : 'Offer to Sign',
+          state.offeredShareCount + 1 >= threshold ? 'Sign' : 'Offer to Sign',
         ),
       );
     }
 
-    final offerCount = state.offers.length;
+    final offerCount = state.offeredShareCount;
     final sealed = state.sealedData;
     final pending = state.pending;
-    final partialCount = state.partials.length;
+    final partialCount = state.signedShareCount;
 
     if (sealed != null) {
       final signedCount = partialCount;

@@ -5,6 +5,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/nostr_chat/channel_setup.dart';
 import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/settings.dart';
@@ -340,11 +341,8 @@ class _SharedWalletTile extends StatelessWidget {
       subtitle: const Text('Co-sign remotely with other key holders'),
       leading: const Icon(Icons.groups_rounded),
       onTap: () async {
-        await nostr.nostrSettings.setCoordinationUiEnabled(
-          accessStructureRef: asRef,
-          enabled: true,
-        );
-        if (!context.mounted) return;
+        final enabled = await enableSharedWallet(context, frostKey);
+        if (!enabled || !context.mounted) return;
         Navigator.pop(context);
       },
     );

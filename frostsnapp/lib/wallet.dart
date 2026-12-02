@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 import 'package:flutter/material.dart' hide ConnectionState;
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
@@ -399,9 +400,23 @@ class _RemoteWalletShellState extends State<_RemoteWalletShell> {
       throw StateError('coordination identity required for shared wallet');
     }
     final encryptionKey = await SecureKeyProvider.getEncryptionKey();
-    return coord.connectToChannel(
+    final accessStruct = coord.getAccessStructure(
+      asRef: widget.accessStructureRef,
+    );
+    final localShareIndices = <int>[
+      if (accessStruct != null)
+        for (final d in accessStruct.devices())
+          ?accessStruct.getDeviceShortShareIndex(deviceId: d),
+    ];
+    return coord.connectMaybeCreateChannel(
       accessStructureRef: widget.accessStructureRef,
       encryptionKey: encryptionKey,
+      participants: [
+        ChannelParticipant(
+          pubkey: identityPubkey(identity: identity),
+          shareIndices: Uint32List.fromList(localShareIndices),
+        ),
+      ],
     );
   }
 
