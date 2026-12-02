@@ -10,7 +10,7 @@ use frostsnap_coordinator::Sink;
 use frostsnap_core::{coordinator::BeginKeygen, device::KeyPurpose, DeviceId, KeygenId};
 use nostr_sdk::{nips::nip44, Client, Event, EventBuilder, Keys, Kind};
 use rand_core::OsRng;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 pub const KIND_FROSTSNAP_KEYGEN_LOBBY: Kind = Kind::Custom(9002);
@@ -459,7 +459,7 @@ impl LobbyClient {
     }
 
     pub fn invite_link(&self) -> String {
-        self.channel_secret.invite_link()
+        self.channel_secret.keygen_invite_link()
     }
 
     pub async fn build_creation_event(
@@ -510,6 +510,9 @@ impl LobbyClient {
             while let Some(event) = events.recv().await {
                 match event {
                     ChannelRunnerEvent::CreationEventReceived => {
+                        if lobby.initiator.is_some() {
+                            continue;
+                        }
                         let creation = state_for_task.lock().unwrap().creation_event.clone();
                         if let Some(creation) = creation {
                             // The NIP-28 ChannelCreation event is the
@@ -535,6 +538,31 @@ impl LobbyClient {
                                 }
                             }
                             sink.send(snapshot(&lobby, &members));
+
+                            if has_initiator_cancel(&events_by_id, creation_author) {
+                                lobby.cancelled = true;
+                                sink.send(LobbyEvent::Cancelled);
+                            } else if !lobby.cancelled
+                                && lobby.keygen.is_none()
+                                && lobby.key_name.is_some()
+                                && lobby.purpose.is_some()
+                            {
+                                if let Some(start) =
+                                    find_held_start(&events_by_id, creation_author, None)
+                                {
+                                    process_event(
+                                        &start,
+                                        &mut lobby,
+                                        &members,
+                                        &mut events_by_id,
+                                        &sink,
+                                        &client,
+                                        &channel_keys,
+                                        &event_loop_keys,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                     ChannelRunnerEvent::AppEvent { inner_event, ack } => {
@@ -697,6 +725,78 @@ fn snapshot(state: &LobbyState, members: &[GroupMember]) -> LobbyEvent {
     })
 }
 
+fn find_held_start(
+    events_by_id: &HashMap<EventId, Event>,
+    initiator: PublicKey,
+    required_register_id: Option<EventId>,
+) -> Option<Event> {
+    events_by_id
+        .values()
+        .filter(|event| {
+            PublicKey::from(event.pubkey) == initiator
+                && required_register_id.is_none_or(|reg_id| extract_e_tags(event).contains(&reg_id))
+                && matches!(
+                    decode_bincode(event),
+                    Ok(KeygenLobbyMessage::StartKeygen { .. })
+                )
+        })
+        .min_by_key(|event| (event.created_at, event.id))
+        .cloned()
+}
+
+fn has_initiator_cancel(events_by_id: &HashMap<EventId, Event>, initiator: PublicKey) -> bool {
+    events_by_id.values().any(|event| {
+        PublicKey::from(event.pubkey) == initiator
+            && matches!(decode_bincode(event), Ok(KeygenLobbyMessage::CancelLobby))
+    })
+}
+
+fn validate_register_devices(
+    author: &PublicKey,
+    devices: &[DeviceRegistration],
+) -> Result<(), &'static str> {
+    let author_coord_id = nostr_pubkey_to_device_id(author);
+    let mut seen = HashSet::with_capacity(devices.len());
+    for device in devices {
+        if device.device_id.try_pubkey().is_none() {
+            return Err("device id is not a valid compressed secp256k1 pubkey");
+        }
+        if device.device_id == author_coord_id {
+            return Err("device id collides with author coordinator id");
+        }
+        if !seen.insert(device.device_id) {
+            return Err("duplicate device id in register");
+        }
+    }
+    Ok(())
+}
+
+fn validate_start_registers(
+    registers: &[(PublicKey, EventId, Vec<DeviceRegistration>)],
+) -> Result<(), &'static str> {
+    let mut seen_ids = HashSet::new();
+    for (pubkey, _, _) in registers {
+        let coord_id = nostr_pubkey_to_device_id(pubkey);
+        if coord_id.try_pubkey().is_none() {
+            return Err("coordinator pubkey is not a valid compressed secp256k1 point");
+        }
+        if !seen_ids.insert(coord_id) {
+            return Err("duplicate coordinator in StartKeygen");
+        }
+    }
+    for (_, _, devices) in registers {
+        for device in devices {
+            if device.device_id.try_pubkey().is_none() {
+                return Err("device id is not a valid compressed secp256k1 pubkey");
+            }
+            if !seen_ids.insert(device.device_id) {
+                return Err("duplicate or colliding device id in StartKeygen");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_event(
     inner_event: &Event,
@@ -708,6 +808,10 @@ async fn process_event(
     channel_keys: &ChannelKeys,
     local_nostr_keys: &Keys,
 ) {
+    if lobby.cancelled {
+        return;
+    }
+
     let event_id: EventId = inner_event.id.into();
     let author: PublicKey = inner_event.pubkey.into();
 
@@ -729,34 +833,30 @@ async fn process_event(
             sink.send(snapshot(lobby, members));
         }
         KeygenLobbyMessage::Register { devices } => {
+            if let Err(reason) = validate_register_devices(&author, &devices) {
+                tracing::warn!(event_id = %event_id, %author, reason, "invalid Register, ignoring");
+                return;
+            }
             lobby.process_register(author, event_id, devices);
             sink.send(snapshot(lobby, members));
-            // A start that arrived before this Register was held back; retry it now. If the
-            // host retried while we waited, take the earliest so we agree with everyone else.
-            if lobby.keygen.is_none() {
-                let held_start = events_by_id
-                    .values()
-                    .filter(|event| {
-                        extract_e_tags(event).contains(&event_id)
-                            && matches!(
-                                decode_bincode(event),
-                                Ok(KeygenLobbyMessage::StartKeygen { .. })
-                            )
-                    })
-                    .min_by_key(|event| (event.created_at, event.id))
-                    .cloned();
-                if let Some(start) = held_start {
-                    Box::pin(process_event(
-                        &start,
-                        lobby,
-                        members,
-                        events_by_id,
-                        sink,
-                        client,
-                        channel_keys,
-                        local_nostr_keys,
-                    ))
-                    .await;
+            // A start that arrived before this Register was held back; retry it now. Filter by
+            // `lobby.initiator` before picking the earliest so a back-dated forged start from a
+            // non-initiator cannot shadow the host's start.
+            if !lobby.cancelled && lobby.keygen.is_none() {
+                if let Some(initiator) = lobby.initiator {
+                    if let Some(start) = find_held_start(events_by_id, initiator, Some(event_id)) {
+                        Box::pin(process_event(
+                            &start,
+                            lobby,
+                            members,
+                            events_by_id,
+                            sink,
+                            client,
+                            channel_keys,
+                            local_nostr_keys,
+                        ))
+                        .await;
+                    }
                 }
             }
         }
@@ -810,10 +910,12 @@ async fn process_event(
                             registers.push((PublicKey::from(reg_event.pubkey), reg_id, devices));
                         }
                         Ok(other) => {
-                            tracing::warn!(%reg_id, msg_type = ?std::mem::discriminant(&other), "e-tag references non-Register event");
+                            tracing::warn!(%reg_id, msg_type = ?std::mem::discriminant(&other), "e-tag references non-Register event; ignoring StartKeygen");
+                            return;
                         }
                         Err(e) => {
-                            tracing::warn!(%reg_id, error = %e, "failed to decode referenced register event");
+                            tracing::warn!(%reg_id, error = %e, "failed to decode referenced register event; ignoring StartKeygen");
+                            return;
                         }
                     },
                     None => {
@@ -823,6 +925,11 @@ async fn process_event(
                         return;
                     }
                 }
+            }
+
+            if let Err(reason) = validate_start_registers(&registers) {
+                tracing::warn!(event_id = %event_id, reason, "StartKeygen contains invalid or colliding ids, ignoring");
+                return;
             }
 
             // Core panics on a threshold the selected devices can't meet, and an honest host
@@ -996,9 +1103,9 @@ mod tests {
         async fn new() -> Self {
             let host = Keys::generate();
             let joiner = Keys::generate();
-            let register = |i: u8| KeygenLobbyMessage::Register {
+            let register = |i: u32| KeygenLobbyMessage::Register {
                 devices: vec![DeviceRegistration {
-                    device_id: DeviceId([i; 33]),
+                    device_id: valid_device_id(i + 1),
                     name: format!("device-{i}"),
                     kind: DeviceKind::Frostsnap,
                 }],
@@ -1179,6 +1286,287 @@ mod tests {
             decrypt_subchannel_secret(&other, sender.public_key().into(), &invites)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    fn valid_device_id(seed: u32) -> DeviceId {
+        use core::num::NonZeroU32;
+        use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+        let scalar = Scalar::<Secret, NonZero>::from(NonZeroU32::new(seed).unwrap());
+        DeviceId::new(g!(scalar * G).normalize())
+    }
+
+    async fn lobby_event_at(
+        keys: &Keys,
+        msg: KeygenLobbyMessage,
+        e_tags: Vec<EventId>,
+        created_at: u64,
+    ) -> Event {
+        use nostr_sdk::{EventBuilder, Tag, Timestamp};
+        let encoded = bincode::encode_to_vec(&msg, BINCODE_CONFIG).unwrap();
+        let mut builder = EventBuilder::new(KIND_FROSTSNAP_KEYGEN_LOBBY, BASE64.encode(&encoded))
+            .custom_created_at(Timestamp::from_secs(created_at));
+        for eid in e_tags {
+            builder = builder.tag(Tag::event(nostr_sdk::EventId::from(eid)));
+        }
+        builder.build(keys.public_key()).sign(keys).await.unwrap()
+    }
+
+    #[test]
+    fn invite_link_uses_keygen_scheme() {
+        let secret = ChannelSecret([0x42; 16]);
+        let client = LobbyClient::new(secret.clone());
+        let link = client.invite_link();
+        assert!(
+            link.starts_with("frostsnap://keygen/"),
+            "unexpected link scheme: {link}"
+        );
+        let parsed = crate::channel::parse_keygen_link(&link).unwrap();
+        assert_eq!(parsed.0, secret.0);
+    }
+
+    #[tokio::test]
+    async fn cancel_lobby_rejects_later_start_and_ack() {
+        let members = TwoMembers::new().await;
+        let cancel = lobby_event(&members.host, KeygenLobbyMessage::CancelLobby, vec![]).await;
+        let start = members.start(2).await;
+        let ack = members.ack(&start).await;
+
+        // Cancel before StartKeygen must prevent resolution.
+        let (lobby, emitted) = members
+            .joiner_processes(&[
+                &members.host_register,
+                &members.joiner_register,
+                &cancel,
+                &start,
+            ])
+            .await;
+        assert!(lobby.cancelled);
+        assert!(
+            lobby.keygen.is_none(),
+            "StartKeygen after CancelLobby must be ignored"
+        );
+        assert!(!emitted
+            .iter()
+            .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })));
+
+        // Cancel after StartKeygen must prevent AckKeygen from firing AllAcked.
+        let (lobby, emitted) = members
+            .joiner_processes(&[
+                &members.host_register,
+                &members.joiner_register,
+                &start,
+                &cancel,
+                &ack,
+            ])
+            .await;
+        assert!(lobby.cancelled);
+        assert!(
+            !lobby.keygen.unwrap().all_acked(),
+            "AckKeygen after CancelLobby must be ignored"
+        );
+        assert!(!emitted.iter().any(|e| matches!(e, LobbyEvent::AllAcked)));
+    }
+
+    #[tokio::test]
+    async fn forged_backdated_held_start_does_not_block_host_start() {
+        let members = TwoMembers::new().await;
+        let selected = vec![
+            SelectedCoordinator {
+                register_event_id: members.host_register.id.into(),
+                pubkey: members.host.public_key().into(),
+            },
+            SelectedCoordinator {
+                register_event_id: members.joiner_register.id.into(),
+                pubkey: members.joiner.public_key().into(),
+            },
+        ];
+        let e_tags: Vec<EventId> = selected.iter().map(|s| s.register_event_id).collect();
+        let forged_start = lobby_event_at(
+            &members.joiner,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&members.joiner, &selected).unwrap(),
+                threshold: 2,
+            },
+            e_tags.clone(),
+            1_600_000_000,
+        )
+        .await;
+        let host_start = lobby_event_at(
+            &members.host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&members.host, &selected).unwrap(),
+                threshold: 2,
+            },
+            e_tags,
+            1_700_000_000,
+        )
+        .await;
+
+        let (lobby, _) = members
+            .joiner_processes(&[
+                &members.host_register,
+                &forged_start,
+                &host_start,
+                &members.joiner_register,
+            ])
+            .await;
+
+        let keygen = lobby
+            .keygen
+            .expect("host StartKeygen must resolve despite earlier forged start");
+        assert_eq!(keygen.keygen_event_id, EventId::from(host_start.id));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_duplicate_and_colliding_device_ids() {
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        let dev_a = valid_device_id(10);
+        let dev_b = valid_device_id(11);
+        let reg = |id: DeviceId| DeviceRegistration {
+            device_id: id,
+            name: "dev".into(),
+            kind: DeviceKind::Frostsnap,
+        };
+
+        let run_case = |events: Vec<Event>| {
+            let host_pk: PublicKey = host.public_key().into();
+            let joiner_keys = joiner.clone();
+            async move {
+                let mut lobby = LobbyState {
+                    initiator: Some(host_pk),
+                    key_name: Some("wallet".into()),
+                    purpose: Some(KeyPurpose::Test),
+                    ..Default::default()
+                };
+                let sink = ();
+                let channel_keys = ChannelKeys::from_access_structure_id(
+                    &frostsnap_core::AccessStructureId([0; 32]),
+                );
+                let mut events_by_id = HashMap::new();
+                for event in &events {
+                    process_event(
+                        event,
+                        &mut lobby,
+                        &[],
+                        &mut events_by_id,
+                        &sink,
+                        &Client::default(),
+                        &channel_keys,
+                        &joiner_keys,
+                    )
+                    .await;
+                }
+                lobby
+            }
+        };
+
+        let make_start = |host_reg: &Event, joiner_reg: &Event, threshold: u16| {
+            let host_keys = host.clone();
+            let joiner_pk: PublicKey = joiner.public_key().into();
+            let host_reg_id: EventId = host_reg.id.into();
+            let joiner_reg_id: EventId = joiner_reg.id.into();
+            async move {
+                let selected = vec![
+                    SelectedCoordinator {
+                        register_event_id: host_reg_id,
+                        pubkey: host_keys.public_key().into(),
+                    },
+                    SelectedCoordinator {
+                        register_event_id: joiner_reg_id,
+                        pubkey: joiner_pk,
+                    },
+                ];
+                lobby_event(
+                    &host_keys,
+                    KeygenLobbyMessage::StartKeygen {
+                        invites: build_subchannel_invites(&host_keys, &selected).unwrap(),
+                        threshold,
+                    },
+                    vec![host_reg_id, joiner_reg_id],
+                )
+                .await
+            }
+        };
+
+        // 1. Invalid compressed secp256k1 DeviceId rejected on Register & StartKeygen.
+        let host_ok = lobby_event(
+            &host,
+            KeygenLobbyMessage::Register {
+                devices: vec![reg(dev_a)],
+            },
+            vec![],
+        )
+        .await;
+        let joiner_bad = lobby_event(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![reg(DeviceId([0u8; 33]))],
+            },
+            vec![],
+        )
+        .await;
+        let start = make_start(&host_ok, &joiner_bad, 2).await;
+        let lobby = run_case(vec![host_ok.clone(), joiner_bad, start]).await;
+        assert!(!lobby.participants.contains_key(&joiner.public_key().into()));
+        assert!(lobby.keygen.is_none());
+
+        // 2. Cross-participant duplicate DeviceId rejected on StartKeygen.
+        let joiner_dup = lobby_event(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![reg(dev_a)],
+            },
+            vec![],
+        )
+        .await;
+        let start = make_start(&host_ok, &joiner_dup, 2).await;
+        let lobby = run_case(vec![host_ok.clone(), joiner_dup, start]).await;
+        assert!(
+            lobby.keygen.is_none(),
+            "cross-participant duplicate DeviceId must be rejected"
+        );
+
+        // 3. DeviceId colliding with another coordinator's 0x02||pk rejected on StartKeygen.
+        let host_coord_id = nostr_pubkey_to_device_id(&host.public_key().into());
+        let joiner_collide = lobby_event(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![reg(host_coord_id)],
+            },
+            vec![],
+        )
+        .await;
+        let start = make_start(&host_ok, &joiner_collide, 2).await;
+        let lobby = run_case(vec![host_ok.clone(), joiner_collide, start]).await;
+        assert!(
+            lobby.keygen.is_none(),
+            "DeviceId colliding with coordinator ID must be rejected"
+        );
+
+        // 4. StartKeygen tagging a non-Register event (Presence) rejected.
+        let joiner_presence = lobby_event(&joiner, KeygenLobbyMessage::Presence, vec![]).await;
+        let start = make_start(&host_ok, &joiner_presence, 1).await;
+        let lobby = run_case(vec![host_ok.clone(), joiner_presence, start]).await;
+        assert!(
+            lobby.keygen.is_none(),
+            "StartKeygen referencing a non-Register event must be rejected"
+        );
+
+        // 5. Intra-register duplicate DeviceId rejected on Register.
+        let joiner_intra_dup = lobby_event(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![reg(dev_b), reg(dev_b)],
+            },
+            vec![],
+        )
+        .await;
+        let lobby = run_case(vec![host_ok, joiner_intra_dup]).await;
+        assert!(
+            !lobby.participants.contains_key(&joiner.public_key().into()),
+            "Register with duplicate DeviceIds must be ignored"
         );
     }
 }

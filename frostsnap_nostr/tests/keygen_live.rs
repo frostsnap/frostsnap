@@ -87,6 +87,11 @@ fn identity_from_keys(keys: &Keys, name: &str) -> NostrIdentity {
     }
 }
 
+fn test_device_id(i: usize) -> frostsnap_core::DeviceId {
+    let scalar = Scalar::from(core::num::NonZeroU32::new(i as u32 + 1).expect("non-zero"));
+    frostsnap_core::DeviceId::new(KeyPair::new(scalar).public_key())
+}
+
 async fn run_keygen_test(
     device_counts: &[usize],
     selected_participants: &[usize],
@@ -451,7 +456,7 @@ async fn lobby_full_lifecycle() {
     // Both participants mark themselves Ready.
     for (i, handle) in lobby_handles.iter().enumerate() {
         let regs = vec![DeviceRegistration {
-            device_id: frostsnap_core::DeviceId([i as u8; 33]),
+            device_id: test_device_id(i),
             name: format!("device-{i}"),
             kind: DeviceKind::Frostsnap,
         }];
@@ -575,7 +580,7 @@ async fn setup_registered_lobby(
     let mut register_event_ids = Vec::with_capacity(n);
     for (i, handle) in lobby_handles.iter().enumerate() {
         let regs = vec![DeviceRegistration {
-            device_id: frostsnap_core::DeviceId([i as u8; 33]),
+            device_id: test_device_id(i),
             name: format!("device-{i}"),
             kind: DeviceKind::Frostsnap,
         }];
