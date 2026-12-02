@@ -47,13 +47,19 @@ static void my_application_activate(GApplication* application) {
     gtk_window_set_title(window, "Frostsnap");
   }
 
-  gtk_window_set_default_size(window, 1280, 720);
+  // Keep in step with desktopDefaultWindowSize and desktopMinWindowSize in
+  // lib/desktop/desktop_layout.dart: below the minimum, parts of the desktop
+  // layout would be cut off.
+  gtk_window_set_default_size(window, 1280, 800);
   gtk_widget_show(GTK_WIDGET(window));
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(project, self->dart_entrypoint_arguments);
 
   FlView* view = fl_view_new(project);
+  // A minimum on the view, not the window, so it is exact whether or not a
+  // header bar shares the window.
+  gtk_widget_set_size_request(GTK_WIDGET(view), 1030, 500);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 

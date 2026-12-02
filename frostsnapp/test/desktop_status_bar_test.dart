@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/desktop/status_bar.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
@@ -194,8 +195,7 @@ void main() {
     await loadAppFonts(tester);
     tester.platformDispatcher.textScaleFactorTestValue = 2.5;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-    // The width of the smallest desktop window.
-    await setWindow(tester, const Size(1030, 500));
+    await setWindow(tester, desktopMinWindowSize);
     await tester.pumpWidget(
       bar(
         chainStatus: Stream.value(
