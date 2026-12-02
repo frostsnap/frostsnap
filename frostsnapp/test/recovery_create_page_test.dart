@@ -29,7 +29,7 @@ import 'package:frostsnap/src/rust/lib.dart';
 //   mainnet hard-code).
 //
 // `setUpAll` loads the real Rust dylib for the FFI types
-// (`keyPurposeBitcoin`, `Nsec.generate`).
+// (`keyPurposeBitcoin`).
 
 void main() {
   setUpAll(() async {
@@ -109,11 +109,7 @@ void main() {
     final alt = BitcoinNetwork.supportedNetworks().firstWhere(
       (n) => n.name() != BitcoinNetwork.bitcoin.name(),
     );
-    final identity = NostrIdentity.generated(
-      nsec: Nsec.generate(),
-      name: 'leader',
-      createdAt: 0,
-    );
+    final identity = _OpaqueIdentity();
     final result = CreateLobbyResult(
       keyName: 'w',
       thresholdHint: 2,
@@ -148,6 +144,12 @@ void main() {
 }
 
 class _StubMarker implements Exception {}
+
+/// Dart only ever holds an identity as an opaque handle, and the stub client never reads it.
+class _OpaqueIdentity implements NostrIdentity {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _CapturedCall {
   final String keyName;

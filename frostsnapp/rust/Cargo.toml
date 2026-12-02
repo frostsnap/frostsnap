@@ -33,6 +33,8 @@ futures.workspace = true
 frostsnapp_macros.workspace = true
 tokio = { version = "1", features = ["sync", "rt"] }
 tokio-util = { version = "0.7" }
+chacha20poly1305 = { version = "0.10", default-features = false }
+zeroize = "1"
 
 [build-dependencies]
 frostsnap_secure_boot.workspace = true
@@ -52,6 +54,18 @@ features = [
 
 [target.'cfg(target_os = "android")'.dependencies]
 tracing-logcat = "0.1"
+
+# The system keyring that keeps the key sealing the Nostr identity. Android uses its own Keystore
+# code instead, and the Linux backend talks to the Secret Service over zbus, so the AppImage needs
+# no libdbus.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 frostsnap_desktop_camera = { workspace = true }

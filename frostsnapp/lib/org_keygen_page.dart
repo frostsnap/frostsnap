@@ -1839,12 +1839,12 @@ class _ParticipantRowState extends State<_ParticipantRow> {
   /// fall back to a short pubkey until that arrives.
   String _displayTitle(BuildContext context, ParticipantInfo p) {
     if (widget.isMe) {
-      final id = NostrContext.maybeOf(context)?.nostrSettings.currentIdentity();
-      final name = switch (id) {
-        NostrIdentity_Generated(:final name) => name,
-        NostrIdentity_Imported(:final cachedProfile) =>
+      final info = NostrContext.maybeOf(context)?.nostrSettings.identityInfo();
+      final name = switch (info) {
+        IdentityInfo_Generated(:final name) => name,
+        IdentityInfo_Imported(:final cachedProfile) =>
           cachedProfile.displayName ?? cachedProfile.name,
-        _ => null,
+        null => null,
       };
       if (name != null && name.isNotEmpty) return '$name (You)';
       return 'You';

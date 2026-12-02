@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:frostsnap/nostr_chat/identity_dialogs.dart';
 import 'package:frostsnap/nostr_chat/nostr_profile.dart';
+import 'package:frostsnap/secure_key_provider.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/nostr.dart';
 import 'package:frostsnap/stream_ext.dart';
@@ -15,6 +17,10 @@ class NostrContext extends InheritedWidget {
   final NostrSettings nostrSettings;
   late final BehaviorSubject<PublicKey?> identityStream;
 
+  /// Hands over the key that seals the coordination key. Tests replace it.
+  final Future<SymmetricKey> Function() _identityKey;
+  final Future<NostrClient> Function(NostrSettings) _connect;
+
   final Map<String, BehaviorSubject<NostrProfile?>> _profileCache = {};
   final Set<String> _fetchingProfiles = {};
   NostrClient? _client;
@@ -25,7 +31,18 @@ class NostrContext extends InheritedWidget {
   /// underlying [NostrClient] is recreated, so active channels rebind cleanly.
   final ValueNotifier<int> transportGeneration = ValueNotifier<int>(0);
 
-  NostrContext({super.key, required this.nostrSettings, required super.child}) {
+  NostrContext({
+    super.key,
+    required this.nostrSettings,
+    required super.child,
+    Future<SymmetricKey> Function()? identityKey,
+    Future<NostrClient> Function(NostrSettings)? connect,
+  }) : _identityKey =
+           identityKey ??
+           (() => SecureKeyProvider.instance.getNostrIdentityKey()),
+       _connect =
+           connect ??
+           ((settings) => NostrClient.connectFromSettings(settings: settings)) {
     identityStream = nostrSettings.subIdentity().toBehaviorSubject();
   }
 
@@ -64,14 +81,45 @@ class NostrContext extends InheritedWidget {
   bool get hasIdentity =>
       (identityStream.value ?? nostrSettings.current()) != null;
 
-  /// Silently obtain (or generate and persist) the local coordination identity.
-  /// Idempotent: returns any existing identity untouched, or creates a fresh
-  /// private generated identity without interrupting the user.
+  /// The key that seals the coordination key. When the system keyring can't
+  /// hand it over, a dialog explains why and offers a retry. Returns null
+  /// when the user closes that dialog.
+  Future<SymmetricKey?> identityKey(BuildContext context) async {
+    while (true) {
+      try {
+        return await _identityKey();
+      } on NostrKeystoreUnavailable catch (e) {
+        if (!context.mounted) return null;
+        final retry = await showKeystoreUnavailableDialog(context, e);
+        if (!retry || !context.mounted) return null;
+      }
+    }
+  }
+
+  /// Silently opens the local coordination identity, or generates and saves a
+  /// private one on first use. Returns null when the keyring can't hand over
+  /// its key, or when the stored identity won't open and the user keeps it.
   Future<NostrIdentity?> ensureIdentity(
     BuildContext context, {
     String? displayName,
   }) async {
-    return nostrSettings.ensureGeneratedIdentity(displayName: displayName);
+    while (true) {
+      final key = await identityKey(context);
+      if (key == null || !context.mounted) return null;
+      try {
+        return await nostrSettings.ensureGeneratedIdentity(
+          key: key,
+          displayName: displayName,
+        );
+      } catch (_) {
+        if (nostrSettings.identityStatus() != IdentityStatus.unreadable) {
+          rethrow;
+        }
+        if (!context.mounted) return null;
+        final replaced = await showIdentityLockedDialog(context);
+        if (!replaced || !context.mounted) return null;
+      }
+    }
   }
 
   /// Stream of local/in-channel profile updates for [pubkey].
@@ -153,7 +201,7 @@ class NostrContext extends InheritedWidget {
 
       final gen = _clientGeneration;
       late final Future<NostrClient?> attempt;
-      attempt = NostrClient.connectFromSettings(settings: nostrSettings).then(
+      attempt = _connect(nostrSettings).then(
         (client) async {
           if (identical(_connectingAttempt, attempt)) {
             _connectingAttempt = null;
@@ -185,6 +233,25 @@ class NostrContext extends InheritedWidget {
   /// settings change. Nothing connects here. The next remote action connects
   /// with the new settings, and open channels are told to rebind onto them.
   Future<void> reconnectClient() async {
+    await _dropClient();
+    transportGeneration.value = _clientGeneration;
+  }
+
+  /// Deletes the coordination identity along with the cached group messages
+  /// and member profiles. The client shuts down first, so nothing writes to
+  /// the cache while Rust wipes it. Open channels then drop their handles.
+  Future<void> clearIdentity() async {
+    await _dropClient();
+    try {
+      await nostrSettings.clearIdentity();
+    } finally {
+      _profileCache.clear();
+      _fetchingProfiles.clear();
+      transportGeneration.value = _clientGeneration;
+    }
+  }
+
+  Future<void> _dropClient() async {
     _clientGeneration += 1;
     final old = _client;
     _client = null;
@@ -201,7 +268,6 @@ class NostrContext extends InheritedWidget {
         await pending;
       } catch (_) {}
     }
-    transportGeneration.value = _clientGeneration;
   }
 
   @override

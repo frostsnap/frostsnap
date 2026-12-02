@@ -8,8 +8,9 @@ use crate::api::signing::{signing_details_for_key, validate_binonces, SigningDet
 use crate::frb_generated::{RustAutoOpaque, StreamSink};
 use crate::nostr_settings_state::{
     validate_relay_urls, validate_socks5_proxy, Mutation as NostrSettingsMutation,
-    NostrSettingsState,
+    NostrSettingsState, StoredIdentity,
 };
+use crate::sealed_identity::{IdentityMode, SealedIdentity};
 use anyhow::{anyhow, Result};
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::persist::Persisted;
@@ -67,17 +68,61 @@ pub struct ChannelConnectionParams {
 
 static NOSTR_LMDB: Mutex<Option<Arc<NostrLMDB>>> = Mutex::new(None);
 
+const NOSTR_LMDB_DIR: &str = "nostr-lmdb";
+/// Left by a cleared identity. The next launch deletes the cache folder before opening it.
+const NOSTR_LMDB_PURGE_MARKER: &str = "nostr-lmdb.purge";
+
 fn init_nostr_lmdb(data_dir: &Path) -> Result<Arc<NostrLMDB>> {
     let mut slot = NOSTR_LMDB.lock().unwrap();
     if let Some(existing) = slot.as_ref() {
         return Ok(existing.clone());
     }
-    let lmdb_path = data_dir.join("nostr-lmdb");
-    let db = NostrLMDB::open(&lmdb_path)
-        .map_err(|e| anyhow!("failed to open nostr lmdb at {}: {e}", lmdb_path.display()))?;
-    let db = Arc::new(db);
+    let db = Arc::new(open_nostr_lmdb(data_dir)?);
     *slot = Some(db.clone());
     Ok(db)
+}
+
+/// Opens the relay cache in `data_dir`. When a cleared identity left the purge marker, the old
+/// folder goes first, along with the freed pages that a wipe leaves inside the file.
+fn open_nostr_lmdb(data_dir: &Path) -> Result<NostrLMDB> {
+    let lmdb_path = data_dir.join(NOSTR_LMDB_DIR);
+    let marker = data_dir.join(NOSTR_LMDB_PURGE_MARKER);
+    if marker.exists() {
+        match std::fs::remove_dir_all(&lmdb_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                // The cache was already wiped, so it's safe to open. The marker stays for a retry.
+                tracing::warn!(error = %e, "couldn't delete the cleared relay cache");
+            }
+        }
+        if !lmdb_path.exists() {
+            if let Err(e) = std::fs::remove_file(&marker) {
+                tracing::warn!(error = %e, "couldn't remove the relay cache purge marker");
+            }
+        }
+    }
+    NostrLMDB::open(&lmdb_path)
+        .map_err(|e| anyhow!("failed to open nostr lmdb at {}: {e}", lmdb_path.display()))
+}
+
+/// The local relay cache and the folder that holds it.
+struct RelayCache {
+    db: Arc<NostrLMDB>,
+    data_dir: PathBuf,
+}
+
+impl RelayCache {
+    /// Empties the cache now and marks its folder for deletion on the next launch. The marker
+    /// goes first, so a failed wipe still ends in a purge.
+    async fn purge(&self) -> Result<()> {
+        use nostr_sdk::prelude::NostrDatabase;
+        std::fs::write(self.data_dir.join(NOSTR_LMDB_PURGE_MARKER), b"")?;
+        self.db
+            .wipe()
+            .await
+            .map_err(|e| anyhow!("couldn't wipe the relay cache: {e}"))
+    }
 }
 
 fn get_nostr_lmdb() -> Result<Arc<NostrLMDB>> {
@@ -122,6 +167,34 @@ impl frostsnap_coordinator::Sink<ChannelEvent> for BroadcastSink {
     }
 }
 
+/// What the app shows about the identity. It's readable while the secret stays sealed.
+#[frb(non_opaque)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentityInfo {
+    Generated {
+        pubkey: PublicKey,
+        name: String,
+        created_at: u64,
+    },
+    Imported {
+        pubkey: PublicKey,
+        cached_profile: NostrProfile,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityStatus {
+    /// No identity is stored. The first remote action makes one.
+    None,
+    /// An identity is stored, and its secret hasn't been opened yet.
+    Locked,
+    /// The secret is open in memory.
+    Unlocked,
+    /// The stored identity doesn't parse, or this device's key doesn't open it. It stays on disk
+    /// until the user imports a key or creates a new identity.
+    Unreadable,
+}
+
 #[frb(opaque)]
 pub struct NostrSettings {
     settings: Persisted<NostrSettingsState>,
@@ -132,19 +205,24 @@ pub struct NostrSettings {
     /// Why remote features are off for this run, when the settings or the relay cache failed
     /// to load. The rest of the app works without them.
     unavailable: Option<String>,
+    cache: Option<RelayCache>,
+    /// The identity with its secret, held in memory only, once the platform key opened it.
+    unlocked: Option<NostrIdentity>,
+    /// Set when the platform key failed to open the stored identity.
+    open_failed: bool,
 }
 
 impl NostrSettings {
     /// Loads the settings. A failure turns remote features off with a visible reason instead of
     /// stopping the app, so local wallets keep working.
     pub(crate) fn new(db: Arc<Mutex<SqliteConnection>>, data_dir: PathBuf) -> Self {
-        Self::new_with_cache(db, &data_dir, |dir| init_nostr_lmdb(dir).map(|_| ()))
+        Self::new_with_cache(db, &data_dir, init_nostr_lmdb)
     }
 
     fn new_with_cache(
         db: Arc<Mutex<SqliteConnection>>,
         data_dir: &Path,
-        open_cache: impl FnOnce(&Path) -> Result<()>,
+        open_cache: impl FnOnce(&Path) -> Result<Arc<NostrLMDB>>,
     ) -> Self {
         Self::load(db, data_dir, open_cache).unwrap_or_else(|e| {
             tracing::error!(error = %e, "remote coordination settings failed to load");
@@ -163,13 +241,16 @@ impl NostrSettings {
             identity_sink: None,
             coordination_broadcasts: RwLock::new(HashMap::new()),
             unavailable: Some(reason),
+            cache: None,
+            unlocked: None,
+            open_failed: false,
         }
     }
 
     fn load(
         db: Arc<Mutex<SqliteConnection>>,
         data_dir: &Path,
-        open_cache: impl FnOnce(&Path) -> Result<()>,
+        open_cache: impl FnOnce(&Path) -> Result<Arc<NostrLMDB>>,
     ) -> Result<Self> {
         let settings: Persisted<NostrSettingsState> = {
             let mut conn = db.lock().unwrap();
@@ -190,7 +271,10 @@ impl NostrSettings {
             }
         }
 
-        open_cache(data_dir)?;
+        let cache = RelayCache {
+            db: open_cache(data_dir)?,
+            data_dir: data_dir.to_path_buf(),
+        };
 
         Ok(Self {
             settings,
@@ -198,6 +282,9 @@ impl NostrSettings {
             identity_sink: None,
             coordination_broadcasts,
             unavailable: None,
+            cache: Some(cache),
+            unlocked: None,
+            open_failed: false,
         })
     }
 
@@ -266,20 +353,50 @@ impl NostrSettings {
         self.settings.pubkey()
     }
 
+    /// Who the stored identity is. It's readable while the secret stays sealed.
     #[frb(sync)]
-    pub fn current_identity(&self) -> Option<NostrIdentity> {
-        self.settings.identity.clone()
+    pub fn identity_info(&self) -> Option<IdentityInfo> {
+        let (pubkey, mode) = match &self.settings.identity {
+            StoredIdentity::Sealed(sealed) => (sealed.pubkey, sealed.mode.clone()),
+            StoredIdentity::Legacy(identity) => {
+                (identity.public_key().ok()?, IdentityMode::of(identity))
+            }
+            StoredIdentity::None | StoredIdentity::Unreadable => return None,
+        };
+        Some(match mode {
+            IdentityMode::Generated { name, created_at } => IdentityInfo::Generated {
+                pubkey,
+                name,
+                created_at,
+            },
+            IdentityMode::Imported { cached_profile } => IdentityInfo::Imported {
+                pubkey,
+                cached_profile,
+            },
+        })
     }
 
-    /// Idempotent invisible bootstrap for primary flows: returns the existing
-    /// identity unchanged if present, otherwise generates and persists a fresh
-    /// private `Generated` identity without prompting for Nostr account setup.
+    #[frb(sync)]
+    pub fn identity_status(&self) -> IdentityStatus {
+        match &self.settings.identity {
+            StoredIdentity::None => IdentityStatus::None,
+            StoredIdentity::Unreadable => IdentityStatus::Unreadable,
+            _ if self.unlocked.is_some() => IdentityStatus::Unlocked,
+            _ if self.open_failed => IdentityStatus::Unreadable,
+            StoredIdentity::Sealed(_) | StoredIdentity::Legacy(_) => IdentityStatus::Locked,
+        }
+    }
+
+    /// Opens the stored identity, or makes a private `Generated` one when none is stored. Primary
+    /// flows call this, so the user never sees an account setup step. A stored identity that won't
+    /// open is an error, and it's never replaced here.
     pub fn ensure_generated_identity(
         &mut self,
+        key: SymmetricKey,
         display_name: Option<String>,
     ) -> Result<NostrIdentity> {
-        if let Some(existing) = self.settings.identity.clone() {
-            return Ok(existing);
+        if let Some(identity) = self.unlock(key)? {
+            return Ok(identity);
         }
         let name = display_name
             .as_deref()
@@ -292,96 +409,181 @@ impl NostrSettings {
             name,
             created_at: now_secs(),
         };
-        self.write(|st, update| st.set_identity(Some(identity.clone()), update))?;
-        self.emit_identity();
+        self.store_identity(&identity, key)?;
         tracing::info!("bootstrapped generated remote coordination identity");
         Ok(identity)
+    }
+
+    /// Opens the stored identity with the platform key. `None` means no identity is stored. A
+    /// plaintext identity from before sealing is sealed here, and the database is vacuumed so its
+    /// text doesn't linger in free pages.
+    fn unlock(&mut self, key: SymmetricKey) -> Result<Option<NostrIdentity>> {
+        if let Some(identity) = &self.unlocked {
+            return Ok(Some(identity.clone()));
+        }
+        let identity = match &self.settings.identity {
+            StoredIdentity::None => return Ok(None),
+            StoredIdentity::Unreadable => {
+                return Err(anyhow!("The stored coordination key can't be read."))
+            }
+            StoredIdentity::Sealed(sealed) => match sealed.open(key) {
+                Ok(identity) => identity,
+                Err(e) => {
+                    self.open_failed = true;
+                    return Err(e);
+                }
+            },
+            StoredIdentity::Legacy(identity) => {
+                let identity = identity.clone();
+                let sealed = SealedIdentity::seal(&identity, key)?;
+                self.write(|st, update| {
+                    st.set_sealed_identity(Some(sealed), update);
+                    Ok(())
+                })?;
+                self.vacuum();
+                tracing::info!("sealed the plaintext remote coordination identity");
+                identity
+            }
+        };
+        self.unlocked = Some(identity.clone());
+        Ok(Some(identity))
+    }
+
+    /// Rewrites the whole database, which drops old row text from free pages.
+    fn vacuum(&self) {
+        let conn = self.db.lock().unwrap();
+        if let Err(e) = conn.execute_batch("VACUUM") {
+            tracing::error!(error = %e, "couldn't vacuum the database after sealing the identity");
+        }
+    }
+
+    /// Seals and saves a new identity, replacing whatever was stored.
+    fn store_identity(&mut self, identity: &NostrIdentity, key: SymmetricKey) -> Result<()> {
+        let sealed = SealedIdentity::seal(identity, key)?;
+        self.write(|st, update| {
+            st.set_sealed_identity(Some(sealed), update);
+            Ok(())
+        })?;
+        self.unlocked = Some(identity.clone());
+        self.open_failed = false;
+        self.emit_identity();
+        Ok(())
+    }
+
+    /// Changes how the sealed identity presents itself. The secret stays sealed, so this needs no
+    /// key.
+    fn set_identity_mode(
+        &mut self,
+        change: impl FnOnce(&IdentityMode) -> Result<IdentityMode>,
+    ) -> Result<()> {
+        let sealed = match &self.settings.identity {
+            StoredIdentity::Sealed(sealed) => sealed.clone(),
+            StoredIdentity::Legacy(_) => {
+                return Err(anyhow!(
+                    "Unlock the coordination key before editing the identity."
+                ))
+            }
+            StoredIdentity::None | StoredIdentity::Unreadable => {
+                return Err(anyhow!("no identity configured"))
+            }
+        };
+        let mode = change(&sealed.mode)?;
+        let updated = sealed.with_mode(mode.clone());
+        self.write(|st, update| {
+            st.set_sealed_identity(Some(updated), update);
+            Ok(())
+        })?;
+        if let Some(identity) = &self.unlocked {
+            self.unlocked = Some(mode.with_nsec(identity_nsec(identity)));
+        }
+        self.emit_identity();
+        Ok(())
     }
 
     /// Update the local display name on an existing `Generated` identity without
     /// rotating its secret key.
     pub fn update_generated_display_name(&mut self, name: String) -> Result<()> {
-        let trimmed = name.trim();
+        let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
             return Err(anyhow!("display name must not be empty"));
         }
-        let updated = match self.settings.identity.as_ref() {
-            Some(NostrIdentity::Generated { nsec, .. }) => NostrIdentity::Generated {
-                nsec: nsec.clone(),
-                name: trimmed.to_string(),
+        self.set_identity_mode(|mode| match mode {
+            IdentityMode::Generated { .. } => Ok(IdentityMode::Generated {
+                name: trimmed,
                 created_at: now_secs(),
-            },
-            Some(NostrIdentity::Imported { .. }) => {
-                return Err(anyhow!(
-                    "cannot edit display name on an imported Nostr identity"
-                ));
+            }),
+            IdentityMode::Imported { .. } => Err(anyhow!(
+                "cannot edit display name on an imported Nostr identity"
+            )),
+        })
+    }
+
+    /// Saves a freshly fetched public profile for an `Imported` identity. The secret stays
+    /// sealed and untouched.
+    pub fn update_imported_profile(&mut self, cached_public_profile: NostrProfile) -> Result<()> {
+        self.set_identity_mode(|mode| match mode {
+            IdentityMode::Imported { .. } => Ok(IdentityMode::Imported {
+                cached_profile: cached_public_profile,
+            }),
+            IdentityMode::Generated { .. } => {
+                Err(anyhow!("only an imported identity has a public profile"))
             }
-            None => return Err(anyhow!("no identity configured")),
-        };
-        self.write(|st, update| st.set_identity(Some(updated), update))?;
-        self.emit_identity();
-        Ok(())
+        })
     }
 
     /// Generate a fresh private `Generated` identity (Advanced Settings / explicit reset).
-    pub fn generate_new_identity(&mut self, name: String) -> Result<String> {
+    pub fn generate_new_identity(&mut self, key: SymmetricKey, name: String) -> Result<()> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(anyhow!("display name must not be empty"));
         }
-        let nsec = Nsec::generate();
-        let nsec_str = nsec.0.clone();
         let identity = NostrIdentity::Generated {
-            nsec,
+            nsec: Nsec::generate(),
             name: trimmed.to_string(),
             created_at: now_secs(),
         };
-        self.write(|st, update| st.set_identity(Some(identity), update))?;
-        self.emit_identity();
+        self.store_identity(&identity, key)?;
         tracing::info!("generated new remote coordination identity");
-        Ok(nsec_str)
+        Ok(())
     }
 
     /// Advanced Settings: import an existing `nsec` with optional cached profile.
     pub fn set_imported_identity(
         &mut self,
+        key: SymmetricKey,
         nsec: String,
         cached_public_profile: Option<NostrProfile>,
     ) -> Result<()> {
-        let nsec = Nsec::parse(nsec)?;
         let identity = NostrIdentity::Imported {
-            nsec,
+            nsec: Nsec::parse(nsec)?,
             cached_profile: cached_public_profile.unwrap_or_default(),
         };
-        self.write(|st, update| st.set_identity(Some(identity), update))?;
-        self.emit_identity();
+        self.store_identity(&identity, key)?;
         tracing::info!("imported external Nostr identity");
         Ok(())
     }
 
+    /// Deletes the identity and wipes the relay cache, which holds the group messages and member
+    /// profiles this identity saw. The platform key stays, and so do the wallets' share owners
+    /// and the network settings.
     pub fn clear_identity(&mut self) -> Result<()> {
-        self.write(|st, update| st.set_identity(None, update))?;
+        self.write(|st, update| {
+            st.set_sealed_identity(None, update);
+            Ok(())
+        })?;
+        self.unlocked = None;
+        self.open_failed = false;
         self.emit_identity();
+        if let Some(cache) = &self.cache {
+            futures::executor::block_on(cache.purge())?;
+        }
         tracing::info!("cleared remote coordination identity");
         Ok(())
     }
 
     #[frb(sync)]
-    pub fn get_nsec(&self) -> Result<String> {
-        self.settings
-            .identity
-            .as_ref()
-            .map(|id| match id {
-                NostrIdentity::Imported { nsec, .. } | NostrIdentity::Generated { nsec, .. } => {
-                    nsec.0.clone()
-                }
-            })
-            .ok_or_else(|| anyhow!("no Nostr identity configured"))
-    }
-
-    #[frb(sync)]
     pub fn has_identity(&self) -> bool {
-        self.settings.identity.is_some()
+        self.settings.identity != StoredIdentity::None
     }
 
     /// Custom user-configured relay URLs (empty means app defaults are used).
@@ -457,7 +659,7 @@ impl NostrSettings {
     /// A member's profile from the local relay cache. Reads the cache directly, so looking up a
     /// name never connects to a relay.
     pub async fn cached_profile(&self, pubkey: PublicKey) -> Option<NostrProfile> {
-        let database = get_nostr_lmdb().ok()?;
+        let database = &self.cache.as_ref()?.db;
         match database.metadata(pubkey.into()).await {
             Ok(Some(metadata)) => Some(NostrProfile::from_metadata(pubkey, metadata)),
             _ => None,
@@ -525,6 +727,14 @@ impl NostrSettings {
         }
         let mut conn = self.db.lock().unwrap();
         self.settings.mutate2(&mut *conn, change)
+    }
+}
+
+fn identity_nsec(identity: &NostrIdentity) -> Nsec {
+    match identity {
+        NostrIdentity::Imported { nsec, .. } | NostrIdentity::Generated { nsec, .. } => {
+            nsec.clone()
+        }
     }
 }
 
@@ -866,7 +1076,7 @@ impl NostrClient {
 
     pub async fn connect_to_channel(
         &self,
-        identity: NostrIdentity,
+        identity: &NostrIdentity,
         params: &ChannelConnectionParams,
     ) -> Result<ChannelHandle> {
         let key_context = params.key_context.clone();
@@ -878,7 +1088,7 @@ impl NostrClient {
             bcast: Broadcast::<ChannelEvent>::default(),
             key_context,
             nostr_client: self.client.clone(),
-            identity,
+            identity: identity.clone(),
             pending: tokio::sync::Mutex::new(Some(channel_client)),
             inner: tokio::sync::OnceCell::new(),
             closed: AtomicBool::new(false),
@@ -921,7 +1131,7 @@ impl NostrClient {
     /// only trust this identity's creation event.
     pub async fn create_remote_lobby(
         &self,
-        identity: NostrIdentity,
+        identity: &NostrIdentity,
         key_name: String,
         purpose: KeyPurpose,
     ) -> Result<self::remote_keygen::RemoteLobbyHandle> {
@@ -933,7 +1143,12 @@ impl NostrClient {
         let init_event = lobby_client.build_creation_event(&keys, &metadata).await?;
         let (bridge, sink) = self::remote_keygen::RemoteLobbyHandle::build_bridge();
         let handle = lobby_client
-            .run(self.client.clone(), identity, Some(init_event), sink)
+            .run(
+                self.client.clone(),
+                identity.clone(),
+                Some(init_event),
+                sink,
+            )
             .await?;
         Ok(self::remote_keygen::RemoteLobbyHandle::new(
             handle,
@@ -946,7 +1161,7 @@ impl NostrClient {
 
     pub async fn join_remote_lobby(
         &self,
-        identity: NostrIdentity,
+        identity: &NostrIdentity,
         invite: LobbyInvite,
     ) -> Result<self::remote_keygen::RemoteLobbyHandle> {
         let keys = identity.keys()?;
@@ -954,7 +1169,7 @@ impl NostrClient {
         let lobby_client = LobbyClient::new(invite);
         let (bridge, sink) = self::remote_keygen::RemoteLobbyHandle::build_bridge();
         let handle = lobby_client
-            .run(self.client.clone(), identity, None, sink)
+            .run(self.client.clone(), identity.clone(), None, sink)
             .await?;
         Ok(self::remote_keygen::RemoteLobbyHandle::new(
             handle,
@@ -968,7 +1183,7 @@ impl NostrClient {
     /// Opens a recovery lobby led by `identity`. Its invite link names the leader.
     pub async fn create_remote_recovery_lobby(
         &self,
-        identity: NostrIdentity,
+        identity: &NostrIdentity,
         key_name: String,
         purpose: KeyPurpose,
         threshold_hint: Option<u16>,
@@ -984,11 +1199,16 @@ impl NostrClient {
         let client =
             RecoveryLobbyClient::new(new_lobby_invite(&identity.keys()?)).with_metadata(metadata);
         let invite_link = client.invite_link();
-        let init_event = client.build_creation_event(&identity).await?;
+        let init_event = client.build_creation_event(identity).await?;
         let bridge = RecoveryBridge::new();
         let sink = bridge.sink();
         let inner = client
-            .run(self.client.clone(), identity, Some(init_event), sink)
+            .run(
+                self.client.clone(),
+                identity.clone(),
+                Some(init_event),
+                sink,
+            )
             .await?;
 
         let broadcast = await_first_state(&bridge).await?;
@@ -1003,7 +1223,7 @@ impl NostrClient {
 
     pub async fn join_remote_recovery_lobby(
         &self,
-        identity: NostrIdentity,
+        identity: &NostrIdentity,
         invite: LobbyInvite,
     ) -> Result<self::remote_recovery::RemoteRecoveryLobbyHandle> {
         use self::remote_recovery::{RecoveryBridge, RemoteRecoveryLobbyHandle};
@@ -1014,7 +1234,7 @@ impl NostrClient {
         let bridge = RecoveryBridge::new();
         let sink = bridge.sink();
         let inner = client
-            .run(self.client.clone(), identity, None, sink)
+            .run(self.client.clone(), identity.clone(), None, sink)
             .await?;
 
         let broadcast = await_first_state(&bridge).await?;
@@ -1204,31 +1424,16 @@ async fn await_first_state(
 // FRB mirrors & value helpers
 // ============================================================================
 
-pub use frostsnap_nostr::{NostrIdentity, Nsec};
+/// An identity with its secret. Dart holds it as an opaque handle, so the secret never reaches the
+/// Dart heap.
+pub use frostsnap_nostr::NostrIdentity;
+use frostsnap_nostr::Nsec;
 
-#[frb(mirror(Nsec), non_opaque)]
-pub struct _Nsec(pub String);
-
-#[frb(external)]
-impl Nsec {
-    #[frb(sync)]
-    pub fn generate() -> Self {}
-
-    #[frb(sync)]
-    pub fn parse(_s: String) -> Result<Self> {}
-}
-
-#[frb(mirror(NostrIdentity), non_opaque)]
-pub enum _NostrIdentity {
-    Imported {
-        nsec: Nsec,
-        cached_profile: NostrProfile,
-    },
-    Generated {
-        nsec: Nsec,
-        name: String,
-        created_at: u64,
-    },
+/// Whether `nsec` is a valid bech32 secret key. The import dialog checks this before it fetches a
+/// profile.
+#[frb(sync)]
+pub fn is_valid_nsec(nsec: String) -> bool {
+    Nsec::parse(nsec).is_ok()
 }
 
 /// Derive the public key from a `NostrIdentity`, failing closed if its `Nsec` is invalid.
@@ -1740,26 +1945,23 @@ mod tests {
         assert!(identity_pubkey(&bad).is_err());
     }
 
+    const KEY: SymmetricKey = SymmetricKey([3; 32]);
+    const OTHER_KEY: SymmetricKey = SymmetricKey([4; 32]);
+
     #[test]
     fn ensure_generated_identity_is_idempotent() {
-        let tmp = std::env::temp_dir().join(format!(
-            "frostsnap-nostr-settings-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(&tmp);
-        let db = Arc::new(Mutex::new(SqliteConnection::open_in_memory().unwrap()));
-        let mut settings = NostrSettings::new(db, tmp.clone());
+        let (mut settings, _db) = working_settings();
 
         assert!(!settings.has_identity());
         let first = settings
-            .ensure_generated_identity(Some("  Alice  ".into()))
+            .ensure_generated_identity(KEY, Some("  Alice  ".into()))
             .unwrap();
         let first_pk = identity_pubkey(&first).unwrap();
         assert!(settings.has_identity());
         assert_eq!(settings.current(), Some(first_pk));
 
         let second = settings
-            .ensure_generated_identity(Some("Bob".into()))
+            .ensure_generated_identity(KEY, Some("Bob".into()))
             .unwrap();
         assert_eq!(first, second);
         assert_eq!(settings.current(), Some(first_pk));
@@ -1768,12 +1970,18 @@ mod tests {
             .update_generated_display_name("Alice Updated".into())
             .unwrap();
         assert_eq!(settings.current(), Some(first_pk));
-        match settings.current_identity().unwrap() {
+        match settings.identity_info().unwrap() {
+            IdentityInfo::Generated { name, pubkey, .. } => {
+                assert_eq!(name, "Alice Updated");
+                assert_eq!(pubkey, first_pk);
+            }
+            other => panic!("expected Generated identity, got {other:?}"),
+        }
+        // Channels joined after the rename publish the new name.
+        match settings.ensure_generated_identity(KEY, None).unwrap() {
             NostrIdentity::Generated { name, .. } => assert_eq!(name, "Alice Updated"),
             other => panic!("expected Generated identity, got {other:?}"),
         }
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -1847,7 +2055,7 @@ mod tests {
         assert!(settings
             .config_error()
             .is_some_and(|e| e.contains("Remote features are off")));
-        assert!(settings.ensure_generated_identity(None).is_err());
+        assert!(settings.ensure_generated_identity(KEY, None).is_err());
     }
 
     #[test]
@@ -1864,22 +2072,240 @@ mod tests {
         assert!(settings
             .config_error()
             .is_some_and(|e| e.contains("Remote features are off")));
-        assert!(settings.ensure_generated_identity(None).is_err());
+        assert!(settings.ensure_generated_identity(KEY, None).is_err());
     }
 
     #[test]
     fn a_failed_identity_write_is_written_on_the_retry() {
         let (mut settings, db) = working_settings();
         fail_inserts_into(&db, "nostr_settings");
-        assert!(settings.ensure_generated_identity(None).is_err());
-        assert!(
-            settings.current_identity().is_none(),
+        assert!(settings.ensure_generated_identity(KEY, None).is_err());
+        assert_eq!(
+            settings.identity_status(),
+            IdentityStatus::None,
             "memory must match disk"
         );
 
         allow_writes(&db);
-        let identity = settings.ensure_generated_identity(None).unwrap();
-        assert_eq!(reload(&db).identity, Some(identity));
+        let identity = settings.ensure_generated_identity(KEY, None).unwrap();
+        assert_eq!(stored_sealed(&db).open(KEY).unwrap(), identity);
+    }
+
+    fn stored_sealed(db: &Arc<Mutex<SqliteConnection>>) -> SealedIdentity {
+        match reload(db).identity {
+            StoredIdentity::Sealed(sealed) => sealed,
+            other => panic!("expected a sealed identity, got {other:?}"),
+        }
+    }
+
+    fn identity_row(db: &Arc<Mutex<SqliteConnection>>, key: &str) -> Option<String> {
+        db.lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM nostr_settings WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .ok()
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    }
+
+    fn unique_dir(name: &str) -> PathBuf {
+        let dir = settings_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_identity_row_is_sealed_on_unlock_and_vacuumed() {
+        let dir = unique_dir("legacy");
+        let path = dir.join("frostsnap.sqlite");
+        let nsec = Nsec::generate();
+        let legacy = NostrIdentity::Generated {
+            nsec: nsec.clone(),
+            name: "Alice".into(),
+            created_at: 1,
+        };
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        {
+            let mut conn = SqliteConnection::open(&path).unwrap();
+            <NostrSettingsState as frostsnap_coordinator::persist::Persist<_>>::migrate(&mut conn)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO nostr_settings (key, value) VALUES ('identity', ?1)",
+                [&legacy_json],
+            )
+            .unwrap();
+            // Older versions rewrote and deleted rows without secure_delete, which left copies
+            // of the nsec in free pages. A dropped table leaves the same kind of page behind.
+            conn.execute_batch("CREATE TABLE old_rows (value TEXT)")
+                .unwrap();
+            conn.execute("INSERT INTO old_rows (value) VALUES (?1)", [&legacy_json])
+                .unwrap();
+            conn.execute_batch("DROP TABLE old_rows").unwrap();
+            assert!(contains(&std::fs::read(&path).unwrap(), &nsec.0));
+        }
+        let conn = SqliteConnection::open(&path).unwrap();
+        conn.pragma_update(None, "secure_delete", "ON").unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let mut settings = NostrSettings::new(db.clone(), settings_dir());
+        assert_eq!(settings.identity_status(), IdentityStatus::Locked);
+
+        let unlocked = settings.ensure_generated_identity(KEY, None).unwrap();
+        assert_eq!(unlocked, legacy);
+        assert_eq!(settings.identity_status(), IdentityStatus::Unlocked);
+        assert_eq!(identity_row(&db, "identity"), None);
+        assert_eq!(stored_sealed(&db).open(KEY).unwrap(), unlocked);
+
+        drop(settings);
+        drop(db);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!contains(&raw, &nsec.0));
+        assert!(!contains(&raw, "nsec1"));
+    }
+
+    #[test]
+    fn unreadable_row_is_kept_and_reported() {
+        let (mut settings, db) = working_settings();
+        settings.ensure_generated_identity(KEY, None).unwrap();
+        let sealed_row = identity_row(&db, "identity_v1").unwrap();
+
+        // A later launch on a device whose keyring holds another key.
+        let mut settings = NostrSettings::new(db.clone(), settings_dir());
+        assert_eq!(settings.identity_status(), IdentityStatus::Locked);
+        assert!(settings.ensure_generated_identity(OTHER_KEY, None).is_err());
+        assert_eq!(settings.identity_status(), IdentityStatus::Unreadable);
+        assert_eq!(identity_row(&db, "identity_v1"), Some(sealed_row));
+
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE nostr_settings SET value = 'not json' WHERE key = 'identity_v1'",
+                [],
+            )
+            .unwrap();
+        let settings = NostrSettings::new(db.clone(), settings_dir());
+        assert_eq!(settings.identity_status(), IdentityStatus::Unreadable);
+        assert_eq!(
+            identity_row(&db, "identity_v1").as_deref(),
+            Some("not json")
+        );
+    }
+
+    #[test]
+    fn ensure_generated_identity_never_overwrites_an_unreadable_identity() {
+        let (mut settings, db) = working_settings();
+        settings.ensure_generated_identity(KEY, None).unwrap();
+        let sealed_row = identity_row(&db, "identity_v1");
+
+        let mut settings = NostrSettings::new(db.clone(), settings_dir());
+        assert!(settings.ensure_generated_identity(OTHER_KEY, None).is_err());
+        assert!(settings.ensure_generated_identity(OTHER_KEY, None).is_err());
+        assert_eq!(identity_row(&db, "identity_v1"), sealed_row);
+
+        // Only an explicit choice replaces the identity.
+        settings
+            .generate_new_identity(OTHER_KEY, "Alice".into())
+            .unwrap();
+        assert_eq!(settings.identity_status(), IdentityStatus::Unlocked);
+        assert_ne!(identity_row(&db, "identity_v1"), sealed_row);
+    }
+
+    #[test]
+    fn update_imported_profile_keeps_the_sealed_secret() {
+        let (mut settings, db) = working_settings();
+        let nsec = Nsec::generate();
+        settings
+            .set_imported_identity(KEY, nsec.0.clone(), None)
+            .unwrap();
+        let row = |db: &Arc<Mutex<SqliteConnection>>| -> serde_json::Value {
+            serde_json::from_str(&identity_row(db, "identity_v1").unwrap()).unwrap()
+        };
+        let before = row(&db);
+
+        let profile = NostrProfile {
+            name: Some("Bob".into()),
+            ..Default::default()
+        };
+        settings.update_imported_profile(profile.clone()).unwrap();
+        let after = row(&db);
+        assert_eq!(after["sealed"], before["sealed"]);
+        assert_ne!(after["mode"], before["mode"]);
+
+        let pubkey = nsec.public_key().unwrap();
+        assert_eq!(
+            settings.identity_info(),
+            Some(IdentityInfo::Imported {
+                pubkey,
+                cached_profile: profile.clone(),
+            })
+        );
+        let mut reloaded = NostrSettings::new(db.clone(), settings_dir());
+        assert_eq!(
+            reloaded.ensure_generated_identity(KEY, None).unwrap(),
+            NostrIdentity::Imported {
+                nsec,
+                cached_profile: profile,
+            }
+        );
+    }
+
+    #[test]
+    fn clear_identity_wipes_the_relay_cache_and_marks_it_for_purging() {
+        use futures::executor::block_on;
+        use nostr_sdk::prelude::{EventBuilder, Filter, Kind, Metadata, NostrDatabase};
+
+        let dir = unique_dir("clear");
+        let db = Arc::new(Mutex::new(SqliteConnection::open_in_memory().unwrap()));
+        let mut settings = NostrSettings::new_with_cache(db.clone(), &dir, |dir| {
+            open_nostr_lmdb(dir).map(Arc::new)
+        });
+        settings.ensure_generated_identity(KEY, None).unwrap();
+        let cache = settings.cache.as_ref().unwrap().db.clone();
+
+        let member = Keys::generate();
+        let message = EventBuilder::new(Kind::EncryptedDirectMessage, "sealed group message")
+            .sign_with_keys(&member)
+            .unwrap();
+        let profile = EventBuilder::metadata(&Metadata::new().name("Bob"))
+            .sign_with_keys(&member)
+            .unwrap();
+        for event in [&message, &profile] {
+            block_on(cache.save_event(event)).unwrap();
+        }
+        assert_eq!(block_on(cache.count(Filter::new())).unwrap(), 2);
+        let member_pubkey = PublicKey::from(member.public_key());
+        assert!(block_on(settings.cached_profile(member_pubkey)).is_some());
+
+        settings.clear_identity().unwrap();
+
+        assert_eq!(settings.identity_status(), IdentityStatus::None);
+        assert_eq!(reload(&db).identity, StoredIdentity::None);
+        assert_eq!(block_on(cache.count(Filter::new())).unwrap(), 0);
+        assert!(block_on(settings.cached_profile(member_pubkey)).is_none());
+        assert!(dir.join(NOSTR_LMDB_PURGE_MARKER).exists());
+    }
+
+    #[test]
+    fn the_purge_marker_deletes_the_old_relay_cache_on_open() {
+        let dir = unique_dir("purge");
+        let old_file = dir.join(NOSTR_LMDB_DIR).join("data.mdb");
+        std::fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+        std::fs::write(&old_file, b"freed pages of old group messages").unwrap();
+        std::fs::write(dir.join(NOSTR_LMDB_PURGE_MARKER), b"").unwrap();
+
+        let reopened = open_nostr_lmdb(&dir).unwrap();
+
+        assert!(!dir.join(NOSTR_LMDB_PURGE_MARKER).exists());
+        let fresh = std::fs::read(&old_file).unwrap();
+        assert!(!contains(&fresh, "old group messages"));
+        drop(reopened);
     }
 
     #[test]

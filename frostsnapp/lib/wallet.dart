@@ -390,15 +390,8 @@ class _RemoteWalletShellState extends State<_RemoteWalletShell> {
 
   Future<ChannelConnectionParams> _ensureIdentityThenConnect() async {
     final identity = await NostrContext.of(context).ensureIdentity(context);
-    if (identity == null) {
-      if (mounted) {
-        await NostrContext.of(context).nostrSettings.setCoordinationUiEnabled(
-          accessStructureRef: widget.accessStructureRef,
-          enabled: false,
-        );
-      }
-      throw StateError('coordination identity required for shared wallet');
-    }
+    // A locked keyring is usually temporary, so the wallet stays shared and shows a retry.
+    if (identity == null) throw const _CoordinationKeyLocked();
     if (!mounted) throw StateError('wallet closed while connecting');
     final settings = NostrContext.of(context).nostrSettings;
     final encryptionKey = await SecureKeyProvider.getEncryptionKey();
@@ -603,6 +596,14 @@ class _TxHistoryTrayState extends State<_TxHistoryTray> {
       ),
     );
   }
+}
+
+class _CoordinationKeyLocked implements Exception {
+  const _CoordinationKeyLocked();
+
+  @override
+  String toString() =>
+      "The coordination key is locked, so this shared wallet can't connect.";
 }
 
 class _ChatLoadFailed extends StatelessWidget {

@@ -26,6 +26,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
     private lateinit var channel: MethodChannel
     private var activity: Activity? = null
     private var pendingResult: Result? = null
+    private var pendingLabel: String = WALLET_KEY_LABEL
     private val TAG = "SecureKeyManager"
 
     companion object {
@@ -33,6 +34,10 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
         private const val KEY_ALIAS = "frostsnap-app-encryption"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val REQUEST_CODE_CONFIRM_DEVICE_CREDENTIALS = 1
+
+        // Each label derives its own 32-byte key from the one Keystore alias.
+        private const val WALLET_KEY_LABEL = "frostsnap-hmac-v0"
+        private const val NOSTR_IDENTITY_KEY_LABEL = "frostsnap-nostr-identity-v1"
     }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
@@ -46,7 +51,8 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
 
     override fun onMethodCall(call: MethodCall, result: Result) {
         when (call.method) {
-            "getOrCreateKey" -> getOrCreateKey(result)
+            "getOrCreateKey" -> getOrCreateKey(result, WALLET_KEY_LABEL)
+            "getNostrIdentityKey" -> getOrCreateKey(result, NOSTR_IDENTITY_KEY_LABEL)
             "requiresAuthentication" -> requiresAuthentication(result)
             "clearKey" -> clearKey(result)
             "deleteKey" -> deleteKey(result)
@@ -72,7 +78,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
         activity = null
     }
 
-    private fun getOrCreateKey(result: Result) {
+    private fun getOrCreateKey(result: Result, label: String) {
         val aliasExists =
             try {
                 val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
@@ -97,15 +103,15 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
             }
         }
 
-        deliverKeyBytes(result, allowAuthPrompt = true)
+        deliverKeyBytes(result, label, allowAuthPrompt = true)
     }
 
     // The initial fetch and the post-authentication retry both come through here so
     // both entry points classify failures the same way.
-    private fun deliverKeyBytes(result: Result?, allowAuthPrompt: Boolean) {
+    private fun deliverKeyBytes(result: Result?, label: String, allowAuthPrompt: Boolean) {
         val keyBytes =
             try {
-                getKeyBytes()
+                getKeyBytes(label)
             } catch (e: UserNotAuthenticatedException) {
                 // Almost certainly unreachable; kept defensively rather than because it is
                 // expected. Only keys minted under the old strict spec are auth-bound at all,
@@ -115,7 +121,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
                 // are not auth-bound and cannot raise this at all.
                 if (allowAuthPrompt && result != null) {
                     Log.d(TAG, "Key requires authentication")
-                    launchLockScreen(result)
+                    launchLockScreen(result, label)
                 } else {
                     reportKeyUseFailure(result, e)
                 }
@@ -126,7 +132,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
                 // is recoverable from it, so delete and recreate it; the wallets it held
                 // then read as wrong-key and drive per-wallet recovery.
                 Log.e(TAG, "Key permanently invalidated; healing", e)
-                healKey(result)
+                healKey(result, label)
                 return
             } catch (e: Exception) {
                 reportKeyUseFailure(result, e)
@@ -161,7 +167,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
         keyGenerator.generateKey()
     }
 
-    private fun healKey(result: Result?) {
+    private fun healKey(result: Result?, label: String) {
         val keyBytes =
             try {
                 val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
@@ -170,7 +176,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
                     keyStore.deleteEntry(KEY_ALIAS)
                 }
                 createKey()
-                getKeyBytes()
+                getKeyBytes(label)
             } catch (e: Exception) {
                 Log.e(TAG, "Key heal failed", e)
                 result?.error(
@@ -188,7 +194,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
         }
     }
 
-    private fun launchLockScreen(result: Result) {
+    private fun launchLockScreen(result: Result, label: String) {
         val activity = activity ?: run {
             result.error("NO_ACTIVITY", "Activity not available for authentication", null)
             return
@@ -199,7 +205,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
         if (!keyguardManager.isDeviceSecure) {
             // An auth-bound key whose lock screen was removed can never authenticate
             // again — a new lock screen is a new credential. Treat it as dead and heal.
-            healKey(result)
+            healKey(result, label)
             return
         }
 
@@ -210,6 +216,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
 
         if (intent != null) {
             pendingResult = result
+            pendingLabel = label
             activity.startActivityForResult(intent, REQUEST_CODE_CONFIRM_DEVICE_CREDENTIALS)
         } else {
             result.error("LOCK_SCREEN_ERROR", "Could not create lock screen intent", null)
@@ -223,7 +230,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
 
             if (resultCode == Activity.RESULT_OK) {
                 Log.i(TAG, "Lock screen authentication succeeded")
-                deliverKeyBytes(result, allowAuthPrompt = false)
+                deliverKeyBytes(result, pendingLabel, allowAuthPrompt = false)
             } else {
                 Log.w(TAG, "Lock screen authentication cancelled")
                 result?.error("AUTH_CANCELLED", "Authentication cancelled by user", null)
@@ -233,7 +240,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
         return false
     }
 
-    private fun getKeyBytes(): ByteArray? {
+    private fun getKeyBytes(label: String): ByteArray? {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE)
         keyStore.load(null)
 
@@ -244,8 +251,8 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(secretKey)
 
-        // Use a fixed input to ensure deterministic output
-        return mac.doFinal("frostsnap-hmac-v0".toByteArray())
+        // A fixed label per key makes the output deterministic
+        return mac.doFinal(label.toByteArray())
     }
 
     private fun requiresAuthentication(result: Result) {
@@ -262,7 +269,7 @@ class SecureKeyManager : FlutterPlugin, MethodCallHandler, ActivityAware, Plugin
             }
 
             // Try to use the key
-            getKeyBytes()
+            getKeyBytes(WALLET_KEY_LABEL)
             result.success(false) // Key can be accessed without authentication
         } catch (e: UserNotAuthenticatedException) {
             result.success(true) // Authentication required

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/nostr_chat/identity_dialogs.dart';
 import 'package:frostsnap/nostr_chat/nostr_profile.dart';
 import 'package:frostsnap/nostr_chat/nostr_state.dart';
 import 'package:frostsnap/src/rust/api/nostr.dart';
@@ -21,26 +22,23 @@ class _ProfileSettingsPageState extends State<ProfileSettingsPage> {
       body: MyProfileBuilder(
         builder: (context, pubkey, _) {
           final nostr = NostrContext.of(context);
-          final identity = nostr.nostrSettings.currentIdentity();
+          final status = nostr.nostrSettings.identityStatus();
+          final info = nostr.nostrSettings.identityInfo();
           return ListView(
             padding: const EdgeInsets.all(24),
             children: [
-              if (identity is NostrIdentity_Imported)
+              if (status == IdentityStatus.unreadable)
+                _LockedIdentitySection(onReplaced: () => setState(() {}))
+              else if (info is IdentityInfo_Imported)
                 _ImportedModeSection(
-                  key: ValueKey((
-                    'imported',
-                    identityPubkey(identity: identity).toHex(),
-                  )),
-                  identity: identity,
+                  key: ValueKey(('imported', info.pubkey.toHex())),
+                  info: info,
                   onRefreshed: () => setState(() {}),
                 )
-              else if (identity is NostrIdentity_Generated)
+              else if (info is IdentityInfo_Generated)
                 _GeneratedModeSection(
-                  key: ValueKey((
-                    'generated',
-                    identityPubkey(identity: identity).toHex(),
-                  )),
-                  identity: identity,
+                  key: ValueKey(('generated', info.pubkey.toHex())),
+                  info: info,
                   onUpdated: () => setState(() {}),
                 )
               else
@@ -64,13 +62,78 @@ class _ProfileSettingsPageState extends State<ProfileSettingsPage> {
   }
 }
 
+/// Edits to a stored identity that's still a plaintext row from before sealing need the
+/// identity unlocked first, which seals it. Returns false when the keyring refused.
+Future<bool> _readyToEdit(BuildContext context) async {
+  final nostr = NostrContext.of(context);
+  if (nostr.nostrSettings.identityStatus() != IdentityStatus.locked) {
+    return true;
+  }
+  return await nostr.ensureIdentity(context) != null;
+}
+
+class _LockedIdentitySection extends StatelessWidget {
+  final VoidCallback onReplaced;
+
+  const _LockedIdentitySection({required this.onReplaced});
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Icon(Icons.lock_outline, size: 48, color: theme.colorScheme.error),
+        const SizedBox(height: 12),
+        Text(
+          lockedIdentityTitle,
+          textAlign: TextAlign.center,
+          style: theme.textTheme.titleLarge,
+        ),
+        const SizedBox(height: 8),
+        Text(
+          lockedIdentityBody,
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 16),
+        Wrap(
+          alignment: WrapAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            OutlinedButton(
+              onPressed: () async {
+                if (await showImportIdentityDialog(context)) onReplaced();
+              },
+              child: const Text('Import key'),
+            ),
+            FilledButton.tonal(
+              onPressed: () async {
+                final replaced = await showGenerateIdentityDialog(
+                  context,
+                  replacingLockedKey: true,
+                );
+                if (replaced) onReplaced();
+              },
+              child: const Text('Create new identity'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
 class _GeneratedModeSection extends StatefulWidget {
-  final NostrIdentity_Generated identity;
+  final IdentityInfo_Generated info;
   final VoidCallback onUpdated;
 
   const _GeneratedModeSection({
     super.key,
-    required this.identity,
+    required this.info,
     required this.onUpdated,
   });
 
@@ -85,7 +148,7 @@ class _GeneratedModeSectionState extends State<_GeneratedModeSection> {
   @override
   void initState() {
     super.initState();
-    _nameController = TextEditingController(text: widget.identity.name);
+    _nameController = TextEditingController(text: widget.info.name);
   }
 
   @override
@@ -105,6 +168,7 @@ class _GeneratedModeSectionState extends State<_GeneratedModeSection> {
     }
     setState(() => _saving = true);
     try {
+      if (!await _readyToEdit(context) || !mounted) return;
       final nostr = NostrContext.of(context);
       await nostr.nostrSettings.updateGeneratedDisplayName(name: name);
       if (!mounted) return;
@@ -124,10 +188,10 @@ class _GeneratedModeSectionState extends State<_GeneratedModeSection> {
 
   @override
   Widget build(BuildContext context) {
-    final pubkey = identityPubkey(identity: widget.identity);
+    final pubkey = widget.info.pubkey;
     final profile = NostrProfile(
-      name: widget.identity.name,
-      displayName: widget.identity.name,
+      name: widget.info.name,
+      displayName: widget.info.name,
     );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -166,12 +230,12 @@ class _GeneratedModeSectionState extends State<_GeneratedModeSection> {
 }
 
 class _ImportedModeSection extends StatefulWidget {
-  final NostrIdentity_Imported identity;
+  final IdentityInfo_Imported info;
   final VoidCallback onRefreshed;
 
   const _ImportedModeSection({
     super.key,
-    required this.identity,
+    required this.info,
     required this.onRefreshed,
   });
 
@@ -188,8 +252,9 @@ class _ImportedModeSectionState extends State<_ImportedModeSection> {
     try {
       final nostr = NostrContext.of(context);
       final client = await nostr.nostrClient;
-      final pubkey = identityPubkey(identity: widget.identity);
-      final fresh = await client.refreshImportedProfile(pubkey: pubkey);
+      final fresh = await client.refreshImportedProfile(
+        pubkey: widget.info.pubkey,
+      );
       if (!mounted) return;
       if (fresh == null) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -197,9 +262,8 @@ class _ImportedModeSectionState extends State<_ImportedModeSection> {
         );
         return;
       }
-      final nsec = nostr.nostrSettings.getNsec();
-      await nostr.nostrSettings.setImportedIdentity(
-        nsec: nsec,
+      if (!await _readyToEdit(context) || !mounted) return;
+      await nostr.nostrSettings.updateImportedProfile(
         cachedPublicProfile: fresh,
       );
       if (!mounted) return;
@@ -220,8 +284,8 @@ class _ImportedModeSectionState extends State<_ImportedModeSection> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final pubkey = identityPubkey(identity: widget.identity);
-    final profile = widget.identity.cachedProfile;
+    final pubkey = widget.info.pubkey;
+    final profile = widget.info.cachedProfile;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -500,8 +564,7 @@ class _AdvancedIdentitySection extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final nostr = NostrContext.of(context);
-    final identity = nostr.nostrSettings.currentIdentity();
-    final pubkey = identity != null ? identityPubkey(identity: identity) : null;
+    final pubkey = nostr.nostrSettings.identityInfo()?.pubkey;
 
     return ExpansionTile(
       tilePadding: EdgeInsets.zero,
@@ -532,16 +595,20 @@ class _AdvancedIdentitySection extends StatelessWidget {
           leading: const Icon(Icons.key),
           title: const Text('Import existing nsec'),
           subtitle: const Text('Use an existing Nostr key instead'),
-          onTap: () => _importNsec(context),
+          onTap: () async {
+            if (await showImportIdentityDialog(context)) onChanged();
+          },
         ),
         ListTile(
           contentPadding: EdgeInsets.zero,
           leading: const Icon(Icons.refresh),
           title: const Text('Generate new private identity'),
           subtitle: const Text('Replace with a fresh unlinkable key'),
-          onTap: () => _generateNew(context),
+          onTap: () async {
+            if (await showGenerateIdentityDialog(context)) onChanged();
+          },
         ),
-        if (identity != null)
+        if (nostr.nostrSettings.hasIdentity())
           ListTile(
             contentPadding: EdgeInsets.zero,
             leading: Icon(Icons.delete_outline, color: theme.colorScheme.error),
@@ -555,205 +622,16 @@ class _AdvancedIdentitySection extends StatelessWidget {
     );
   }
 
-  Future<void> _importNsec(BuildContext context) async {
-    final controller = TextEditingController();
-    String? error;
-    bool busy = false;
-
-    final completed = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Import existing nsec'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Importing an existing Nostr key links your shared-wallet '
-                'identity to that Nostr profile and queries configured relays '
-                'once for its profile metadata.',
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: controller,
-                enabled: !busy,
-                decoration: InputDecoration(
-                  labelText: 'Enter nsec',
-                  hintText: 'nsec1...',
-                  border: const OutlineInputBorder(),
-                  errorText: error,
-                ),
-                autocorrect: false,
-                enableSuggestions: false,
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: busy
-                  ? null
-                  : () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: busy
-                  ? null
-                  : () async {
-                      final nsec = controller.text.trim();
-                      if (nsec.isEmpty) {
-                        setDialogState(() => error = 'Please enter an nsec');
-                        return;
-                      }
-                      try {
-                        Nsec.parse(s: nsec);
-                      } catch (_) {
-                        setDialogState(() => error = 'Invalid nsec format');
-                        return;
-                      }
-                      setDialogState(() {
-                        busy = true;
-                        error = null;
-                      });
-                      try {
-                        final nostr = NostrContext.of(context);
-                        final client = await nostr.nostrClient;
-                        final cached = await client.fetchProfileForImport(
-                          nsec: nsec,
-                        );
-                        await nostr.nostrSettings.setImportedIdentity(
-                          nsec: nsec,
-                          cachedPublicProfile: cached,
-                        );
-                        if (!dialogContext.mounted) return;
-                        Navigator.of(dialogContext).pop(true);
-                      } catch (e) {
-                        setDialogState(() {
-                          busy = false;
-                          error = '$e';
-                        });
-                      }
-                    },
-              child: busy
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Text('Import'),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    if (completed == true && context.mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('Nostr identity imported')));
-      onChanged();
-    }
-  }
-
-  Future<void> _generateNew(BuildContext context) async {
-    final controller = TextEditingController();
-    String? error;
-    bool busy = false;
-
-    final completed = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => AlertDialog(
-          title: const Text('Generate new identity'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'Replaces your current coordination key with a fresh private '
-                'one. Choose the display name other group members will see.',
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: controller,
-                enabled: !busy,
-                autofocus: true,
-                decoration: InputDecoration(
-                  labelText: 'Display name',
-                  errorText: error,
-                  border: const OutlineInputBorder(),
-                ),
-                textInputAction: TextInputAction.done,
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: busy
-                  ? null
-                  : () => Navigator.of(dialogContext).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: busy
-                  ? null
-                  : () async {
-                      final name = controller.text.trim();
-                      if (name.isEmpty) {
-                        setDialogState(
-                          () => error = 'Please enter a display name',
-                        );
-                        return;
-                      }
-                      setDialogState(() {
-                        busy = true;
-                        error = null;
-                      });
-                      try {
-                        final nostr = NostrContext.of(context);
-                        await nostr.nostrSettings.generateNewIdentity(
-                          name: name,
-                        );
-                        if (!dialogContext.mounted) return;
-                        Navigator.of(dialogContext).pop(true);
-                      } catch (e) {
-                        setDialogState(() {
-                          busy = false;
-                          error = '$e';
-                        });
-                      }
-                    },
-              child: busy
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Text('Generate'),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    if (completed == true && context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('New private identity generated')),
-      );
-      onChanged();
-    }
-  }
-
   Future<void> _clearIdentity(BuildContext context) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Clear stored identity?'),
         content: const Text(
-          'Removes the stored coordination key. A fresh private identity '
-          'will be created the next time you join or create a shared wallet.',
+          'This removes your coordination key and deletes cached group '
+          'messages and member profiles from this device. A fresh private '
+          'identity is created the next time you join or create a shared '
+          'wallet.',
         ),
         actions: [
           TextButton(
@@ -769,7 +647,7 @@ class _AdvancedIdentitySection extends StatelessWidget {
     );
     if (confirmed != true || !context.mounted) return;
     try {
-      await NostrContext.of(context).nostrSettings.clearIdentity();
+      await NostrContext.of(context).clearIdentity();
       if (!context.mounted) return;
       ScaffoldMessenger.of(
         context,

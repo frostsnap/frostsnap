@@ -5,6 +5,7 @@ mod device_list;
 mod frb_generated;
 pub mod logger;
 mod nostr_settings_state;
+mod sealed_identity;
 pub mod sink_wrap;
 
 pub use bitcoin::Network;

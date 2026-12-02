@@ -1,3 +1,4 @@
+use crate::sealed_identity::SealedIdentity;
 use anyhow::{anyhow, Result};
 use frostsnap_coordinator::persist::Persist;
 use frostsnap_core::{AccessStructureId, AccessStructureRef, KeyId};
@@ -8,9 +9,29 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::str::FromStr;
 
+/// The sealed identity's row. Its secret is sealed under a key from the platform key store.
+const IDENTITY_ROW: &str = "identity_v1";
+/// The plaintext identity rows from before sealing.
+const LEGACY_IDENTITY_ROW: &str = "identity";
+const LEGACY_NSEC_ROW: &str = "nsec";
+
+/// The identity as it was found on disk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum StoredIdentity {
+    #[default]
+    None,
+    /// Read from the `identity_v1` row. It needs the platform key to use.
+    Sealed(SealedIdentity),
+    /// The plaintext `identity` row from before sealing. The first unlock seals it.
+    Legacy(NostrIdentity),
+    /// A row that doesn't parse. It stays on disk until the user imports a key or creates a new
+    /// identity, so a bug or a newer format never costs the user their key.
+    Unreadable,
+}
+
 #[derive(Clone, Default)]
 pub struct NostrSettingsState {
-    pub identity: Option<NostrIdentity>,
+    pub identity: StoredIdentity,
     /// User-configured relay URLs. Empty means fall back to app defaults.
     pub relay_urls: Vec<String>,
     /// Optional SOCKS5 proxy (`host:port`, e.g. `127.0.0.1:9050` for Tor/Orbot).
@@ -81,7 +102,7 @@ pub fn merge_share_owners(existing: &ShareOwners, incoming: &ShareOwners) -> Sha
 impl std::fmt::Debug for NostrSettingsState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NostrSettingsState")
-            .field("has_identity", &self.identity.is_some())
+            .field("identity", &self.identity_kind())
             .field("relay_count", &self.relay_urls.len())
             .field("has_socks5_proxy", &self.socks5_proxy.is_some())
             .field("has_config_error", &self.config_error.is_some())
@@ -95,7 +116,20 @@ impl std::fmt::Debug for NostrSettingsState {
 
 impl NostrSettingsState {
     pub fn pubkey(&self) -> Option<PublicKey> {
-        self.identity.as_ref().and_then(|id| id.public_key().ok())
+        match &self.identity {
+            StoredIdentity::Sealed(sealed) => Some(sealed.pubkey),
+            StoredIdentity::Legacy(identity) => identity.public_key().ok(),
+            StoredIdentity::None | StoredIdentity::Unreadable => None,
+        }
+    }
+
+    fn identity_kind(&self) -> &'static str {
+        match self.identity {
+            StoredIdentity::None => "none",
+            StoredIdentity::Sealed(_) => "sealed",
+            StoredIdentity::Legacy(_) => "legacy",
+            StoredIdentity::Unreadable => "unreadable",
+        }
     }
 }
 
@@ -107,8 +141,10 @@ pub struct AccessStructureSettings {
 
 #[derive(Clone, PartialEq)]
 pub enum Mutation {
-    SetIdentity {
-        identity: Option<NostrIdentity>,
+    /// Writes or deletes the sealed identity. Either way, the plaintext rows from before sealing
+    /// go too.
+    SetSealedIdentity {
+        identity: Option<Box<SealedIdentity>>,
     },
     SetRelayUrls {
         relay_urls: Vec<String>,
@@ -130,9 +166,9 @@ pub enum Mutation {
 impl std::fmt::Debug for Mutation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Mutation::SetIdentity { identity } => f
-                .debug_struct("SetIdentity")
-                .field("present", &identity.is_some())
+            Mutation::SetSealedIdentity { identity } => f
+                .debug_struct("SetSealedIdentity")
+                .field("identity", identity)
                 .finish(),
             Mutation::SetRelayUrls { relay_urls } => f
                 .debug_struct("SetRelayUrls")
@@ -196,18 +232,14 @@ pub fn validate_socks5_proxy(proxy: Option<&str>) -> Result<Option<String>> {
 }
 
 impl NostrSettingsState {
-    /// Atomically replace the identity record.
-    pub fn set_identity(
+    /// Replaces the identity, or removes it with `None`. Any plaintext identity goes either way.
+    pub fn set_sealed_identity(
         &mut self,
-        identity: Option<NostrIdentity>,
+        identity: Option<SealedIdentity>,
         mutations: &mut Vec<Mutation>,
-    ) -> Result<()> {
-        if let Some(id) = &identity {
-            // Validate the nsec before staging so apply_mutation is infallible.
-            id.keys()?;
-        }
-        self.mutate(Mutation::SetIdentity { identity }, mutations);
-        Ok(())
+    ) {
+        let identity = identity.map(Box::new);
+        self.mutate(Mutation::SetSealedIdentity { identity }, mutations);
     }
 
     pub fn set_relay_urls(
@@ -332,8 +364,11 @@ impl NostrSettingsState {
 
     fn apply_mutation(&mut self, mutation: Mutation) {
         match mutation {
-            Mutation::SetIdentity { identity } => {
-                self.identity = identity;
+            Mutation::SetSealedIdentity { identity } => {
+                self.identity = match identity {
+                    Some(sealed) => StoredIdentity::Sealed(*sealed),
+                    None => StoredIdentity::None,
+                };
             }
             Mutation::SetRelayUrls { relay_urls } => {
                 self.relay_urls = relay_urls;
@@ -367,6 +402,47 @@ impl NostrSettingsState {
             } => {
                 self.share_owners.insert(access_structure_id, owners);
             }
+        }
+    }
+}
+
+/// Reads the sealed row, or the plaintext row from before sealing when there's no sealed one. A
+/// row that doesn't parse is reported and kept.
+fn load_identity(tx: &rusqlite::Transaction) -> StoredIdentity {
+    let row = |key: &str| {
+        tx.query_row(
+            "SELECT value FROM nostr_settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+    };
+    match row(IDENTITY_ROW) {
+        Ok(Some(text)) => match SealedIdentity::from_row(&text) {
+            Ok(sealed) => return StoredIdentity::Sealed(sealed),
+            Err(e) => {
+                tracing::error!(error = %e, "the stored nostr identity doesn't parse; keeping it");
+                return StoredIdentity::Unreadable;
+            }
+        },
+        Ok(None) => {}
+        Err(e) => {
+            tracing::error!(error = %e, "the stored nostr identity isn't text; keeping it");
+            return StoredIdentity::Unreadable;
+        }
+    }
+    match row(LEGACY_IDENTITY_ROW) {
+        Ok(Some(text)) => match serde_json::from_str::<NostrIdentity>(&text) {
+            Ok(identity) => StoredIdentity::Legacy(identity),
+            Err(_) => {
+                tracing::error!("the plaintext nostr identity doesn't parse; keeping it");
+                StoredIdentity::Unreadable
+            }
+        },
+        Ok(None) => StoredIdentity::None,
+        Err(e) => {
+            tracing::error!(error = %e, "the plaintext nostr identity isn't text; keeping it");
+            StoredIdentity::Unreadable
         }
     }
 }
@@ -408,26 +484,12 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
 
         // Tolerant of stale/corrupt rows so startup is never blocked.
         let tx = conn.transaction()?;
-        let identity_json: Option<String> = tx
-            .query_row(
-                "SELECT value FROM nostr_settings WHERE key = 'identity'",
-                [],
-                |row| row.get(0),
-            )
-            .ok();
-        state.identity = match identity_json {
-            Some(s) => match serde_json::from_str::<NostrIdentity>(&s) {
-                Ok(id) => Some(id),
-                Err(_) => {
-                    tracing::warn!("stored nostr identity row failed to deserialize; clearing");
-                    tx.execute("DELETE FROM nostr_settings WHERE key = 'identity'", [])?;
-                    None
-                }
-            },
-            None => None,
-        };
-        // Legacy standalone nsec row is no longer used — remove if present.
-        tx.execute("DELETE FROM nostr_settings WHERE key = 'nsec'", [])?;
+        state.identity = load_identity(&tx);
+        // A standalone nsec row predates the identity row, and nothing reads it.
+        tx.execute(
+            "DELETE FROM nostr_settings WHERE key = ?1",
+            params![LEGACY_NSEC_ROW],
+        )?;
 
         match tx
             .query_row(
@@ -548,20 +610,21 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
         let tx = conn.transaction()?;
         for mutation in mutations {
             match mutation {
-                Mutation::SetIdentity { identity } => {
+                Mutation::SetSealedIdentity { identity } => {
                     match identity {
-                        Some(id) => {
-                            let json = serde_json::to_string(&id)?;
-                            tx.execute(
-                                "INSERT OR REPLACE INTO nostr_settings (key, value) VALUES ('identity', ?1)",
-                                params![json],
-                            )?;
-                        }
-                        None => {
-                            tx.execute("DELETE FROM nostr_settings WHERE key = 'identity'", [])?;
-                        }
-                    }
-                    tx.execute("DELETE FROM nostr_settings WHERE key = 'nsec'", [])?;
+                        Some(sealed) => tx.execute(
+                            "INSERT OR REPLACE INTO nostr_settings (key, value) VALUES (?1, ?2)",
+                            params![IDENTITY_ROW, sealed.to_row()],
+                        )?,
+                        None => tx.execute(
+                            "DELETE FROM nostr_settings WHERE key = ?1",
+                            params![IDENTITY_ROW],
+                        )?,
+                    };
+                    tx.execute(
+                        "DELETE FROM nostr_settings WHERE key IN (?1, ?2)",
+                        params![LEGACY_IDENTITY_ROW, LEGACY_NSEC_ROW],
+                    )?;
                 }
                 Mutation::SetRelayUrls { relay_urls } => {
                     if relay_urls.is_empty() {
@@ -624,13 +687,53 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
 mod tests {
     use super::*;
     use frostsnap_coordinator::persist::Persist;
+    use frostsnap_core::SymmetricKey;
     use frostsnap_nostr::Nsec;
     use rusqlite::params;
+    use std::path::PathBuf;
+
+    const KEY: SymmetricKey = SymmetricKey([5; 32]);
 
     fn conn_with_schema() -> rusqlite::Connection {
         let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         <NostrSettingsState as Persist<rusqlite::Connection>>::migrate(&mut conn).unwrap();
         conn
+    }
+
+    fn file_conn_with_schema(name: &str) -> (rusqlite::Connection, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "frostsnap-nostr-state-{name}-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        <NostrSettingsState as Persist<rusqlite::Connection>>::migrate(&mut conn).unwrap();
+        (conn, path)
+    }
+
+    fn generated_identity() -> NostrIdentity {
+        NostrIdentity::Generated {
+            nsec: Nsec::generate(),
+            name: "Alice".into(),
+            created_at: 1234,
+        }
+    }
+
+    /// The forms a secret takes in text: the bech32 nsec and the scalar's hex.
+    fn secret_texts(identity: &NostrIdentity) -> [String; 2] {
+        let keys = identity.keys().unwrap();
+        let nsec = match identity {
+            NostrIdentity::Generated { nsec, .. } | NostrIdentity::Imported { nsec, .. } => {
+                nsec.0.clone()
+            }
+        };
+        [nsec, keys.secret_key().to_secret_hex()]
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
     }
 
     fn insert_row(conn: &mut rusqlite::Connection, key: &str, value: &str) {
@@ -654,28 +757,26 @@ mod tests {
     fn load_no_rows() {
         let mut conn = conn_with_schema();
         let state = NostrSettingsState::load(&mut conn, ()).unwrap();
-        assert!(state.identity.is_none());
+        assert_eq!(state.identity, StoredIdentity::None);
         assert!(state.relay_urls.is_empty());
         assert!(state.socks5_proxy.is_none());
     }
 
+    /// The plaintext row stays until the first unlock seals it, so a keyring failure can't lose
+    /// the key.
     #[test]
-    fn load_valid_new_format() {
+    fn a_plaintext_identity_loads_as_legacy_and_stays_on_disk() {
         let mut conn = conn_with_schema();
-        let nsec = Nsec::generate();
-        let id = NostrIdentity::Generated {
-            nsec,
-            name: "Alice".into(),
-            created_at: 1234,
-        };
+        let id = generated_identity();
         insert_row(&mut conn, "identity", &serde_json::to_string(&id).unwrap());
         let state = NostrSettingsState::load(&mut conn, ()).unwrap();
-        assert_eq!(state.identity.as_ref(), Some(&id));
-        assert!(state.pubkey().is_some());
+        assert_eq!(state.identity, StoredIdentity::Legacy(id.clone()));
+        assert_eq!(state.pubkey(), Some(id.public_key().unwrap()));
+        assert!(row_exists(&conn, "identity"));
     }
 
     #[test]
-    fn load_old_shape_identity_json_clears_row() {
+    fn an_old_shape_identity_is_kept_as_unreadable() {
         let mut conn = conn_with_schema();
         insert_row(
             &mut conn,
@@ -683,12 +784,12 @@ mod tests {
             r#"{"mode":"imported","pubkey":"0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20","cached_public_profile":null}"#,
         );
         let state = NostrSettingsState::load(&mut conn, ()).unwrap();
-        assert!(state.identity.is_none());
-        assert!(!row_exists(&conn, "identity"));
+        assert_eq!(state.identity, StoredIdentity::Unreadable);
+        assert!(row_exists(&conn, "identity"));
     }
 
     #[test]
-    fn load_new_format_with_invalid_nsec_clears_row() {
+    fn a_plaintext_identity_with_a_bad_nsec_is_kept_as_unreadable() {
         let mut conn = conn_with_schema();
         insert_row(
             &mut conn,
@@ -696,8 +797,17 @@ mod tests {
             r#"{"Generated":{"nsec":"not-a-real-nsec","name":"Bob","created_at":42}}"#,
         );
         let state = NostrSettingsState::load(&mut conn, ()).unwrap();
-        assert!(state.identity.is_none());
-        assert!(!row_exists(&conn, "identity"));
+        assert_eq!(state.identity, StoredIdentity::Unreadable);
+        assert!(row_exists(&conn, "identity"));
+    }
+
+    #[test]
+    fn a_sealed_row_that_does_not_parse_is_kept_as_unreadable() {
+        let mut conn = conn_with_schema();
+        insert_row(&mut conn, "identity_v1", "not json");
+        let state = NostrSettingsState::load(&mut conn, ()).unwrap();
+        assert_eq!(state.identity, StoredIdentity::Unreadable);
+        assert!(row_exists(&conn, "identity_v1"));
     }
 
     #[test]
@@ -705,8 +815,73 @@ mod tests {
         let mut conn = conn_with_schema();
         insert_row(&mut conn, "nsec", "nsec1anything");
         let state = NostrSettingsState::load(&mut conn, ()).unwrap();
-        assert!(state.identity.is_none());
+        assert_eq!(state.identity, StoredIdentity::None);
         assert!(!row_exists(&conn, "nsec"));
+    }
+
+    #[test]
+    fn sealed_identity_row_holds_no_secret() {
+        let (mut conn, path) = file_conn_with_schema("sealed-row");
+        let identities = [
+            generated_identity(),
+            NostrIdentity::Imported {
+                nsec: Nsec::generate(),
+                cached_profile: Default::default(),
+            },
+        ];
+        let mut state = NostrSettingsState::load(&mut conn, ()).unwrap();
+        for identity in &identities {
+            let mut mutations = Vec::new();
+            let sealed = SealedIdentity::seal(identity, KEY).unwrap();
+            state.set_sealed_identity(Some(sealed), &mut mutations);
+            state.persist_update(&mut conn, mutations).unwrap();
+
+            let value: String = conn
+                .query_row("SELECT value FROM nostr_settings", [], |row| row.get(0))
+                .unwrap();
+            assert!(!value.contains("nsec1"));
+            for secret in secret_texts(identity) {
+                assert!(!value.contains(&secret));
+            }
+        }
+        drop(conn);
+
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!contains(&raw, "nsec1"));
+        for identity in &identities {
+            for secret in secret_texts(identity) {
+                assert!(!contains(&raw, &secret));
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sealing_or_clearing_the_identity_drops_the_plaintext_rows() {
+        for sealed in [
+            Some(SealedIdentity::seal(&generated_identity(), KEY).unwrap()),
+            None,
+        ] {
+            let mut conn = conn_with_schema();
+            let legacy = generated_identity();
+            insert_row(
+                &mut conn,
+                "identity",
+                &serde_json::to_string(&legacy).unwrap(),
+            );
+            let mut state = NostrSettingsState::load(&mut conn, ()).unwrap();
+            insert_row(&mut conn, "nsec", "nsec1anything");
+
+            let mut mutations = Vec::new();
+            state.set_sealed_identity(sealed.clone(), &mut mutations);
+            state.persist_update(&mut conn, mutations).unwrap();
+
+            assert!(!row_exists(&conn, "identity"));
+            assert!(!row_exists(&conn, "nsec"));
+            assert_eq!(row_exists(&conn, "identity_v1"), sealed.is_some());
+            let reloaded = NostrSettingsState::load(&mut conn, ()).unwrap();
+            assert_eq!(reloaded.identity, state.identity);
+        }
     }
 
     #[test]
@@ -764,25 +939,26 @@ mod tests {
 
     #[test]
     fn debug_formatting_redacts_nsec() {
-        let nsec = Nsec::generate();
-        let raw_secret = nsec.0.clone();
+        let identity = generated_identity();
         let mut state = NostrSettingsState::default();
         let mut mutations = Vec::new();
-        state
-            .set_identity(
-                Some(NostrIdentity::Generated {
-                    nsec,
-                    name: "Alice".into(),
-                    created_at: 1,
-                }),
-                &mut mutations,
-            )
-            .unwrap();
+        let sealed = SealedIdentity::seal(&identity, KEY).unwrap();
+        state.set_sealed_identity(Some(sealed), &mut mutations);
 
         let state_debug = format!("{state:?}");
         let mut_debug = format!("{mutations:?}");
-        assert!(!state_debug.contains(&raw_secret));
-        assert!(!mut_debug.contains(&raw_secret));
+        for secret in secret_texts(&identity) {
+            assert!(!state_debug.contains(&secret));
+            assert!(!mut_debug.contains(&secret));
+        }
+
+        let legacy = NostrSettingsState {
+            identity: StoredIdentity::Legacy(identity.clone()),
+            ..Default::default()
+        };
+        for secret in secret_texts(&identity) {
+            assert!(!format!("{legacy:?}").contains(&secret));
+        }
     }
 
     #[test]
