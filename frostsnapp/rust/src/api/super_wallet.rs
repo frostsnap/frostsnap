@@ -11,11 +11,13 @@ use bitcoin::Transaction as RTransaction;
 use bitcoin::Txid;
 pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::chain_sync::WATCHED_PAST_NEXT;
 use frostsnap_coordinator::bitcoin::send::CoinChoice;
 pub use frostsnap_coordinator::bitcoin::wallet::AddressInfo;
 pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
 pub use frostsnap_coordinator::verify_address::VerifyAddressProtocolState;
+use frostsnap_core::tweak::{BitcoinAccount, BitcoinAccountKeychain};
 
 use frostsnap_core::{DeviceId, KeyId, MasterAppkey};
 use std::str::FromStr;
@@ -124,6 +126,51 @@ impl SuperWallet {
     #[frb(sync)]
     pub fn addresses_state(&self, master_appkey: MasterAppkey) -> Vec<AddressInfo> {
         self.inner.lock().unwrap().list_addresses(master_appkey)
+    }
+
+    /// The receive or change addresses for the address list, up to and including the next one,
+    /// with how many transactions touched each and what it still holds. The change row marked
+    /// next skips what in-flight signing sessions hold, as [`Self::commit_send`] does.
+    #[frb(sync)]
+    pub fn address_rows(
+        &self,
+        coord: RustAutoOpaque<Coordinator>,
+        master_appkey: MasterAppkey,
+        change: bool,
+    ) -> Vec<AddressRow> {
+        let reserved = coord
+            .blocking_read()
+            .0
+            .inner()
+            .reserved_change_indices(master_appkey, BitcoinAccount::default());
+        self.rows_reserving(master_appkey, change, reserved)
+    }
+
+    pub(crate) fn rows_reserving(
+        &self,
+        master_appkey: MasterAppkey,
+        change: bool,
+        reserved_change: impl IntoIterator<Item = u32>,
+    ) -> Vec<AddressRow> {
+        let keychain = if change {
+            BitcoinAccountKeychain::internal()
+        } else {
+            BitcoinAccountKeychain::external()
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .address_rows(master_appkey, keychain, reserved_change)
+            .into_iter()
+            .map(AddressRow::from)
+            .collect()
+    }
+
+    /// How many addresses past the next one the wallet asks its server about. A payment further
+    /// out is not seen until the wallet reaches it.
+    #[frb(sync)]
+    pub fn address_scan_ahead(&self) -> u32 {
+        WATCHED_PAST_NEXT
     }
 
     #[frb(sync)]
@@ -298,6 +345,36 @@ impl SuperWallet {
     }
 }
 
+/// One address as the address list shows it. A plain value on the Dart side, like
+/// [`super::coins::Coin`], so reading a row is not a call into Rust.
+#[derive(Debug, Clone)]
+#[frb(non_opaque, type_64bit_int)]
+pub struct AddressRow {
+    pub index: u32,
+    /// Formatted for the wallet's network.
+    pub address: String,
+    pub is_change: bool,
+    pub used: bool,
+    pub tx_count: u32,
+    /// Unspent value on the address, frozen coins included.
+    pub balance: u64,
+    pub is_next: bool,
+}
+
+impl From<frostsnap_coordinator::bitcoin::wallet::AddressRow> for AddressRow {
+    fn from(row: frostsnap_coordinator::bitcoin::wallet::AddressRow) -> Self {
+        Self {
+            index: row.index,
+            address: row.address.to_string(),
+            is_change: !row.external,
+            used: row.used,
+            tx_count: row.tx_count,
+            balance: row.balance,
+            is_next: row.is_next,
+        }
+    }
+}
+
 #[frb(mirror(AddressInfo), unignore, opaque)]
 pub struct _AddressInfo {
     pub index: u32,
@@ -330,6 +407,22 @@ impl super::coordinator::Coordinator {
 #[cfg(test)]
 mod test {
     use crate::test_wallet::TestWallet;
+
+    #[test]
+    fn address_rows_read_the_keychain_asked_for() {
+        let w = TestWallet::new();
+        w.fund(1, 20_000);
+
+        let receive = w.super_wallet.rows_reserving(w.master_appkey, false, []);
+        assert_eq!(receive.len(), 3, "receive #0 to the next one, #2");
+        assert!(receive.iter().all(|row| !row.is_change));
+        assert_eq!((receive[1].balance, receive[1].tx_count), (20_000, 1));
+        assert!(receive[2].is_next);
+
+        let change = w.super_wallet.rows_reserving(w.master_appkey, true, []);
+        assert!(change.iter().all(|row| row.is_change));
+        assert_eq!(change.iter().map(|row| row.balance).sum::<u64>(), 0);
+    }
 
     /// The app imports every PSBT through this, so it is where a PSBT spending a frozen coin has
     /// to be refused, and taken again once the coin is unfrozen.

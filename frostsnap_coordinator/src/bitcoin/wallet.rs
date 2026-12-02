@@ -470,6 +470,10 @@ impl CoordSuperWallet {
             Ok((changeset.is_empty(), changeset))
         })?;
         drop(db);
+        // A payment to it must be seen at once, not after some later update widens the window.
+        if !already_shared {
+            self.resync_monitoring(HashMap::new());
+        }
         Ok(already_shared)
     }
 
@@ -904,6 +908,39 @@ mod test {
                 xonly.into()
             )),
         );
+    }
+
+    /// Handing out an address past what the server watches has to widen the subscription at
+    /// once, or a payment to it goes unseen until some later update widens it.
+    #[test]
+    fn sharing_an_address_widens_what_the_server_watches() {
+        use bdk_electrum_streaming::ClientAction;
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let (client, mut handler) = chain_client(&db);
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let mut wallet =
+            CoordSuperWallet::load_or_init(db, bitcoin::Network::Bitcoin, client).unwrap();
+        wallet.list_addresses(master_appkey);
+        handler.drain_tracked();
+
+        let far = 120; // past the server's window
+        assert!(!wallet.mark_address_shared(master_appkey, far).unwrap());
+        let asked = handler
+            .drain_tracked()
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::AddDescriptor {
+                    keychain,
+                    next_index,
+                    ..
+                } if keychain == (master_appkey, BitcoinAccountKeychain::external()) => {
+                    Some(next_index)
+                }
+                _ => None,
+            })
+            .max();
+        assert_eq!(asked, Some(far + 1));
     }
 }
 
