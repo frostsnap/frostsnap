@@ -150,8 +150,13 @@ impl RecoveryLobbyState {
             Default::default();
         for share_ref in &finished.share_refs {
             if let Some(obs) = self.shares.iter().find(|o| o.event_id == *share_ref) {
-                let index =
-                    u32::try_from(obs.post.share_image.index).expect("share index fits u32");
+                let Ok(index) = u32::try_from(obs.post.share_image.index) else {
+                    tracing::warn!(
+                        event_id = %obs.event_id,
+                        "skipping share with index outside u32 range"
+                    );
+                    continue;
+                };
                 by_author.entry(obs.author).or_default().insert(index);
             }
         }
@@ -516,6 +521,10 @@ fn process_event(
     sink: &impl Sink<RecoveryLobbyEvent>,
     fingerprint: Fingerprint,
 ) {
+    if state.cancelled || state.finished.is_some() {
+        return;
+    }
+
     let event_id: EventId = inner_event.id.into();
     let author: PublicKey = inner_event.pubkey.into();
 
@@ -533,6 +542,10 @@ fn process_event(
             sink.send(snapshot(state, members));
         }
         RecoveryLobbyMessage::Share(post) => {
+            if u32::try_from(post.share_image.index).is_err() {
+                tracing::warn!(%event_id, %author, "Share has index outside u32 range; ignoring");
+                return;
+            }
             upsert_participant(state, author, inner_event.created_at.as_secs());
             let observed = ObservedShare {
                 event_id,
@@ -552,9 +565,6 @@ fn process_event(
         RecoveryLobbyMessage::Finish { share_refs } => {
             if author != state.leader {
                 tracing::warn!(%event_id, %author, "Finish from non-leader; ignoring");
-                return;
-            }
-            if state.finished.is_some() {
                 return;
             }
             let mut selected = Vec::with_capacity(share_refs.len());
@@ -600,9 +610,6 @@ fn process_event(
         RecoveryLobbyMessage::CancelLobby => {
             if author != state.leader {
                 tracing::warn!(%event_id, %author, "CancelLobby from non-leader; ignoring");
-                return;
-            }
-            if state.cancelled {
                 return;
             }
             state.cancelled = true;
@@ -870,5 +877,241 @@ mod tests {
         // matching ObservedShare in `shares`.
         add_participant(&mut state, me, vec![eid(0xA1)]);
         assert!(my_local_devices(&state, me).is_empty());
+    }
+
+    async fn recovery_event(keys: &nostr_sdk::Keys, msg: RecoveryLobbyMessage) -> Event {
+        ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, &msg, vec![])
+            .unwrap()
+            .prepare(keys)
+            .await
+            .unwrap()
+    }
+
+    fn poly_share_image(idx: u32) -> ShareImage {
+        use core::num::NonZeroU32;
+        use frostsnap_core::schnorr_fun::frost::ShareIndex;
+        use frostsnap_core::schnorr_fun::fun::{g, marker::*, s, Scalar, G};
+        let x = Scalar::<Public, Zero>::from(idx);
+        let a0 = Scalar::<Public, Zero>::from(5_u32);
+        let a1 = Scalar::<Public, Zero>::from(3_u32);
+        let v = s!(a0 + a1 * x);
+        ShareImage {
+            index: ShareIndex::from(NonZeroU32::new(idx).unwrap()),
+            image: g!(v * G).normalize(),
+        }
+    }
+
+    fn oversized_share_index() -> frostsnap_core::schnorr_fun::frost::ShareIndex {
+        use frostsnap_core::schnorr_fun::fun::{marker::*, Scalar};
+        let mut bytes = [0u8; 32];
+        // 2^32 in big-endian: strictly greater than u32::MAX.
+        bytes[27] = 1;
+        let idx = Scalar::<Public, Zero>::from_bytes(bytes)
+            .unwrap()
+            .non_zero()
+            .unwrap();
+        assert!(u32::try_from(idx).is_err());
+        idx
+    }
+
+    fn zero_fingerprint() -> Fingerprint {
+        Fingerprint {
+            bits_per_coeff: 0,
+            max_bits_total: 0,
+            tag: "test",
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_lobby_rejects_subsequent_finish_and_share() {
+        let leader = nostr_sdk::Keys::generate();
+        let joiner = nostr_sdk::Keys::generate();
+        let leader_pk: PublicKey = leader.public_key().into();
+
+        let mut state = base_state();
+        state.leader = leader_pk;
+
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let emitted = emitted.clone();
+            ().inspect(move |ev: &RecoveryLobbyEvent| emitted.lock().unwrap().push(ev.clone()))
+        };
+
+        let share1 = recovery_event(
+            &leader,
+            RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(1),
+                device_name: "d-1".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(1),
+                needs_consolidation: true,
+            }),
+        )
+        .await;
+        let share2 = recovery_event(
+            &joiner,
+            RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(2),
+                device_name: "d-2".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(2),
+                needs_consolidation: true,
+            }),
+        )
+        .await;
+        let cancel = recovery_event(&leader, RecoveryLobbyMessage::CancelLobby).await;
+        let finish = recovery_event(
+            &leader,
+            RecoveryLobbyMessage::Finish {
+                share_refs: vec![share1.id.into(), share2.id.into()],
+            },
+        )
+        .await;
+        let late_share = recovery_event(
+            &joiner,
+            RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(3),
+                device_name: "d-3".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(3),
+                needs_consolidation: true,
+            }),
+        )
+        .await;
+
+        let fp = zero_fingerprint();
+        process_event(&share1, &mut state, &[], &sink, fp);
+        process_event(&share2, &mut state, &[], &sink, fp);
+        process_event(&cancel, &mut state, &[], &sink, fp);
+        emitted.lock().unwrap().clear();
+
+        process_event(&finish, &mut state, &[], &sink, fp);
+        process_event(&late_share, &mut state, &[], &sink, fp);
+
+        assert!(state.cancelled);
+        assert!(
+            state.finished.is_none(),
+            "Finish after CancelLobby must be ignored"
+        );
+        assert_eq!(
+            state.shares.len(),
+            2,
+            "Share after CancelLobby must be ignored"
+        );
+        assert!(
+            emitted.lock().unwrap().is_empty(),
+            "no events should be emitted after CancelLobby"
+        );
+    }
+
+    #[tokio::test]
+    async fn finished_lobby_rejects_subsequent_cancel_and_share() {
+        let leader = nostr_sdk::Keys::generate();
+        let joiner = nostr_sdk::Keys::generate();
+        let leader_pk: PublicKey = leader.public_key().into();
+
+        let mut state = base_state();
+        state.leader = leader_pk;
+
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let emitted = emitted.clone();
+            ().inspect(move |ev: &RecoveryLobbyEvent| emitted.lock().unwrap().push(ev.clone()))
+        };
+
+        let share1 = recovery_event(
+            &leader,
+            RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(1),
+                device_name: "d-1".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(1),
+                needs_consolidation: true,
+            }),
+        )
+        .await;
+        let share2 = recovery_event(
+            &joiner,
+            RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(2),
+                device_name: "d-2".into(),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(2),
+                needs_consolidation: true,
+            }),
+        )
+        .await;
+        let finish = recovery_event(
+            &leader,
+            RecoveryLobbyMessage::Finish {
+                share_refs: vec![share1.id.into(), share2.id.into()],
+            },
+        )
+        .await;
+        let cancel = recovery_event(&leader, RecoveryLobbyMessage::CancelLobby).await;
+
+        let fp = zero_fingerprint();
+        process_event(&share1, &mut state, &[], &sink, fp);
+        process_event(&share2, &mut state, &[], &sink, fp);
+        process_event(&finish, &mut state, &[], &sink, fp);
+        assert!(state.finished.is_some());
+        emitted.lock().unwrap().clear();
+
+        process_event(&cancel, &mut state, &[], &sink, fp);
+        assert!(!state.cancelled, "CancelLobby after Finish must be ignored");
+        assert!(
+            emitted.lock().unwrap().is_empty(),
+            "no events should be emitted after Finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_u32_range_share_index_is_dropped_and_never_panics() {
+        use frostsnap_core::schnorr_fun::fun::{marker::Zero, Point};
+
+        let attacker = nostr_sdk::Keys::generate();
+        let big_index = oversized_share_index();
+        let bad_post = SharePost {
+            device_id: did(9),
+            device_name: "evil".into(),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: ShareImage {
+                index: big_index,
+                image: Point::<_, _, Zero>::zero(),
+            },
+            needs_consolidation: true,
+        };
+
+        // Wire path: process_event must drop Share posts whose index >= 2^32.
+        let mut state = base_state();
+        let bad_ev = recovery_event(&attacker, RecoveryLobbyMessage::Share(bad_post.clone())).await;
+        process_event(&bad_ev, &mut state, &[], &(), zero_fingerprint());
+        assert!(
+            state.shares.is_empty(),
+            "Share with index >= 2^32 must be rejected on arrival"
+        );
+
+        // Defense in depth: channel_participants must not panic even if state.shares
+        // directly contains an oversized index.
+        let alice = pk(1);
+        let bob = pk(2);
+        push_share(&mut state, eid(0x01), alice, did(1));
+        state.shares.push(ObservedShare {
+            event_id: eid(0x02),
+            author: bob,
+            post: bad_post,
+        });
+        state.finished = Some(FinishedRecovery {
+            access_structure_ref: AccessStructureRef {
+                key_id: frostsnap_core::KeyId([0; 32]),
+                access_structure_id: frostsnap_core::AccessStructureId([0; 32]),
+            },
+            share_refs: vec![eid(0x01), eid(0x02)],
+        });
+
+        let participants = state.channel_participants();
+        assert_eq!(participants.len(), 1);
+        assert_eq!(participants[0].pubkey, alice);
+        assert_eq!(participants[0].share_indices, vec![2]);
     }
 }
