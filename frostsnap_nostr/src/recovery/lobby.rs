@@ -1,4 +1,4 @@
-use crate::channel::{ChannelKeys, ChannelSecret};
+use crate::channel::{ChannelKeys, LobbyInvite};
 use crate::channel_runner::{
     decode_bincode, ChannelInfraEvent, ChannelMessageDraft, ChannelRunner, ChannelRunnerEvent,
     ChannelRunnerHandle, GroupMember, SendOutcome, BINCODE_CONFIG,
@@ -266,7 +266,7 @@ pub enum RecoveryCancelReason {
 
 pub struct RecoveryLobbyClient {
     channel_keys: ChannelKeys,
-    channel_secret: ChannelSecret,
+    invite: LobbyInvite,
     metadata: Option<RecoveryChannelMetadata>,
     /// FROST fingerprint used to verify reconstructed shared keys.
     /// Production callers stick with the default; tests use a
@@ -275,11 +275,12 @@ pub struct RecoveryLobbyClient {
 }
 
 impl RecoveryLobbyClient {
-    pub fn new(channel_secret: ChannelSecret) -> Self {
-        let channel_keys = ChannelKeys::from_channel_secret(&channel_secret);
+    /// The leader builds the invite from a random secret and its own pubkey. A joiner parses it
+    /// from the leader's link.
+    pub fn new(invite: LobbyInvite) -> Self {
         Self {
-            channel_keys,
-            channel_secret,
+            channel_keys: invite.channel_keys(),
+            invite,
             metadata: None,
             fingerprint: Fingerprint::default(),
         }
@@ -299,9 +300,9 @@ impl RecoveryLobbyClient {
         self
     }
 
-    /// `frostsnap://recovery/<hex>` invite link.
+    /// `frostsnap://recovery/<secret hex>/<leader pubkey hex>` invite link.
     pub fn invite_link(&self) -> String {
-        self.channel_secret.recovery_invite_link()
+        self.invite.recovery_link()
     }
 
     /// Build the NIP-28 `ChannelCreation` event carrying the stashed
@@ -333,8 +334,12 @@ impl RecoveryLobbyClient {
         sink: impl Sink<RecoveryLobbyEvent> + Clone + Sync,
     ) -> Result<RecoveryLobbyHandle> {
         let local_pubkey = identity.public_key()?;
+        // Only the leader in the invite may create the lobby. The check reads the author alone,
+        // so the leader's own malformed metadata still cancels the lobby.
+        let leader = self.invite.host;
         let mut runner = ChannelRunner::new(self.channel_keys.clone())
             .with_message_expiration(super::RECOVERY_MESSAGE_TTL)
+            .with_creation_check(move |event| PublicKey::from(event.pubkey) == leader)
             .with_identity(identity)?;
         if let Some(init) = init_event {
             runner = runner.with_init_event(init);
@@ -952,6 +957,107 @@ fn find_recovery(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    fn identity(keys: &nostr_sdk::Keys, name: &str) -> crate::NostrIdentity {
+        crate::NostrIdentity::Generated {
+            nsec: crate::Nsec(nostr_sdk::ToBech32::to_bech32(keys.secret_key()).unwrap()),
+            name: name.into(),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    #[derive(Clone)]
+    struct UnboundedSink(tokio::sync::mpsc::UnboundedSender<RecoveryLobbyEvent>);
+
+    impl Sink<RecoveryLobbyEvent> for UnboundedSink {
+        fn send(&self, event: RecoveryLobbyEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_from_a_non_leader_is_ignored() {
+        use crate::channel_runner::send_outer_at;
+        use nostr_relay_builder::MockRelay;
+
+        let relay = MockRelay::run().await.unwrap();
+        let connect = || async {
+            let client = Client::builder().build();
+            client.add_relay(relay.url().await).await.unwrap();
+            client.connect().await;
+            client
+        };
+        let leader = nostr_sdk::Keys::generate();
+        let attacker = nostr_sdk::Keys::generate();
+        let invite = LobbyInvite {
+            secret: crate::ChannelSecret([0x4b; 16]),
+            host: leader.public_key().into(),
+        };
+        let channel_keys = invite.channel_keys();
+        let builder =
+            RecoveryLobbyClient::new(invite.clone()).with_metadata(RecoveryChannelMetadata {
+                key_name: "wallet".into(),
+                purpose: KeyPurpose::Test,
+                threshold_hint: Some(2),
+            });
+        let attacker_creation = builder
+            .build_creation_event(&identity(&attacker, "attacker"))
+            .await
+            .unwrap();
+        let leader_creation = builder
+            .build_creation_event(&identity(&leader, "leader"))
+            .await
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let joiner_client = connect().await;
+        let mut notifications = joiner_client.notifications();
+        let _handle = RecoveryLobbyClient::new(invite)
+            .run(
+                joiner_client,
+                identity(&nostr_sdk::Keys::generate(), "joiner"),
+                None,
+                UnboundedSink(tx),
+            )
+            .await
+            .unwrap();
+
+        // The joiner handles the attacker's backdated creation event before the leader's.
+        let poster = connect().await;
+        let backdated = nostr_sdk::Timestamp::from_secs(nostr_sdk::Timestamp::now().as_secs() - 60);
+        let forged = send_outer_at(&poster, &channel_keys, &attacker_creation, backdated).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(nostr_sdk::RelayPoolNotification::Event { event, .. }) =
+                    notifications.recv().await
+                {
+                    if event.id == forged {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the forged creation event reached the joiner");
+        send_outer_at(
+            &poster,
+            &channel_keys,
+            &leader_creation,
+            nostr_sdk::Timestamp::now(),
+        )
+        .await;
+
+        let seen_leader = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(RecoveryLobbyEvent::StateChanged(snapshot)) = rx.recv().await {
+                    break snapshot.state.leader;
+                }
+            }
+        })
+        .await
+        .expect("the joiner saw a creation event");
+        assert_eq!(seen_leader, PublicKey::from(leader.public_key()));
+    }
 
     fn pk(byte: u8) -> PublicKey {
         PublicKey([byte; 32])

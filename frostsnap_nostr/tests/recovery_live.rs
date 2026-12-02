@@ -16,7 +16,10 @@ use frostsnap_nostr::recovery::{
     RecoveryChannelMetadata, RecoveryLobbyClient, RecoveryLobbyEvent, RecoveryLobbyHandle,
     RecoveryLobbyState, SharePost,
 };
-use frostsnap_nostr::{channel::ChannelSecret, EventId, NostrIdentity, Nsec, PublicKey};
+use frostsnap_nostr::{
+    channel::{ChannelSecret, LobbyInvite},
+    EventId, NostrIdentity, Nsec, PublicKey,
+};
 use nostr_relay_builder::prelude::*;
 use nostr_sdk::Client;
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
@@ -41,6 +44,19 @@ struct Participant {
     client: Client,
     identity: NostrIdentity,
     handle: RecoveryLobbyHandle,
+}
+
+/// Participant 0 leads every lobby here, so each invite names its key.
+fn lobby_invite(
+    secret: &ChannelSecret,
+    identity: &NostrIdentity,
+    participants: &[Participant],
+) -> LobbyInvite {
+    let leader = participants.first().map_or(identity, |p| &p.identity);
+    LobbyInvite {
+        secret: secret.clone(),
+        host: leader.public_key().unwrap(),
+    }
 }
 
 /// End-to-end: leader + 2 joiners each post a `SharePost` built from
@@ -100,7 +116,8 @@ async fn three_participant_recovery_convergence() {
         };
 
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let meta = RecoveryChannelMetadata {
                 key_name: "recovery-test".into(),
@@ -389,7 +406,8 @@ async fn finish_that_cannot_reconstruct_fails_verification() {
             created_at: 1_700_000_000 + i as u64,
         };
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let meta = RecoveryChannelMetadata {
                 key_name: "bogus-test".into(),
@@ -515,7 +533,8 @@ async fn recovery_completes_without_threshold_hint() {
             created_at: 1_700_000_000 + i as u64,
         };
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let meta = RecoveryChannelMetadata {
                 key_name: "no-hint-test".into(),
@@ -656,7 +675,8 @@ async fn junk_share_flood_stays_quick_and_honest_recovery_completes() {
             created_at: 1_700_000_000 + i as u64,
         };
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let with_meta = lobby_client.with_metadata(RecoveryChannelMetadata {
                 key_name: "flood-test".into(),
@@ -781,7 +801,8 @@ async fn quick_leave_and_return_marks_the_member_back() {
             created_at: 1_700_000_000 + i as u64,
         };
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let with_meta = lobby_client.with_metadata(RecoveryChannelMetadata {
                 key_name: "return-test".into(),
@@ -862,18 +883,19 @@ async fn a_member_who_reopens_after_a_burst_and_a_leave_shows_again() {
             created_at: 1_700_000_000 + i as u64,
         })
         .collect();
+    let leader = identities[0].public_key().unwrap();
+    let invite = LobbyInvite {
+        secret: channel_secret,
+        host: leader,
+    };
     let open = |index: usize| {
-        let (channel_secret, identity, tx) = (
-            channel_secret.clone(),
-            identities[index].clone(),
-            event_tx.clone(),
-        );
+        let (invite, identity, tx) = (invite.clone(), identities[index].clone(), event_tx.clone());
         let relay_url = relay_url.clone();
         async move {
             let client = Client::builder().build();
             client.add_relay(&relay_url).await.unwrap();
             client.connect().await;
-            let lobby_client = RecoveryLobbyClient::new(channel_secret)
+            let lobby_client = RecoveryLobbyClient::new(invite)
                 .with_fingerprint(TEST_FINGERPRINT)
                 .with_metadata(RecoveryChannelMetadata {
                     key_name: "reopen-test".into(),

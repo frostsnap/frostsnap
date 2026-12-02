@@ -1,4 +1,4 @@
-use crate::channel::{ChannelKeys, ChannelSecret};
+use crate::channel::{ChannelKeys, ChannelSecret, LobbyInvite};
 use crate::channel_runner::{
     decode_bincode, extract_e_tag, extract_strict_e_tags, ChannelInfraEvent, ChannelMessageDraft,
     ChannelRunner, ChannelRunnerEvent, ChannelRunnerHandle, GroupMember, SendOutcome,
@@ -476,20 +476,21 @@ async fn fetch_inner_events(
 
 pub struct LobbyClient {
     channel_keys: ChannelKeys,
-    channel_secret: ChannelSecret,
+    invite: LobbyInvite,
 }
 
 impl LobbyClient {
-    pub fn new(channel_secret: ChannelSecret) -> Self {
-        let channel_keys = ChannelKeys::from_channel_secret(&channel_secret);
+    /// The host builds the invite from a random secret and its own pubkey. A joiner parses it
+    /// from the host's link.
+    pub fn new(invite: LobbyInvite) -> Self {
         Self {
-            channel_keys,
-            channel_secret,
+            channel_keys: invite.channel_keys(),
+            invite,
         }
     }
 
     pub fn invite_link(&self) -> String {
-        self.channel_secret.keygen_invite_link()
+        self.invite.keygen_link()
     }
 
     pub async fn build_creation_event(
@@ -516,8 +517,12 @@ impl LobbyClient {
         // joiners need to publish an explicit Presence so others see them.
         let is_host = init_event.is_some();
         let local_nostr_keys = identity.keys()?;
+        // Only the host in the invite may create the lobby. The check reads the author alone,
+        // so the host's own malformed metadata still reaches the lobby.
+        let host = self.invite.host;
         let mut runner = ChannelRunner::new(self.channel_keys.clone())
             .with_message_expiration(KEYGEN_MESSAGE_TTL)
+            .with_creation_check(move |event| PublicKey::from(event.pubkey) == host)
             .with_identity(identity)?;
         if let Some(init) = init_event {
             runner = runner.with_init_event(init);
@@ -1863,17 +1868,108 @@ mod tests {
         builder.build(keys.public_key()).sign(keys).await.unwrap()
     }
 
+    #[tokio::test]
+    async fn creation_from_a_non_host_is_ignored() {
+        use crate::channel_runner::send_outer_at;
+        use nostr_relay_builder::MockRelay;
+
+        let relay = MockRelay::run().await.unwrap();
+        let connect = || async {
+            let client = Client::builder().build();
+            client.add_relay(relay.url().await).await.unwrap();
+            client.connect().await;
+            client
+        };
+        let host = Keys::generate();
+        let attacker = Keys::generate();
+        let invite = LobbyInvite {
+            secret: ChannelSecret([0x4a; 16]),
+            host: host.public_key().into(),
+        };
+        let channel_keys = invite.channel_keys();
+        let metadata = LobbyChannelMetadata {
+            key_name: "wallet".into(),
+            purpose: KeyPurpose::Test,
+        };
+        let client = LobbyClient::new(invite.clone());
+        let attacker_creation = client
+            .build_creation_event(&attacker, &metadata)
+            .await
+            .unwrap();
+        let host_creation = client.build_creation_event(&host, &metadata).await.unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let joiner = Keys::generate();
+        let joiner_client = connect().await;
+        let mut notifications = joiner_client.notifications();
+        let _handle = client
+            .run(
+                joiner_client,
+                crate::NostrIdentity::Generated {
+                    nsec: crate::Nsec(nostr_sdk::ToBech32::to_bech32(joiner.secret_key()).unwrap()),
+                    name: "joiner".into(),
+                    created_at: 1_700_000_000,
+                },
+                None,
+                UnboundedSink(tx),
+            )
+            .await
+            .unwrap();
+
+        // The joiner handles the attacker's backdated creation event before the host's.
+        let poster = connect().await;
+        let backdated = Timestamp::from_secs(Timestamp::now().as_secs() - 60);
+        let forged = send_outer_at(&poster, &channel_keys, &attacker_creation, backdated).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(nostr_sdk::RelayPoolNotification::Event { event, .. }) =
+                    notifications.recv().await
+                {
+                    if event.id == forged {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the forged creation event reached the joiner");
+        send_outer_at(&poster, &channel_keys, &host_creation, Timestamp::now()).await;
+
+        let initiator = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(LobbyEvent::LobbyChanged(snapshot)) = rx.recv().await {
+                    if let Some(initiator) = snapshot.state.initiator {
+                        break initiator;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the joiner saw a creation event");
+        assert_eq!(initiator, PublicKey::from(host.public_key()));
+    }
+
+    #[derive(Clone)]
+    struct UnboundedSink(tokio::sync::mpsc::UnboundedSender<LobbyEvent>);
+
+    impl Sink<LobbyEvent> for UnboundedSink {
+        fn send(&self, event: LobbyEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
     #[test]
     fn invite_link_uses_keygen_scheme() {
-        let secret = ChannelSecret([0x42; 16]);
-        let client = LobbyClient::new(secret.clone());
-        let link = client.invite_link();
+        let invite = LobbyInvite {
+            secret: ChannelSecret([0x42; 16]),
+            host: Keys::generate().public_key().into(),
+        };
+        let link = LobbyClient::new(invite.clone()).invite_link();
         assert!(
             link.starts_with("frostsnap://keygen/"),
             "unexpected link scheme: {link}"
         );
-        let parsed = crate::channel::parse_keygen_link(&link).unwrap();
-        assert_eq!(parsed.0, secret.0);
+        assert_eq!(crate::channel::parse_keygen_link(&link).unwrap(), invite);
     }
 
     #[tokio::test]
@@ -3555,5 +3651,94 @@ mod tests {
         }
         assert_eq!(waits.len(), REGISTER_LOOKUP_RETRIES as usize);
         assert!(waits.windows(2).all(|pair| pair[1] > pair[0]), "{waits:?}");
+    }
+
+    #[tokio::test]
+    async fn a_host_start_from_another_lobby_doesnt_block_a_start_here() {
+        use crate::channel_runner::send_outer_at;
+        use nostr_relay_builder::MockRelay;
+
+        let relay = MockRelay::run().await.unwrap();
+        let connect = || async {
+            let client = Client::builder().build();
+            client.add_relay(relay.url().await).await.unwrap();
+            client.connect().await;
+            client
+        };
+        let host = Keys::generate();
+        let identity = || crate::NostrIdentity::Generated {
+            nsec: crate::Nsec(nostr_sdk::ToBech32::to_bech32(host.secret_key()).unwrap()),
+            name: "host".into(),
+            created_at: 1_700_000_000,
+        };
+        let invite = LobbyInvite {
+            secret: ChannelSecret([0x4f; 16]),
+            host: host.public_key().into(),
+        };
+        let meta = LobbyChannelMetadata {
+            key_name: "wallet".into(),
+            purpose: KeyPurpose::Test,
+        };
+        let creation = LobbyClient::new(invite.clone())
+            .build_creation_event(&host, &meta)
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let first = LobbyClient::new(invite.clone())
+            .run(
+                connect().await,
+                identity(),
+                Some(creation),
+                UnboundedSink(tx),
+            )
+            .await
+            .unwrap();
+        first
+            .register_devices(&host, vec![])
+            .await
+            .unwrap_or_else(|_| panic!("the host registers"));
+        drop(first);
+
+        // A start the host signed for an earlier lobby, copied in with an old date, so a new
+        // handle replays it before this lobby's creation event.
+        let now = Timestamp::now().as_secs();
+        let old_start = lobby_event_at(
+            &host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: vec![],
+                threshold: 1,
+            },
+            vec![EventId([0x99; 32])],
+            now - 100,
+        )
+        .await;
+        send_outer_at(
+            &connect().await,
+            &invite.channel_keys(),
+            &old_start,
+            Timestamp::from_secs(now - 100),
+        )
+        .await;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = LobbyClient::new(invite)
+            .run(connect().await, identity(), None, UnboundedSink(tx))
+            .await
+            .unwrap();
+        let devices = vec![DeviceRegistration {
+            device_id: valid_device_id(7),
+            name: "d-7".into(),
+            kind: DeviceKind::Frostsnap,
+        }];
+        let register = handle
+            .register_devices(&host, devices)
+            .await
+            .unwrap()
+            .inner_event_id;
+        let selected = [SelectedCoordinator {
+            register_event_id: register,
+            pubkey: host.public_key().into(),
+        }];
+        assert!(handle.start_keygen(&host, &selected, 1).await.is_ok());
     }
 }

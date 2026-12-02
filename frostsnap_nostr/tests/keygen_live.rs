@@ -11,7 +11,7 @@ use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::schnorr_fun::fun::{KeyPair, Scalar};
 use frostsnap_core::test::Run;
 use frostsnap_nostr::{
-    channel::ChannelSecret,
+    channel::{ChannelSecret, LobbyInvite},
     keygen::{
         CancelReason, DeviceKind, DeviceRegistration, LobbyChannelMetadata, LobbyClient,
         LobbyEvent, LobbyHandle, LobbyState, ParticipantStatus, ProtocolClient, ProtocolHandle,
@@ -88,6 +88,14 @@ fn identity_from_keys(keys: &Keys, name: &str) -> NostrIdentity {
     }
 }
 
+/// The invite a host built from `secret` and its own key.
+fn lobby_invite(secret: &ChannelSecret, host: &Keys) -> LobbyInvite {
+    LobbyInvite {
+        secret: secret.clone(),
+        host: host.public_key().into(),
+    }
+}
+
 fn test_device_id(i: usize) -> frostsnap_core::DeviceId {
     let scalar = Scalar::from(core::num::NonZeroU32::new(i as u32 + 1).expect("non-zero"));
     frostsnap_core::DeviceId::new(KeyPair::new(scalar).public_key())
@@ -130,7 +138,7 @@ async fn run_keygen_test(
         client.add_relay(&relay_url).await.unwrap();
         client.connect().await;
 
-        let lobby_client = LobbyClient::new(channel_secret.clone());
+        let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys_by_index[0]));
         let init_event = if i == 0 {
             let meta = LobbyChannelMetadata {
                 key_name: "test-key".into(),
@@ -327,7 +335,7 @@ async fn host_sees_self_on_open() {
     client.add_relay(&relay_url).await.unwrap();
     client.connect().await;
 
-    let lobby_client = LobbyClient::new(channel_secret);
+    let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys));
     let meta = LobbyChannelMetadata {
         key_name: "test-key".into(),
         purpose: KeyPurpose::Test,
@@ -405,7 +413,7 @@ async fn lobby_full_lifecycle() {
         client.add_relay(&relay_url).await.unwrap();
         client.connect().await;
 
-        let lobby_client = LobbyClient::new(channel_secret.clone());
+        let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys[0]));
         let init_event = if i == 0 {
             let meta = LobbyChannelMetadata {
                 key_name: "test-key".into(),
@@ -543,7 +551,7 @@ async fn setup_registered_lobby(
         client.add_relay(&relay_url).await.unwrap();
         client.connect().await;
 
-        let lobby_client = LobbyClient::new(channel_secret.clone());
+        let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys[0]));
         let init_event = if i == 0 {
             let meta = LobbyChannelMetadata {
                 key_name: "test-key".into(),
@@ -1064,7 +1072,7 @@ async fn a_new_handle_after_a_burst_still_registers_last() {
     client.add_relay(relay.url().await).await.unwrap();
     client.connect().await;
     let (tx, mut rx) = mpsc::channel::<(usize, TestEvent)>(256);
-    let handle = LobbyClient::new(channel_secret)
+    let handle = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys[0]))
         .run(
             client,
             identity_from_keys(&nostr_keys[1], "p-1-again"),
@@ -1098,6 +1106,7 @@ async fn a_new_handle_after_a_burst_still_registers_last() {
 async fn reopen(
     relay: &MockRelay,
     seed: u64,
+    host: &Keys,
     keys: &Keys,
     name: &str,
 ) -> (LobbyHandle, mpsc::Receiver<(usize, TestEvent)>) {
@@ -1106,7 +1115,7 @@ async fn reopen(
     client.add_relay(relay.url().await).await.unwrap();
     client.connect().await;
     let (tx, rx) = mpsc::channel::<(usize, TestEvent)>(256);
-    let handle = LobbyClient::new(channel_secret)
+    let handle = LobbyClient::new(lobby_invite(&channel_secret, host))
         .run(
             client,
             identity_from_keys(keys, name),
@@ -1154,7 +1163,7 @@ async fn a_member_who_reopens_after_a_burst_and_a_leave_shows_again() {
     drop(lobby_handles.remove(1));
 
     // The new handle's automatic Presence must sort after the Leave.
-    let (_handle, _rx) = reopen(&relay, seed, &nostr_keys[1], "back").await;
+    let (_handle, _rx) = reopen(&relay, seed, &nostr_keys[0], &nostr_keys[1], "back").await;
     let host_shows_joiner = |states: &[Option<LobbyState>]| {
         states[0]
             .as_ref()
@@ -1185,7 +1194,7 @@ async fn a_new_host_handle_sends_the_start_an_earlier_handle_sent() {
     drop(lobby_handles.remove(0));
 
     // The host opens the lobby again and retries, as after a restart.
-    let (host, _rx) = reopen(&relay, seed, &nostr_keys[0], "host").await;
+    let (host, _rx) = reopen(&relay, seed, &nostr_keys[0], &nostr_keys[0], "host").await;
     let retry = host
         .start_keygen(&nostr_keys[0], &selected, 2)
         .await
@@ -1222,7 +1231,7 @@ async fn a_joiner_who_leaves_or_drops_at_once_stays_gone() {
         client
     };
     let host = Keys::generate();
-    let invite = ChannelSecret([0x65; 16]);
+    let invite = lobby_invite(&ChannelSecret([0x65; 16]), &host);
     let creation = LobbyClient::new(invite.clone())
         .build_creation_event(
             &host,

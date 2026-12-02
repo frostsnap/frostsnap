@@ -1376,6 +1376,31 @@ pub(crate) fn encrypt_inner_event(
     Ok(BASE64.encode(&encrypted_bytes))
 }
 
+/// Sends `inner` in an outer event dated `outer_created_at`. A sender picks the outer date
+/// freely, so tests use this to backdate a forgery.
+#[cfg(test)]
+pub(crate) async fn send_outer_at(
+    client: &Client,
+    channel_keys: &ChannelKeys,
+    inner: &Event,
+    outer_created_at: Timestamp,
+) -> nostr_sdk::EventId {
+    let outer = EventBuilder::new(
+        Kind::Custom(4),
+        encrypt_inner_event(inner, channel_keys).unwrap(),
+    )
+    .custom_created_at(outer_created_at)
+    .tag(Tag::custom(
+        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
+        [channel_keys.channel_id_hex()],
+    ))
+    .sign_with_keys(&Keys::generate())
+    .unwrap();
+    let out = client.send_event(&outer).await.unwrap();
+    assert!(!out.success.is_empty(), "{:?}", out.failed);
+    outer.id
+}
+
 pub(crate) async fn send_prepared_message(
     client: &Client,
     channel_keys: &ChannelKeys,
