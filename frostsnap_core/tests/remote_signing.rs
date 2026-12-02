@@ -1157,3 +1157,201 @@ fn a_retry_after_a_failed_write_stages_the_nonce_use_again() {
         RemoteSignStatus::Used { .. }
     ));
 }
+
+/// Local sessions and remote offers both keep their change index out of the next send.
+#[test]
+fn remote_offers_reserve_their_change_index_like_local_sessions() {
+    use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
+    use frostsnap_core::tweak::{BitcoinAccount, BitcoinBip32Path, NormalIndex};
+
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([7u8; 32]);
+    let purpose = KeyPurpose::Bitcoin(bitcoin::Network::Bitcoin);
+    let mut run =
+        RunSingleCoordinator::start_after_keygen_and_nonces(2, 2, &mut env, &mut rng, 2, purpose);
+    let devices = run.device_set();
+    let device_id = *devices.iter().next().unwrap();
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let master_appkey = run
+        .coordinator
+        .get_frost_key(access_structure_ref.key_id)
+        .unwrap()
+        .complete_key
+        .master_appkey;
+    let spending_with_change = |change: u32| {
+        let mut template = TransactionTemplate::new();
+        template.push_imaginary_owned_input(
+            LocalSpk {
+                master_appkey,
+                bip32_path: BitcoinBip32Path::external(NormalIndex::new(0).unwrap()),
+            },
+            bitcoin::Amount::from_sat(100_000),
+        );
+        template.push_owned_output(
+            bitcoin::Amount::from_sat(90_000),
+            LocalSpk {
+                master_appkey,
+                bip32_path: BitcoinBip32Path::internal(NormalIndex::new(change).unwrap()),
+            },
+        );
+        WireSignTask::BitcoinTransaction(template)
+    };
+    let reserved = |run: &RunSingleCoordinator| {
+        run.coordinator
+            .reserved_change_indices(master_appkey, BitcoinAccount::default())
+    };
+
+    run.coordinator
+        .start_sign(
+            access_structure_ref,
+            spending_with_change(5),
+            &devices,
+            &mut rng,
+        )
+        .unwrap();
+    assert_eq!(reserved(&run), [5].into());
+
+    let remote = RemoteSignSessionId::new([3u8; 32]);
+    run.coordinator
+        .offer_to_sign(
+            remote,
+            access_structure_ref,
+            spending_with_change(9),
+            device_id,
+        )
+        .unwrap();
+    assert_eq!(reserved(&run), [5, 9].into());
+
+    run.coordinator.cancel_remote_sign_session(remote);
+    assert_eq!(reserved(&run), [5].into());
+}
+
+/// Cancelling one device's reservation frees that device's nonce stream and keeps the other
+/// device's offer, so a failed or declined offer for one device can't undo a published one.
+#[test]
+fn cancelling_one_device_keeps_the_other_devices_offer() {
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([11u8; 32]);
+    let mut run = RunSingleCoordinator::start_after_keygen_and_nonces(
+        2,
+        2,
+        &mut env,
+        &mut rng,
+        1,
+        KeyPurpose::Test,
+    );
+    let devices: Vec<_> = run.devices.keys().copied().collect();
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let task = WireSignTask::Test {
+        message: "per device".into(),
+    };
+    let id = RemoteSignSessionId::new([4u8; 32]);
+    for &device_id in &devices {
+        run.coordinator
+            .offer_to_sign(id, access_structure_ref, task.clone(), device_id)
+            .unwrap();
+    }
+
+    run.coordinator.cancel_remote_sign_device(id, devices[1]);
+
+    assert!(run
+        .coordinator
+        .get_remote_sign_session(id, devices[0])
+        .is_some());
+    assert!(run
+        .coordinator
+        .get_remote_sign_session(id, devices[1])
+        .is_none());
+    // With one stream per device, device 1 can only offer again if its stream was freed.
+    let other = RemoteSignSessionId::new([5u8; 32]);
+    assert!(run
+        .coordinator
+        .offer_to_sign(other, access_structure_ref, task.clone(), devices[1])
+        .is_ok());
+    assert!(run
+        .coordinator
+        .offer_to_sign(other, access_structure_ref, task, devices[0])
+        .is_err());
+}
+
+/// A proposal nobody has offered on yet still holds its change index and coins, and both are
+/// freed once the transaction is broadcast, along with any completed reservation for the same
+/// transaction.
+#[test]
+fn proposals_hold_their_change_and_coins_until_the_transaction_is_out() {
+    use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
+    use frostsnap_core::tweak::{BitcoinAccount, BitcoinBip32Path, NormalIndex};
+
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([12u8; 32]);
+    let purpose = KeyPurpose::Bitcoin(bitcoin::Network::Bitcoin);
+    let mut run =
+        RunSingleCoordinator::start_after_keygen_and_nonces(2, 2, &mut env, &mut rng, 1, purpose);
+    let device_id = *run.devices.keys().next().unwrap();
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let master_appkey = run
+        .coordinator
+        .get_frost_key(access_structure_ref.key_id)
+        .unwrap()
+        .complete_key
+        .master_appkey;
+    let mut template = TransactionTemplate::new();
+    template.push_imaginary_owned_input(
+        LocalSpk {
+            master_appkey,
+            bip32_path: BitcoinBip32Path::external(NormalIndex::new(0).unwrap()),
+        },
+        bitcoin::Amount::from_sat(100_000),
+    );
+    template.push_owned_output(
+        bitcoin::Amount::from_sat(90_000),
+        LocalSpk {
+            master_appkey,
+            bip32_path: BitcoinBip32Path::internal(NormalIndex::new(3).unwrap()),
+        },
+    );
+    let txid = template.txid();
+    let outpoint = template.inputs()[0].outpoint();
+    let task = WireSignTask::BitcoinTransaction(template);
+    let reserved = |run: &RunSingleCoordinator| {
+        run.coordinator
+            .reserved_change_indices(master_appkey, BitcoinAccount::default())
+    };
+
+    let proposal = RemoteSignSessionId::new(bitcoin::hashes::Hash::to_byte_array(txid));
+    run.coordinator
+        .propose_remote_sign(proposal, access_structure_ref, task.clone());
+    assert_eq!(reserved(&run), [3].into());
+    assert_eq!(
+        run.coordinator.reserved_remote_outpoints(),
+        [outpoint].into()
+    );
+
+    let offered = RemoteSignSessionId::new([6u8; 32]);
+    run.coordinator
+        .offer_to_sign(offered, access_structure_ref, task, device_id)
+        .unwrap();
+
+    run.coordinator.forget_remote_signing_for_tx(txid);
+    assert!(reserved(&run).is_empty());
+    assert!(run.coordinator.reserved_remote_outpoints().is_empty());
+    assert!(run
+        .coordinator
+        .get_remote_sign_session(offered, device_id)
+        .is_none());
+}

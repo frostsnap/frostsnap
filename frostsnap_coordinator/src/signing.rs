@@ -30,6 +30,9 @@ pub struct SigningDispatcher {
     pub aborted: Option<String>,
     pub connected_but_need_request: BTreeSet<DeviceId>,
     pub outbox_to_devices: Vec<CoordinatorSendMessage>,
+    /// When true, completion fires as soon as `got_signatures` covers every local target,
+    /// without waiting for a combined `Signed` message.
+    complete_on_all_shares: bool,
     commands: Receiver<DispatcherCommand>,
 }
 
@@ -40,7 +43,19 @@ impl SigningDispatcher {
         session_id: SignSessionId,
         sink: Box<dyn crate::Sink<SigningState>>,
     ) -> (Self, Sender<DispatcherCommand>) {
-        Self::with_progress(targets, Default::default(), key_id, session_id, sink)
+        Self::with_progress(targets, Default::default(), key_id, session_id, sink, false)
+    }
+
+    /// Dispatcher for a remote signing session where other shares live on remote coordinators.
+    /// Completes once every local target device has produced its share.
+    pub fn new_remote(
+        targets: BTreeSet<DeviceId>,
+        key_id: KeyId,
+        session_id: SignSessionId,
+        got_signatures: BTreeSet<DeviceId>,
+        sink: Box<dyn crate::Sink<SigningState>>,
+    ) -> (Self, Sender<DispatcherCommand>) {
+        Self::with_progress(targets, got_signatures, key_id, session_id, sink, true)
     }
 
     pub fn restore_signing_session(
@@ -58,6 +73,7 @@ impl SigningDispatcher {
             active_sign_session.key_id,
             active_sign_session.session_id(),
             sink,
+            false,
         )
     }
 
@@ -67,6 +83,7 @@ impl SigningDispatcher {
         key_id: KeyId,
         session_id: SignSessionId,
         sink: Box<dyn crate::Sink<SigningState>>,
+        complete_on_all_shares: bool,
     ) -> (Self, Sender<DispatcherCommand>) {
         let (sender, commands) = channel();
         let dispatcher = Self {
@@ -79,6 +96,7 @@ impl SigningDispatcher {
             aborted: None,
             connected_but_need_request: Default::default(),
             outbox_to_devices: Default::default(),
+            complete_on_all_shares,
             commands,
         };
         (dispatcher, sender)
@@ -180,7 +198,11 @@ impl UiProtocol for SigningDispatcher {
     }
 
     fn is_complete(&self) -> Option<Completion> {
-        if self.finished_signatures.is_some() {
+        if self.finished_signatures.is_some()
+            || (self.complete_on_all_shares
+                && !self.targets.is_empty()
+                && self.targets.is_subset(&self.got_signatures))
+        {
             Some(Completion::Success)
         } else if self.aborted.is_some() {
             Some(Completion::Abort {
@@ -333,5 +355,95 @@ mod tests {
             Some(Completion::Success)
         ));
         assert!(states.last().aborted.is_none());
+    }
+
+    /// These tests cover the dispatcher's bookkeeping of which devices answered. Core checks
+    /// every share before the dispatcher sees it (`recv_remote_signature_share`) and again when
+    /// combining, so the shares here are placeholders.
+    fn dummy_shares() -> frostsnap_core::coordinator::ParticipantSignatureShares {
+        frostsnap_core::coordinator::ParticipantSignatureShares {
+            share_index: frostsnap_core::schnorr_fun::frost::ShareIndex::from(
+                core::num::NonZeroU32::new(1).unwrap(),
+            ),
+            signature_shares: vec![],
+        }
+    }
+
+    #[test]
+    fn remote_session_completes_when_all_target_shares_arrive() {
+        let device_a = DeviceId([2; 33]);
+        let device_b = DeviceId([3; 33]);
+        let recorded = Recorded::default();
+        let (mut dispatcher, commands) = SigningDispatcher::new_remote(
+            [device_a, device_b].into(),
+            KeyId([0; 32]),
+            SESSION,
+            Default::default(),
+            Box::new(recorded.clone()),
+        );
+
+        dispatcher.connected(device_a, DeviceMode::Ready);
+        dispatcher.connected(device_b, DeviceMode::Ready);
+        assert!(dispatcher.is_complete().is_none());
+
+        dispatcher.process_to_user_message(CoordinatorToUserMessage::Signing(
+            CoordinatorToUserSigningMessage::GotShare {
+                session_id: SESSION,
+                from: device_a,
+                shares: dummy_shares(),
+            },
+        ));
+        assert!(dispatcher.is_complete().is_none());
+
+        dispatcher.process_to_user_message(CoordinatorToUserMessage::Signing(
+            CoordinatorToUserSigningMessage::GotShare {
+                session_id: SESSION,
+                from: device_b,
+                shares: dummy_shares(),
+            },
+        ));
+        assert!(matches!(
+            dispatcher.is_complete(),
+            Some(Completion::Success)
+        ));
+        assert!(recorded.last().finished_signatures.is_none());
+        assert!(recorded.last().connected_but_need_request.is_empty());
+
+        commands.send(DispatcherCommand::Cancel).unwrap();
+        dispatcher.poll();
+        assert!(matches!(
+            dispatcher.is_complete(),
+            Some(Completion::Success)
+        ));
+        assert!(recorded.last().aborted.is_none());
+    }
+
+    #[test]
+    fn remote_session_with_empty_targets_does_not_complete() {
+        let recorded = Recorded::default();
+        let (dispatcher, _commands) = SigningDispatcher::new_remote(
+            Default::default(),
+            KeyId([0; 32]),
+            SESSION,
+            Default::default(),
+            Box::new(recorded),
+        );
+        assert!(dispatcher.is_complete().is_none());
+    }
+
+    #[test]
+    fn remote_session_pre_populated_shares_complete_immediately() {
+        let recorded = Recorded::default();
+        let (dispatcher, _commands) = SigningDispatcher::new_remote(
+            [DEVICE].into(),
+            KeyId([0; 32]),
+            SESSION,
+            [DEVICE].into(),
+            Box::new(recorded),
+        );
+        assert!(matches!(
+            dispatcher.is_complete(),
+            Some(Completion::Success)
+        ));
     }
 }

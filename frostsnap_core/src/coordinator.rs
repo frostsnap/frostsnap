@@ -1623,7 +1623,35 @@ impl FrostCoordinator {
                     .values()
                     .map(|session| &session.init.group_request.sign_task),
             )
+            // A remote proposal takes its change index before any local session exists, so the
+            // tasks we proposed or offered to sign remotely reserve theirs too, until they're
+            // cancelled or their transaction is broadcast.
+            .chain(self.remote_signing.sign_tasks())
             .flat_map(|task| task.reserved_change_indices(master_appkey, account))
+            .collect()
+    }
+
+    /// The transactions this coordinator proposed or offered to sign remotely.
+    pub fn remote_signing_txids(&self) -> BTreeSet<bitcoin::Txid> {
+        self.remote_signing
+            .sign_tasks()
+            .filter_map(|task| match task {
+                crate::WireSignTask::BitcoinTransaction(template) => Some(template.txid()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Coins that the remote sign tasks this coordinator proposed or offered to sign spend. A
+    /// new send must not spend them again while those tasks are pending.
+    pub fn reserved_remote_outpoints(&self) -> BTreeSet<bitcoin::OutPoint> {
+        self.remote_signing
+            .sign_tasks()
+            .filter_map(|task| match task {
+                crate::WireSignTask::BitcoinTransaction(template) => Some(template),
+                _ => None,
+            })
+            .flat_map(|template| template.inputs().iter().map(|input| input.outpoint()))
             .collect()
     }
 

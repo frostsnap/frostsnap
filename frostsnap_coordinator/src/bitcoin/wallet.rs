@@ -402,47 +402,81 @@ impl CoordSuperWallet {
         canonical
             .into_iter()
             .filter_map(|canonical_tx| {
-                let inner = canonical_tx.tx_node.tx.clone();
-                let txid = canonical_tx.tx_node.txid;
-                let confirmation_time = match canonical_tx.chain_position {
-                    ChainPosition::Confirmed { anchor, .. } => Some(ConfirmationTime {
-                        height: anchor.block_id.height,
-                        time: anchor.confirmation_time,
-                    }),
-                    _ => None,
-                };
-                let confirmations = confirmation_time.as_ref().map_or(0, |confirmation| {
-                    confirmation.confirmations_at_tip(chain_tip_height)
-                });
-                let first_seen = canonical_tx.tx_node.first_seen;
-                let last_seen = canonical_tx.tx_node.last_seen;
-                let prevouts =
-                    self.get_prevouts(inner.input.iter().map(|txin| txin.previous_output));
-                let is_mine = inner
-                    .output
-                    .iter()
-                    .chain(prevouts.values())
-                    .filter_map(|txout| {
-                        let spk = txout.script_pubkey.clone();
-                        Some((spk.clone(), self.spk_path(master_appkey, spk)?))
-                    })
-                    .collect::<HashMap<ScriptBuf, BitcoinBip32Path>>();
-                if is_mine.is_empty() {
-                    None
-                } else {
-                    Some(Transaction {
-                        inner,
-                        txid,
-                        confirmation_time,
-                        confirmations,
-                        first_seen,
-                        last_seen,
-                        prevouts,
-                        is_mine,
-                    })
-                }
+                self.build_transaction(canonical_tx, master_appkey, chain_tip_height)
             })
             .collect()
+    }
+
+    /// Look up a single wallet-decorated transaction by txid, returning `None` if unknown or
+    /// unrelated to `master_appkey`.
+    pub fn get_transaction(
+        &mut self,
+        master_appkey: MasterAppkey,
+        txid: Txid,
+    ) -> Option<Transaction> {
+        self.lazily_initialize_key(master_appkey);
+        let chain_tip = self.chain.tip();
+        let chain_tip_height = chain_tip.height();
+        let canonical_tx = self
+            .tx_graph
+            .graph()
+            .list_ordered_canonical_txs(
+                self.chain.as_ref(),
+                chain_tip.block_id(),
+                CanonicalizationParams::default(),
+            )
+            .find(|tx| tx.tx_node.txid == txid)?;
+        self.build_transaction(canonical_tx, master_appkey, chain_tip_height)
+    }
+
+    fn build_transaction(
+        &self,
+        canonical_tx: bdk_chain::tx_graph::CanonicalTx<
+            '_,
+            Arc<bitcoin::Transaction>,
+            ConfirmationBlockTime,
+        >,
+        master_appkey: MasterAppkey,
+        chain_tip_height: u32,
+    ) -> Option<Transaction> {
+        let inner = canonical_tx.tx_node.tx.clone();
+        let txid = canonical_tx.tx_node.txid;
+        let confirmation_time = match canonical_tx.chain_position {
+            ChainPosition::Confirmed { anchor, .. } => Some(ConfirmationTime {
+                height: anchor.block_id.height,
+                time: anchor.confirmation_time,
+            }),
+            _ => None,
+        };
+        let confirmations = confirmation_time.as_ref().map_or(0, |confirmation| {
+            confirmation.confirmations_at_tip(chain_tip_height)
+        });
+        let first_seen = canonical_tx.tx_node.first_seen;
+        let last_seen = canonical_tx.tx_node.last_seen;
+        let prevouts = self.get_prevouts(inner.input.iter().map(|txin| txin.previous_output));
+        let is_mine = inner
+            .output
+            .iter()
+            .chain(prevouts.values())
+            .filter_map(|txout| {
+                let spk = txout.script_pubkey.clone();
+                Some((spk.clone(), self.spk_path(master_appkey, spk)?))
+            })
+            .collect::<HashMap<ScriptBuf, BitcoinBip32Path>>();
+        if is_mine.is_empty() {
+            None
+        } else {
+            Some(Transaction {
+                inner,
+                txid,
+                confirmation_time,
+                confirmations,
+                first_seen,
+                last_seen,
+                prevouts,
+                is_mine,
+            })
+        }
     }
 
     pub fn apply_update(
@@ -673,6 +707,22 @@ mod test {
             Some(&change),
             "change at the same index is told apart by its keychain"
         );
+
+        let fetched = wallet
+            .get_transaction(master_appkey, txid)
+            .expect("owned tx should be found");
+        assert_eq!(fetched.txid, txid);
+        assert_eq!(fetched.first_seen, Some(1_000));
+        assert_eq!(fetched.last_seen, Some(2_000));
+        assert_eq!(fetched.confirmations, 0);
+        assert_eq!(fetched.is_mine, listed.is_mine);
+
+        assert!(wallet
+            .get_transaction(master_appkey, Txid::from_byte_array([9; 32]))
+            .is_none());
+
+        let other_key = MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        assert!(wallet.get_transaction(other_key, txid).is_none());
     }
 
     #[test]

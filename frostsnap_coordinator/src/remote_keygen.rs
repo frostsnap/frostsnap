@@ -119,32 +119,34 @@ impl UiProtocol for RemoteKeyGen {
     }
 
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
-        if let CoordinatorToUserMessage::KeyGen { keygen_id, inner } = message {
-            if keygen_id == self.state.keygen_id {
-                match inner {
-                    CoordinatorToUserKeyGenMessage::ReceivedShares { from } => {
-                        self.state.got_shares.push(from);
-                        if self.state.got_shares.len() == self.state.devices.len() {
-                            self.state.all_shares = true;
-                        }
-                    }
-                    CoordinatorToUserKeyGenMessage::CheckKeyGen { session_hash } => {
-                        self.state.session_hash = Some(session_hash);
-                    }
-                    CoordinatorToUserKeyGenMessage::KeyGenAck {
-                        from,
-                        all_acks_received,
-                    } => {
-                        self.state.session_acks.push(from);
-                        self.state.all_acks = all_acks_received;
-                    }
+        let CoordinatorToUserMessage::KeyGen { keygen_id, inner } = message else {
+            return false;
+        };
+        // Another keygen's messages go on down the stack, so a local keygen running under this
+        // one still hears from its devices.
+        if keygen_id != self.state.keygen_id {
+            return false;
+        }
+        match inner {
+            CoordinatorToUserKeyGenMessage::ReceivedShares { from } => {
+                self.state.got_shares.push(from);
+                if self.state.got_shares.len() == self.state.devices.len() {
+                    self.state.all_shares = true;
                 }
             }
-            self.emit_state();
-            true
-        } else {
-            false
+            CoordinatorToUserKeyGenMessage::CheckKeyGen { session_hash } => {
+                self.state.session_hash = Some(session_hash);
+            }
+            CoordinatorToUserKeyGenMessage::KeyGenAck {
+                from,
+                all_acks_received,
+            } => {
+                self.state.session_acks.push(from);
+                self.state.all_acks = all_acks_received;
+            }
         }
+        self.emit_state();
+        true
     }
 
     fn poll(&mut self) -> Vec<CoordinatorSendMessage> {
@@ -237,5 +239,29 @@ mod tests {
         assert!(keygen.is_complete().is_none());
         assert!(states.lock().unwrap().is_empty());
         assert_eq!(cleanups.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn leaves_another_keygens_messages_to_the_rest_of_the_stack() {
+        let ours = KeygenId([1; 16]);
+        let mut remote =
+            RemoteKeyGen::new((), ours, 2, vec![], BTreeSet::new(), BTreeSet::new(), || {});
+        let other_keygen = CoordinatorToUserMessage::KeyGen {
+            keygen_id: KeygenId([2; 16]),
+            inner: CoordinatorToUserKeyGenMessage::KeyGenAck {
+                from: DeviceId([3; 33]),
+                all_acks_received: false,
+            },
+        };
+        assert!(!remote.process_to_user_message(other_keygen));
+
+        let our_keygen = CoordinatorToUserMessage::KeyGen {
+            keygen_id: ours,
+            inner: CoordinatorToUserKeyGenMessage::KeyGenAck {
+                from: DeviceId([3; 33]),
+                all_acks_received: false,
+            },
+        };
+        assert!(remote.process_to_user_message(our_keygen));
     }
 }

@@ -16,6 +16,17 @@ use sha2::Sha256;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
     pub(super) remote_sign_sessions: BTreeMap<(RemoteSignSessionId, DeviceId), RemoteSignSession>,
+    /// Transactions this coordinator proposed for remote signing, keyed by the proposal's id.
+    /// A proposal holds its change index and coins from the moment it's built, before anyone
+    /// offers to sign it.
+    pub(super) remote_proposals: BTreeMap<RemoteSignSessionId, RemoteProposal>,
+}
+
+/// A transaction this coordinator asked the group to sign.
+#[derive(Debug, Clone, PartialEq, bincode::Encode, bincode::Decode)]
+pub struct RemoteProposal {
+    pub access_structure_ref: AccessStructureRef,
+    pub sign_task: crate::WireSignTask,
 }
 
 impl State {
@@ -73,6 +84,18 @@ impl State {
                     return None;
                 }
             }
+            RemoteSigningMutation::CancelRemoteSignDevice { id, device_id } => {
+                self.remote_sign_sessions.remove(&(id, device_id))?;
+            }
+            RemoteSigningMutation::NewRemoteProposal { id, ref proposal } => {
+                if self.remote_proposals.get(&id) == Some(proposal) {
+                    return None;
+                }
+                self.remote_proposals.insert(id, proposal.clone());
+            }
+            RemoteSigningMutation::ForgetRemoteProposal { id } => {
+                self.remote_proposals.remove(&id)?;
+            }
         }
         Some(mutation)
     }
@@ -113,6 +136,17 @@ impl State {
     pub fn clear_up_key_deletion(&mut self, key_id: crate::KeyId) {
         self.remote_sign_sessions
             .retain(|_, session| session.access_structure_ref.key_id != key_id);
+        self.remote_proposals
+            .retain(|_, proposal| proposal.access_structure_ref.key_id != key_id);
+    }
+
+    /// Every sign task this coordinator holds for remote signing: the ones it offered to sign
+    /// and the ones it proposed.
+    pub(super) fn sign_tasks(&self) -> impl Iterator<Item = &crate::WireSignTask> + '_ {
+        self.remote_sign_sessions
+            .values()
+            .map(|session| &session.sign_task)
+            .chain(self.remote_proposals.values().map(|p| &p.sign_task))
     }
 }
 
@@ -153,6 +187,20 @@ pub enum RemoteSigningMutation {
     /// `ConsumeNonces` emitted when its sign request was built; an `Open` entry never exposed
     /// any, so its reservation is simply released.
     CancelRemoteSignSession { id: RemoteSignSessionId },
+    /// Remove one device's entry, the same way [`Self::CancelRemoteSignSession`] removes every
+    /// device's entry, so a device whose offer failed or was declined frees its nonce stream
+    /// without touching the other devices' offers.
+    CancelRemoteSignDevice {
+        id: RemoteSignSessionId,
+        device_id: DeviceId,
+    },
+    /// This coordinator proposed a transaction for remote signing.
+    NewRemoteProposal {
+        id: RemoteSignSessionId,
+        proposal: RemoteProposal,
+    },
+    /// The proposal was cancelled, broadcast or abandoned, so it holds nothing anymore.
+    ForgetRemoteProposal { id: RemoteSignSessionId },
 }
 
 impl RemoteSigningMutation {
@@ -173,6 +221,19 @@ impl RemoteSigningMutation {
                 .iter()
                 .find(|((sid, _), _)| sid == id)
                 .map(|(_, s)| s.access_structure_ref.key_id),
+            RemoteSigningMutation::CancelRemoteSignDevice { id, device_id } => coord
+                .remote_signing
+                .remote_sign_sessions
+                .get(&(*id, *device_id))
+                .map(|s| s.access_structure_ref.key_id),
+            RemoteSigningMutation::NewRemoteProposal { proposal, .. } => {
+                Some(proposal.access_structure_ref.key_id)
+            }
+            RemoteSigningMutation::ForgetRemoteProposal { id } => coord
+                .remote_signing
+                .remote_proposals
+                .get(id)
+                .map(|p| p.access_structure_ref.key_id),
         }
     }
 }
@@ -392,6 +453,65 @@ impl FrostCoordinator {
         self.mutate(Mutation::RemoteSigning(
             RemoteSigningMutation::CancelRemoteSignSession { id },
         ));
+    }
+
+    /// Releases one device's reservation for `id` and leaves the other devices' alone.
+    pub fn cancel_remote_sign_device(&mut self, id: RemoteSignSessionId, device_id: DeviceId) {
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::CancelRemoteSignDevice { id, device_id },
+        ));
+    }
+
+    /// Records a transaction this coordinator proposed for remote signing, so its change index
+    /// and coins stay reserved until [`Self::forget_remote_proposal`].
+    pub fn propose_remote_sign(
+        &mut self,
+        id: RemoteSignSessionId,
+        access_structure_ref: AccessStructureRef,
+        sign_task: crate::WireSignTask,
+    ) {
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::NewRemoteProposal {
+                id,
+                proposal: RemoteProposal {
+                    access_structure_ref,
+                    sign_task,
+                },
+            },
+        ));
+    }
+
+    pub fn forget_remote_proposal(&mut self, id: RemoteSignSessionId) {
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::ForgetRemoteProposal { id },
+        ));
+    }
+
+    /// Drops every remote reservation and proposal whose transaction is `txid`. Once the
+    /// transaction is broadcast or seen on chain, none of them can be used again, and dropping
+    /// them frees their nonce streams and change indices and keeps the log from growing.
+    pub fn forget_remote_signing_for_tx(&mut self, txid: bitcoin::Txid) {
+        let signs_txid = |task: &crate::WireSignTask| matches!(task, crate::WireSignTask::BitcoinTransaction(t) if t.txid() == txid);
+        let sessions: BTreeSet<(RemoteSignSessionId, DeviceId)> = self
+            .remote_signing
+            .remote_sign_sessions
+            .iter()
+            .filter(|(_, session)| signs_txid(&session.sign_task))
+            .map(|(key, _)| *key)
+            .collect();
+        for (id, device_id) in sessions {
+            self.cancel_remote_sign_device(id, device_id);
+        }
+        let proposals: Vec<RemoteSignSessionId> = self
+            .remote_signing
+            .remote_proposals
+            .iter()
+            .filter(|(_, proposal)| signs_txid(&proposal.sign_task))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in proposals {
+            self.forget_remote_proposal(id);
+        }
     }
 
     /// Does this `(id, device_id)` reservation exist and is it ready to

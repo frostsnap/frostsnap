@@ -4,7 +4,8 @@ mod common;
 use frostsnap_core::coordinator::{
     keys::KeyMutation,
     remote_signing::{
-        RemoteSignSession, RemoteSignSessionId, RemoteSignStatus, RemoteSigningMutation,
+        RemoteProposal, RemoteSignSession, RemoteSignSessionId, RemoteSignStatus,
+        RemoteSigningMutation,
     },
     restoration::{PendingConsolidation, RestorationMutation},
     signing::{ParticipantSignatureShares, SigningMutation},
@@ -349,6 +350,25 @@ fn test_all_coordinator_mutations() {
         Mutation::RemoteSigning(RemoteSigningMutation::CancelRemoteSignSession {
             id: RemoteSignSessionId::from_binonces(&[test_nonce]),
         }),
+        Mutation::RemoteSigning(RemoteSigningMutation::CancelRemoteSignDevice {
+            id: RemoteSignSessionId::from_binonces(&[test_nonce]),
+            device_id: DeviceId([6u8; 33]),
+        }),
+        Mutation::RemoteSigning(RemoteSigningMutation::NewRemoteProposal {
+            id: RemoteSignSessionId([9u8; 32]),
+            proposal: RemoteProposal {
+                access_structure_ref: AccessStructureRef {
+                    key_id: KeyId([3u8; 32]),
+                    access_structure_id: AccessStructureId([4u8; 32]),
+                },
+                sign_task: WireSignTask::Test {
+                    message: "proposal".to_string(),
+                },
+            },
+        }),
+        Mutation::RemoteSigning(RemoteSigningMutation::ForgetRemoteProposal {
+            id: RemoteSignSessionId([9u8; 32]),
+        }),
     ];
 
     // Test each mutation
@@ -505,6 +525,24 @@ fn test_all_coordinator_mutations() {
                 assert_bincode_hex_eq!(
                     mutation,
                     "0303a15626c386bac025b773664e8a7584d47a746a997aeabd960806a8111865cce9"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::CancelRemoteSignDevice { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "0304a15626c386bac025b773664e8a7584d47a746a997aeabd960806a8111865cce9060606060606060606060606060606060606060606060606060606060606060606"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::NewRemoteProposal { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "0305090909090909090909090909090909090909090909090909090909090909090903030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404000870726f706f73616c"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::ForgetRemoteProposal { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "03060909090909090909090909090909090909090909090909090909090909090909"
                 );
             }
         }
