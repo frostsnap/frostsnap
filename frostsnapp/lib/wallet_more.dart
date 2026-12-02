@@ -3,6 +3,8 @@ import 'package:frostsnap/address.dart';
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/psbt.dart';
@@ -210,6 +212,14 @@ class _WalletMoreState extends State<WalletMore> {
             subtitle: Text('View coins and freeze any you want kept apart'),
             leading: Icon(Icons.toll_rounded),
             onTap: () {
+              // On desktop the Coins tab is the one place coins are managed, so go there instead
+              // of opening a second, simpler list.
+              if (isDesktopLayout()) {
+                final views = HomeContext.of(context)!.walletViews;
+                Navigator.pop(context);
+                views.show(walletCtx.keyId, WalletView.coins);
+                return;
+              }
               // The coin list takes this menu's place rather than opening on top of it, so only
               // one sheet shows at a time.
               Navigator.pop(context);
@@ -311,13 +321,22 @@ class _WalletMoreState extends State<WalletMore> {
 }
 
 /// Opens the wallet's less frequent actions: signing, backups, keys and more.
-Future<void> showWalletMore(BuildContext context, WalletContext walletCtx) =>
-    showBottomSheetOrDialog(
-      context,
-      title: Text('More Actions'),
-      builder: (context, scrollController) =>
-          walletCtx.wrap(WalletMore(scrollController: scrollController)),
-    );
+///
+/// The sheet carries the home screen's context, which a route does not
+/// inherit, so its Coins entry can switch the desktop view.
+Future<void> showWalletMore(BuildContext context, WalletContext walletCtx) {
+  final homeCtx = HomeContext.of(context);
+  return showBottomSheetOrDialog(
+    context,
+    title: Text('More Actions'),
+    builder: (context, scrollController) {
+      final page = walletCtx.wrap(
+        WalletMore(scrollController: scrollController),
+      );
+      return homeCtx?.wrap(page) ?? page;
+    },
+  );
+}
 
 /// Opens PSBT signing for the wallet.
 Future<void> showLoadPsbt(BuildContext context, WalletContext walletCtx) =>
