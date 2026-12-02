@@ -590,4 +590,106 @@ mod tests {
         assert_eq!(rows, 0, "half a batch must never persist");
         assert_eq!(names.get(device(1)), None);
     }
+
+    /// A local sign request whose write fails rolls the coordinator back to what's on disk, and
+    /// the retried request only comes back once the nonces it uses are recorded as used there.
+    /// Otherwise a restart could offer those nonces to another session.
+    #[test]
+    fn failed_local_sign_request_write_is_retried_before_the_request_goes_out() {
+        let mut rng = rand::thread_rng();
+        let mut env = TestEnv::default();
+        let mut run = RunSingleCoordinator::start_after_keygen_and_nonces(
+            2,
+            2,
+            &mut env,
+            &mut rng,
+            1,
+            KeyPurpose::Test,
+        );
+        run.check_mutations();
+        let log = VecDeque::from(run.coordinator_log.clone());
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        FrostCoordinator::migrate(&mut conn).unwrap();
+        FrostCoordinator::new()
+            .persist_update(&mut conn, log)
+            .unwrap();
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+
+        let access_structure_ref = coordinator
+            .iter_access_structures()
+            .next()
+            .unwrap()
+            .access_structure_ref();
+        let devices = run.device_set();
+        let device_id = *devices.iter().next().unwrap();
+        let session_id = coordinator
+            .staged_mutate(&mut conn, |c| {
+                Ok(c.start_sign(
+                    access_structure_ref,
+                    WireSignTask::Test {
+                        message: "retry".into(),
+                    },
+                    &devices,
+                    &mut rand::thread_rng(),
+                )?)
+            })
+            .unwrap();
+
+        let nonces_before = coordinator.nonces_available(device_id);
+        conn.execute_batch(FAIL_INSERTS).unwrap();
+        let failed = coordinator.staged_mutate(&mut conn, |c| {
+            Ok(c.request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY))
+        });
+        assert!(failed.is_err());
+        assert!(coordinator.staged_mutations().is_empty());
+        assert_eq!(
+            &*coordinator,
+            &FrostCoordinator::load(&mut conn, ()).unwrap(),
+            "memory must be back at what's on disk"
+        );
+        assert_eq!(coordinator.nonces_available(device_id), nonces_before);
+
+        conn.execute_batch("DROP TRIGGER fail_inserts").unwrap();
+        coordinator
+            .staged_mutate(&mut conn, |c| {
+                Ok(c.request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY))
+            })
+            .unwrap();
+        assert!(coordinator.staged_mutations().is_empty());
+
+        let reloaded = FrostCoordinator::load(&mut conn, ()).unwrap();
+        assert_eq!(
+            reloaded.nonces_available(device_id),
+            coordinator.nonces_available(device_id),
+            "the nonces the request uses must be recorded as used on disk"
+        );
+    }
+
+    /// Writes that succeed behave as before: each batch is written once and nothing stays staged.
+    #[test]
+    fn successful_writes_leave_nothing_staged() {
+        use frostsnap_core::RestorationId;
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut conn, ()).unwrap();
+        let restoration_id = RestorationId::new(&mut rand::thread_rng());
+        coordinator
+            .staged_mutate(&mut conn, |c| {
+                c.start_restoring_key("w".into(), Some(2), KeyPurpose::Test, restoration_id);
+                Ok(())
+            })
+            .unwrap();
+        assert!(coordinator.staged_mutations().is_empty());
+        coordinator.staged_mutate(&mut conn, |_| Ok(())).unwrap();
+
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM fs_coordinator_mutations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 1, "a written batch must not be written again");
+        let reloaded = FrostCoordinator::load(&mut conn, ()).unwrap();
+        assert_eq!(reloaded, *coordinator);
+    }
 }
