@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:confetti/confetti.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -229,6 +230,7 @@ Widget fakeHome(
             scaffoldKey: GlobalKey(),
             walletListController: controller,
             confettiController: ConfettiController(),
+            walletViews: WalletViews(),
             child: const WalletHome(),
           ),
         ),

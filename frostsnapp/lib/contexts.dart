@@ -1,5 +1,6 @@
 import 'package:confetti/confetti.dart';
 import 'package:flutter/material.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/backup_run.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
@@ -230,11 +231,15 @@ class HomeContext extends InheritedWidget {
   final WalletListController walletListController;
   final ConfettiController confettiController;
 
+  /// Which view the desktop layout shows of each wallet.
+  final WalletViews walletViews;
+
   const HomeContext({
     super.key,
     required this.scaffoldKey,
     required this.walletListController,
     required this.confettiController,
+    required this.walletViews,
     required super.child,
   });
 
@@ -245,6 +250,7 @@ class HomeContext extends InheritedWidget {
     scaffoldKey: scaffoldKey,
     walletListController: walletListController,
     confettiController: confettiController,
+    walletViews: walletViews,
     child: child,
   );
 

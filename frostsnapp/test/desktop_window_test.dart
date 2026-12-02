@@ -18,6 +18,7 @@ import 'package:frostsnap/wallet.dart';
 import 'support/fake_home.dart';
 import 'support/fakes.dart';
 import 'support/fonts.dart';
+import 'support/native_menu.dart';
 import 'support/rust_lib.dart';
 
 final desktops = TargetPlatformVariant({
@@ -469,6 +470,24 @@ void main() {
       );
     },
     variant: desktops,
+  );
+
+  testWidgets(
+    'the View menu greys out the view on screen',
+    (tester) async {
+      final menu = NativeMenu(tester);
+      await pumpHome(tester, desktopDefaultWindowSize);
+      bool enabled(String label) => menu.item(label)!['enabled'] as bool;
+      expect(enabled('Transactions'), isFalse);
+      expect(enabled('Coins'), isTrue);
+
+      await menu.select(tester, 'Coins');
+      await tester.pump();
+      expect(enabled('Coins'), isFalse);
+      expect(enabled('Transactions'), isTrue);
+      expect(enabled('Addresses'), isTrue);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.macOS),
   );
 
   test('native windows open at the default size and keep the minimum', () {

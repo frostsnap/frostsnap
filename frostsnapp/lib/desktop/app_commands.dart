@@ -12,6 +12,9 @@ class AppCommands {
   final VoidCallback? send;
   final VoidCallback? receive;
   final VoidCallback? openSettings;
+  final VoidCallback? showTransactions;
+  final VoidCallback? showCoins;
+  final VoidCallback? showAddresses;
   final VoidCallback? toggleHideBalance;
 
   /// Whether the balance is hidden now, which names the toggle in the menu.
@@ -23,6 +26,9 @@ class AppCommands {
     this.send,
     this.receive,
     this.openSettings,
+    this.showTransactions,
+    this.showCoins,
+    this.showAddresses,
     this.toggleHideBalance,
     this.balanceHidden = false,
   });
@@ -33,6 +39,9 @@ class AppCommands {
     SendIntent() => send,
     ReceiveIntent() => receive,
     OpenSettingsIntent() => openSettings,
+    ShowTransactionsIntent() => showTransactions,
+    ShowCoinsIntent() => showCoins,
+    ShowAddressesIntent() => showAddresses,
     ToggleHideBalanceIntent() => toggleHideBalance,
     _ => null,
   };

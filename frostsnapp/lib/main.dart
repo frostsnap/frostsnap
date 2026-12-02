@@ -14,6 +14,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/serialport.dart';
 import 'package:frostsnap/settings.dart';
@@ -264,6 +265,7 @@ class _MyHomePageState extends State<MyHomePage> {
   late final GlobalKey<ScaffoldState> scaffoldKey;
   late final WalletListController walletListController;
   late final ConfettiController confettiController;
+  final walletViews = WalletViews();
 
   @override
   void initState() {
@@ -279,6 +281,7 @@ class _MyHomePageState extends State<MyHomePage> {
   void dispose() {
     confettiController.dispose();
     walletListController.dispose();
+    walletViews.dispose();
     super.dispose();
   }
 
@@ -288,6 +291,7 @@ class _MyHomePageState extends State<MyHomePage> {
       scaffoldKey: scaffoldKey,
       walletListController: walletListController,
       confettiController: confettiController,
+      walletViews: walletViews,
       child: Stack(
         alignment: AlignmentDirectional.center,
         children: [

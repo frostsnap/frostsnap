@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_list_controller.dart';
@@ -15,6 +16,7 @@ AppCommands homeCommands(
   required bool balanceHidden,
 }) {
   final settings = SettingsContext.of(context)!.settings;
+  final views = HomeContext.of(context)!.walletViews;
   final walletCtx = switch (wallets.selected) {
     WalletItemKey item => SuperWalletContext.of(
       context,
@@ -22,12 +24,21 @@ AppCommands homeCommands(
     _ => null,
   };
 
+  // The view on screen is greyed out, as a command that would do nothing.
+  VoidCallback? show(WalletView view) =>
+      walletCtx == null || views.of(walletCtx.keyId) == view
+      ? null
+      : () => views.show(walletCtx.keyId, view);
+
   return AppCommands(
     // The drawer's "Create or restore" destination offers both.
     newWallet: () => wallets.selectedIndex = null,
     openSettings: () => openSettings(context),
     toggleHideBalance: () => toggleHideBalance(settings),
     balanceHidden: balanceHidden,
+    showTransactions: show(WalletView.transactions),
+    showCoins: show(WalletView.coins),
+    showAddresses: show(WalletView.addresses),
     openPsbt: walletCtx == null ? null : () => showLoadPsbt(context, walletCtx),
     send: walletCtx == null
         ? null
