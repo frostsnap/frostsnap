@@ -56,12 +56,13 @@ class Wallet {
     return superWallet.addressesState(masterAppkey: masterAppkey);
   }
 
-  markAddressShared(int index) async {
-    return superWallet.markAddressShared(
-      masterAppkey: masterAppkey,
-      derivationIndex: index,
-    );
-  }
+  /// Reveal `address`, which the user is handing out, receive or change.
+  Future<bool> markAddressShared(AddressInfo address) =>
+      superWallet.markAddressShared(
+        masterAppkey: masterAppkey,
+        derivationIndex: address.index,
+        receive: address.external,
+      );
 }
 
 class WalletHome extends StatelessWidget {

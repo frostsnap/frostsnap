@@ -11,6 +11,20 @@ pub fn address_search_step() -> u32 {
 }
 
 impl SuperWallet {
+    /// The wallet's own `address`, receive or change, as Receive shows it, if the wallet knows
+    /// it as one of its own. A transaction's details hand an address out again through Receive,
+    /// which requires its label first.
+    #[frb(sync)]
+    pub fn owned_address_info(
+        &self,
+        master_appkey: MasterAppkey,
+        address: &Address,
+    ) -> Option<AddressInfo> {
+        let mut inner = self.inner.lock().unwrap();
+        let path = inner.spk_path(master_appkey, address.script_pubkey())?;
+        Some(inner.address_info_for_path(master_appkey, path))
+    }
+
     /// Searches the receive and change addresses from index `start` for one
     /// [`address_search_step`].
     pub fn search_for_address(

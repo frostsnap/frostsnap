@@ -7,7 +7,10 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
+import 'package:frostsnap/label_field.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
@@ -184,6 +187,24 @@ class _AddressListState extends State<AddressList> {
 
 enum ReceivePageFocus { share, verify, awaitTx }
 
+/// Open Receive on `address`, of the wallet showing: the one way the app hands out an address.
+/// Copy, QR Code and Verify Address wait there for a label, and mark the address shared first.
+Future<void> showReceivePageFor(BuildContext context, AddressInfo address) {
+  final walletCtx = WalletContext.of(context)!;
+  return showBottomSheetOrDialog(
+    context,
+    title: Text(address.external ? 'Receive' : 'Change'),
+    builder: (context, scrollController) => walletCtx.wrap(
+      ReceivePage(
+        wallet: walletCtx.wallet,
+        txStream: walletCtx.txStream,
+        scrollController: scrollController,
+        address: address,
+      ),
+    ),
+  );
+}
+
 class ReceivePage extends StatefulWidget {
   final ScrollController? scrollController;
   final Wallet wallet;
@@ -299,6 +320,17 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool get isReady => _address != null;
   Wallet get wallet => widget.wallet;
 
+  /// The label for the address showing. A receive address is handed out only with one, so every
+  /// coin it brings in arrives labelled.
+  final _labelController = TextEditingController();
+
+  /// The label the wallet keeps on the address showing, as last read or written.
+  String? _savedLabel;
+
+  /// Whether the address showing can be handed out: only with a label. A change address handed
+  /// out by hand brings in a payment like a receive address, so it needs one too.
+  bool get hasLabel => hasVisibleText(_labelController.text);
+
   static const tilePadding = EdgeInsets.symmetric(horizontal: 16);
   static const tileShape = RoundedRectangleBorder(
     borderRadius: BorderRadius.all(Radius.circular(28)),
@@ -323,6 +355,7 @@ class _ReceiverPageState extends State<ReceivePage> {
     super.initState();
 
     _address = widget.address ?? wallet.nextAddress();
+    _loadLabel();
 
     txStreamSub = widget.txStream.listen((txState) {
       if (context.mounted) {
@@ -349,6 +382,7 @@ class _ReceiverPageState extends State<ReceivePage> {
     txStreamSub.cancel();
     _fullscreenDialogController?.dispose();
     _copyRevertTimer?.cancel();
+    _labelController.dispose();
     super.dispose();
   }
 
@@ -356,26 +390,75 @@ class _ReceiverPageState extends State<ReceivePage> {
     final addr = wallet.getAddressInfo(index);
     if (mounted) {
       setState(() {
+        final moved =
+            addr?.index != _address?.index ||
+            addr?.external != _address?.external;
         _address = addr;
+        if (moved) _loadLabel();
         if (next != null) _focus = next;
       });
     }
   }
 
+  LabelRefFfi? get _labelRef {
+    final address = _address;
+    if (address == null) return null;
+    return LabelRefFfi.addr(address.address.toString());
+  }
+
+  /// Show the label the wallet keeps on the address now showing. A label typed for another
+  /// address and never saved goes with that address: it was never this one's.
+  void _loadLabel() {
+    final ref = _labelRef;
+    _savedLabel = ref == null
+        ? null
+        : wallet.superWallet.label(masterAppkey: wallet.masterAppkey, r: ref);
+    _labelController.text = _savedLabel ?? '';
+  }
+
+  /// Save the label to the address about to be handed out. False when the wallet refused the
+  /// label, and then the address stays unshared.
+  bool _saveLabel() {
+    final ref = _labelRef;
+    final label = _labelController.text.trim();
+    if (ref == null || label == _savedLabel) return true;
+    try {
+      wallet.superWallet.setLabel(
+        masterAppkey: wallet.masterAppkey,
+        r: ref,
+        label: label,
+      );
+      _savedLabel = label;
+      return true;
+    } catch (e) {
+      showErrorSnackbar(
+        context,
+        'Saving the label failed. ${displayExceptionMessage(e)}',
+      );
+      return false;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
-    return CustomScrollView(
-      controller: widget.scrollController,
-      shrinkWrap: true,
-      physics: ClampingScrollPhysics(),
-      slivers: [
-        SliverToBoxAdapter(child: buildShareCard(context)),
-        SliverToBoxAdapter(child: buildVerifyCard(context)),
-        SliverToBoxAdapter(child: activityCard(context)),
-        SliverSafeArea(
-          sliver: SliverPadding(padding: EdgeInsets.only(bottom: 4)),
-        ),
-      ],
+    // On a phone the page is a bottom sheet, which the keyboard would cover. The padding keeps
+    // the Label field and its buttons above the keyboard. A dialog takes the keyboard out of
+    // the insets itself, so there the padding is zero.
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: CustomScrollView(
+        controller: widget.scrollController,
+        shrinkWrap: true,
+        physics: ClampingScrollPhysics(),
+        slivers: [
+          SliverToBoxAdapter(child: buildShareCard(context)),
+          SliverToBoxAdapter(child: buildVerifyCard(context)),
+          SliverToBoxAdapter(child: activityCard(context)),
+          SliverSafeArea(
+            sliver: SliverPadding(padding: EdgeInsets.only(bottom: 4)),
+          ),
+        ],
+      ),
     );
   }
 
@@ -422,15 +505,24 @@ class _ReceiverPageState extends State<ReceivePage> {
           child: addressText,
         ),
         Padding(
+          padding: EdgeInsets.symmetric(horizontal: 20),
+          child: LabelField(
+            controller: _labelController,
+            onChanged: (_) => setState(() {}),
+          ),
+        ),
+        Padding(
           padding: EdgeInsets.symmetric(vertical: 12, horizontal: 20),
           child: Row(
             spacing: 12,
             children: [
               Expanded(
                 child: FilledButton.tonalIcon(
-                  onPressed: _address == null
+                  onPressed: _address == null || !hasLabel
                       ? null
                       : () async {
+                          final address = _address!;
+                          if (!await _handOut(address)) return;
                           const beforeVerify = Duration(milliseconds: 300);
                           // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
                           const copyRevert = Duration(milliseconds: 800);
@@ -442,12 +534,12 @@ class _ReceiverPageState extends State<ReceivePage> {
                             }
                           });
                           await copyToClipboardQuietly(
-                            _address!.address.toString(),
+                            address.address.toString(),
                           );
-                          if (!mounted) return;
-                          markAddressShared(context, _address!);
                           await Future.delayed(beforeVerify);
-                          if (!mounted) return;
+                          // Verify the address copied, never one picked since, which
+                          // nobody handed out.
+                          if (!mounted || !_isShowing(address)) return;
                           focus = ReceivePageFocus.verify;
                         },
                   label: Text(_copyJustHit ? 'Copied' : 'Copy'),
@@ -461,9 +553,15 @@ class _ReceiverPageState extends State<ReceivePage> {
               ),
               Expanded(
                 child: FilledButton.tonalIcon(
-                  onPressed: _address == null
+                  onPressed: _address == null || !hasLabel
                       ? null
-                      : () async => showAddressQr(context, _address!),
+                      : () async {
+                          final address = _address!;
+                          if (!await _handOut(address) || !context.mounted) {
+                            return;
+                          }
+                          showAddressQr(context, address);
+                        },
                   label: Text('QR Code'),
                   icon: Icon(Icons.qr_code_2_rounded),
                 ),
@@ -561,7 +659,12 @@ class _ReceiverPageState extends State<ReceivePage> {
         shape: tileShape,
         title: Text('Verify Address'),
         contentPadding: tilePadding,
-        onTap: () => focus = ReceivePageFocus.verify,
+        enabled: hasLabel,
+        onTap: () async {
+          // The device shows the address for the payer to read, which hands it out.
+          if (!await _handOut(_address!)) return;
+          focus = ReceivePageFocus.verify;
+        },
       ),
     );
     return AnimatedSize(
@@ -667,12 +770,32 @@ class _ReceiverPageState extends State<ReceivePage> {
     );
   }
 
-  void markAddressShared(BuildContext context, AddressInfo address) async {
-    // Only receive addresses are handed out.
-    if (isChange) return;
-    final walletCtx = WalletContext.of(context)!;
-    await walletCtx.wallet.markAddressShared(address.index);
-    updateToIndex(address.index);
+  /// Whether the page still shows `address`.
+  bool _isShowing(AddressInfo address) =>
+      _address?.index == address.index &&
+      _address?.external == address.external;
+
+  /// Hand out `address`: save its label, then mark it shared, waiting until both are written.
+  /// Only then may the address be copied, shown as a QR code or checked on a device, so an
+  /// address the user handed out is never offered again, even after a crash. False when either
+  /// write failed, after saying why, and then nothing hands the address out.
+  Future<bool> _handOut(AddressInfo address) async {
+    if (!_saveLabel()) return false;
+    try {
+      await wallet.markAddressShared(address);
+    } catch (e) {
+      if (mounted) {
+        showErrorSnackbar(
+          context,
+          'Handing out the address failed. ${displayExceptionMessage(e)}',
+        );
+      }
+      return false;
+    }
+    if (!mounted) return false;
+    // Only a receive address has a fresher view to show: the address list is receive-only.
+    if (address.external) updateToIndex(address.index);
+    return true;
   }
 
   void showAddressQr(BuildContext context, AddressInfo address) async {
@@ -721,10 +844,7 @@ class _ReceiverPageState extends State<ReceivePage> {
           },
         ) ??
         false;
-    if (isDone) {
-      if (context.mounted) markAddressShared(context, address);
-      if (mounted) focus = ReceivePageFocus.verify;
-    }
+    if (isDone && mounted) focus = ReceivePageFocus.verify;
   }
 
   void openAddressPicker(BuildContext context, AddressInfo address) {

@@ -1,7 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
@@ -9,6 +9,8 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/init.dart';
+import 'package:frostsnap/src/rust/api/labels.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -16,6 +18,7 @@ import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/src/rust/frb_generated.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_receive.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 
 final _keyId = KeyId(field0: U8Array32(Uint8List(32)));
@@ -35,11 +38,20 @@ class _FakeTxid implements Txid {
 }
 
 class _FakeTx implements Transaction {
-  _FakeTx({required this.confirmations, this.timestampSecs});
+  _FakeTx({
+    required this.confirmations,
+    this.timestampSecs,
+    this.delta = -10000,
+    this.outputs = const [],
+  });
 
   @override
   int confirmations;
   final int? timestampSecs;
+
+  /// What the transaction moves into the wallet: negative for a send.
+  final int delta;
+  final List<TxOutInfo> outputs;
 
   @override
   String get txid => 'ab' * 32;
@@ -51,7 +63,7 @@ class _FakeTx implements Transaction {
   int? timestamp() => timestampSecs;
 
   @override
-  int? balanceDelta() => -10000;
+  int? balanceDelta() => delta;
 
   @override
   int? fee() => 200;
@@ -60,7 +72,33 @@ class _FakeTx implements Transaction {
   double? get feerate => null;
 
   @override
-  List<TxOutInfo> recipients() => const [];
+  List<TxOutInfo> recipients() => outputs;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeAddress implements Address {
+  @override
+  String toString() => 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// A payment of 10,000 sats to receive address #0.
+class _FakeOwnedOutput implements TxOutInfo {
+  @override
+  Address? address({required BitcoinNetwork network}) => _FakeAddress();
+
+  @override
+  int get amount => 10000;
+
+  @override
+  bool get isMine => true;
+
+  @override
+  int? get derivationIndex => 0;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -123,7 +161,71 @@ class _FakeSettings implements Settings {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _FakeScript implements ScriptBuf {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// The address a payment arrived at, as Receive shows it.
+class _FakeReceiveAddress implements Address {
+  @override
+  String toString() => 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
+
+  @override
+  String bip21Uri({int? amount, String? label}) => 'bitcoin:$this';
+
+  @override
+  ScriptBuf spk() => _FakeScript();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeAddressInfo implements AddressInfo {
+  @override
+  Address get address => _FakeReceiveAddress();
+
+  @override
+  int get index => 0;
+
+  @override
+  bool get external => true;
+
+  @override
+  bool get used => true;
+
+  @override
+  bool get revealed => true;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeAppCtx implements AppCtx {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeSuperWallet implements SuperWallet {
+  /// Every address looked up to hand out again.
+  final handedOut = <String>[];
+
+  @override
+  String? label({required MasterAppkey masterAppkey, required LabelRefFfi r}) =>
+      null;
+
+  @override
+  BitcoinNetwork get network => BitcoinNetwork.bitcoin;
+
+  @override
+  AddressInfo? ownedAddressInfo({
+    required MasterAppkey masterAppkey,
+    required Address address,
+  }) {
+    handedOut.add(address.toString());
+    return _FakeAddressInfo();
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -191,4 +293,70 @@ void main() {
       expect(find.text('Broadcast').hitTestable(), findsNothing);
     },
   );
+
+  /// The address a payment arrived at can be handed out again from the details. Copying it
+  /// there would skip the label Receive requires, so a tap opens Receive on that address, with
+  /// its Label field and Copy waiting for a label, and the clipboard stays untouched.
+  testWidgets('tapping where a payment arrived goes through Receive', (
+    tester,
+  ) async {
+    final copied = <Object?>[];
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'Clipboard.setData') copied.add(call.arguments);
+          return null;
+        });
+    final superWallet = _FakeSuperWallet();
+    await tester.pumpWidget(
+      FrostsnapContext(
+        logStream: const Stream.empty(),
+        appCtx: _FakeAppCtx(),
+        child: MaterialApp(
+          home: Scaffold(
+            body: SettingsContext(
+              settings: _FakeSettings(),
+              child: WalletContext(
+                wallet: Wallet(
+                  superWallet: superWallet,
+                  masterAppkey: MasterAppkey(field0: U8Array65(Uint8List(65))),
+                ),
+                txStream: const Stream.empty(),
+                backupStream: const Stream.empty(),
+                signingSessionSignals: const Stream.empty(),
+                child: TxDetailsPage(
+                  txStates: const Stream.empty(),
+                  txDetails: TxDetailsModel(
+                    tx: _FakeTx(
+                      confirmations: 1,
+                      delta: 10000,
+                      outputs: [_FakeOwnedOutput()],
+                    ),
+                    now: DateTime.now(),
+                  ),
+                  psbtMan: _FakePsbtManager(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.textContaining('Received at'));
+    await tester.pumpAndSettle();
+    expect(copied, isEmpty);
+    expect(find.byType(ReceivePage), findsOneWidget);
+    expect(find.widgetWithText(TextField, 'Label'), findsOneWidget);
+    final copy = tester.widget<ButtonStyleButton>(
+      find.ancestor(
+        of: find.text('Copy'),
+        matching: find.byWidgetPredicate((w) => w is ButtonStyleButton),
+      ),
+    );
+    expect(copy.enabled, isFalse, reason: 'Copy waits for a label');
+    expect(superWallet.handedOut, [
+      'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4',
+    ]);
+  });
 }
