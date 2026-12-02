@@ -185,15 +185,20 @@ impl SuperWallet {
         Ok(())
     }
 
-    /// Returns feerate in sat/vB.
+    /// Returns feerate in sat/vB, rounded up to a tenth. Whole sat/vB would mark our
+    /// transactions: most wallets pay fractional rates.
     #[frb(type_64bit_int)]
-    pub fn estimate_fee(&self, target_blocks: Vec<u64>) -> Result<Vec<(u64, u64)>> {
+    pub fn estimate_fee(&self, target_blocks: Vec<u64>) -> Result<Vec<(u64, f32)>> {
         let fee_rate_map = self
             .chain_sync
             .estimate_fee(target_blocks.into_iter().map(|v| v as usize))?;
         Ok(fee_rate_map
             .into_iter()
-            .map(|(target, fee_rate)| (target as u64, fee_rate.to_sat_per_vb_ceil()))
+            // 0.1 sat/vB is 25 sat/kwu.
+            .map(|(target, fee_rate)| {
+                let tenths = fee_rate.to_sat_per_kwu().div_ceil(25);
+                (target as u64, tenths as f32 / 10.0)
+            })
             .collect())
     }
 

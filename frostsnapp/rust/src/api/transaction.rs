@@ -221,9 +221,9 @@ impl BuildTxState {
         let estimates = self.super_wallet.estimate_fee(vec![3, 2, 1])?;
         let confirmation_estimates = ConfirmationEstimates {
             last_refresh: std::time::UNIX_EPOCH.elapsed()?.as_secs(),
-            low: estimates[0].1 as _,
-            medium: estimates[1].1 as _,
-            high: estimates[2].1 as _,
+            low: estimates[0].1,
+            medium: estimates[1].1,
+            high: estimates[2].1,
         };
         let mut inner = self.inner.write().unwrap();
         if inner.confirmation_estimates != Some(confirmation_estimates) {
