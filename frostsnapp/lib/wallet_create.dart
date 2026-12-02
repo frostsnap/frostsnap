@@ -3,10 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
-import 'package:frostsnap/animated_gradient_card.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
-import 'package:frostsnap/device_action_upgrade.dart';
-import 'package:frostsnap/device_identity_art.dart';
 import 'package:frostsnap/hex.dart';
 import 'package:frostsnap/secure_key_provider.dart';
 import 'package:frostsnap/settings.dart';
@@ -18,8 +15,6 @@ import 'package:frostsnap/bitcoin_network_ext.dart';
 import 'package:frostsnap/bullet_list.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
-import 'package:frostsnap/src/rust/api/device_list.dart';
-import 'package:frostsnap/src/rust/api/firmware.dart';
 import 'package:frostsnap/src/rust/api/keygen.dart';
 import 'package:frostsnap/src/rust/api/name.dart';
 import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
@@ -27,10 +22,9 @@ import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/stream_ext.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:rxdart/rxdart.dart';
-import 'package:sliver_tools/sliver_tools.dart';
 import 'global.dart';
-import 'maybe_fullscreen_dialog.dart';
-import 'wallet_device_list.dart';
+import 'fullscreen_dialog_scaffold.dart';
+import 'device_setup_step.dart';
 
 /// Smallest strict majority of `totalDevices` — the recommended / default
 /// signing threshold for a new wallet.
@@ -48,49 +42,14 @@ class WalletCreateForm {
   BitcoinNetwork network = BitcoinNetwork.bitcoin;
   String? name;
 
-  final Set<DeviceId> selectedDevices = <DeviceId>{};
-  final Map<DeviceId, String> deviceNames = <DeviceId, String>{};
-
   int? threshold;
 
-  void ensureValidThreshold() {
-    final totalCount = selectedDevices.length;
+  void ensureValidThreshold(int totalCount) {
     if (totalCount > 0 &&
         (threshold == null || threshold! < 1 || threshold! > totalCount)) {
       threshold = recommendedThresholdFor(totalCount);
     }
   }
-
-  bool get allDevicesNamed =>
-      selectedDevices.every((id) => deviceNames.containsKey(id));
-}
-
-/// The ids in [names] whose chosen name collides (case-insensitively, after
-/// trimming) with another named device, considering only devices in
-/// [participants].
-///
-/// [names] is retained across disconnects, so an entry may name a device that is
-/// no longer part of the keygen. Restricting the comparison to [participants]
-/// (the currently connected devices) means a name freed by a disconnected device
-/// can be reused by a remaining device without a false collision.
-Set<DeviceId> duplicateNamedDeviceIdsAmong(
-  Set<DeviceId> participants,
-  Map<DeviceId, String> names,
-) {
-  final counts = <String, int>{};
-  for (final entry in names.entries) {
-    if (!participants.contains(entry.key)) continue;
-    final key = entry.value.trim().toLowerCase();
-    if (key.isEmpty) continue;
-    counts.update(key, (c) => c + 1, ifAbsent: () => 1);
-  }
-  final dups = <DeviceId>{};
-  names.forEach((id, name) {
-    if (!participants.contains(id)) return;
-    final key = name.trim().toLowerCase();
-    if (key.isNotEmpty && (counts[key] ?? 0) > 1) dups.add(id);
-  });
-  return dups;
 }
 
 final _host = Platform.isAndroid || Platform.isIOS ? 'phone' : 'computer';
@@ -100,8 +59,7 @@ class WalletCreateController extends ChangeNotifier {
   final WalletCreateForm _form = WalletCreateForm();
   final _nameController = TextEditingController();
   String? _nameError;
-  late final StreamSubscription _deviceListSub;
-  late DeviceListState _deviceList;
+  final DeviceSetupController _deviceSetup = DeviceSetupController();
 
   bool _hasAutoAdvanced = false;
   ValueStream<NonceReplenishState>? _nonceStream;
@@ -132,21 +90,7 @@ class WalletCreateController extends ChangeNotifier {
         nameError = null;
       });
     }
-    {
-      _deviceListSub = GlobalStreams.deviceListSubject.listen((update) {
-        _deviceList = update.state;
-        for (final change in update.changes) {
-          if (change.kind == DeviceListChangeKind.added) {
-            final id = change.device.id;
-            final name = _form.deviceNames[id];
-            if (name != null) {
-              coord.updateNamePreview(id: id, name: name);
-            }
-          }
-        }
-        notifyListeners();
-      });
-    }
+    _deviceSetup.addListener(notifyListeners);
   }
 
   FullscreenActionDialogController _buildKeygenController(
@@ -165,7 +109,7 @@ class WalletCreateController extends ChangeNotifier {
           if (state == null) return const SizedBox();
 
           final sessionHash = state.sessionHash;
-          final n = form.selectedDevices.length;
+          final n = _deviceSetup.participants.length;
           final tOfN = '${form.threshold}-of-$n';
           return Column(
             crossAxisAlignment: CrossAxisAlignment.center,
@@ -282,10 +226,8 @@ class WalletCreateController extends ChangeNotifier {
   @override
   void dispose() {
     _nameController.dispose();
-    _deviceListSub.cancel();
-    for (final device in _deviceList.devices) {
-      coord.sendCancel(id: device.id);
-    }
+    _deviceSetup.removeListener(notifyListeners);
+    _deviceSetup.dispose();
     // Null the field first so the page's `_beginThresholdKeygen` finally (if
     // it's racing) doesn't double-dispose via its `identical` check.
     final keygenController = _keygenController;
@@ -391,24 +333,22 @@ class WalletCreateController extends ChangeNotifier {
     );
   }
 
-  Future<void> resetDeviceNames(Iterable<ConnectedDevice> devices) async {
-    for (final device in devices) {
+  Future<void> resetKeygenState() async {
+    await _keygenController?.clearAllActionsNeeded();
+    _keygenState = null;
+    final names = _deviceSetup.names;
+    for (final device in _deviceSetup.devices) {
       final id = device.id;
-      final name = form.deviceNames[id];
-      (name != null)
+      final name = names[id];
+      name != null
           ? await coord.updateNamePreview(id: id, name: name)
           : await coord.sendCancel(id: id);
     }
-  }
-
-  Future<void> resetKeygenState(Iterable<ConnectedDevice> devices) async {
-    await _keygenController?.clearAllActionsNeeded();
-    _keygenState = null;
-    await resetDeviceNames(devices);
     notifyListeners();
   }
 
   WalletCreateForm get form => _form;
+  DeviceSetupController get deviceSetup => _deviceSetup;
   WalletCreateStep get step => _step;
   KeyGenState? get keygenState => _keygenState;
   bool get keygenComplete => _keygenState?.allAcks ?? false;
@@ -427,72 +367,21 @@ class WalletCreateController extends ChangeNotifier {
     notifyListeners();
   }
 
-  int get connectedDeviceCount => _deviceList.devices.length;
-  bool get devicesNeedUpgrade =>
-      _deviceList.devices.any((dev) => dev.needsFirmwareUpgrade());
-  bool get devicesCanUpgrade => _deviceList.devices.any((dev) {
-    final eligibility = dev.firmwareUpgradeEligibility();
-    return eligibility.when(
-      upToDate: () => false,
-      canUpgrade: () => true,
-      cannotUpgrade: (_) => false,
-    );
-  });
-  bool get devicesUsed => _deviceList.devices.any((dev) => dev.name != null);
-  bool get devicesIncompatible => _deviceList.devices.any((dev) {
-    final eligibility = dev.firmwareUpgradeEligibility();
-    return eligibility.when(
-      upToDate: () => false,
-      canUpgrade: () => false,
-      cannotUpgrade: (_) => true,
-    );
-  });
-  bool get allWalletDevicesConnected => _form.selectedDevices.every(
-    (selectedId) => _deviceList.devices.any((dev) => dev.id == selectedId),
-  );
-  bool get devicesNeedNonceReplenishment {
-    final nonceRequest = coord.createNonceRequest(
-      devices: _form.selectedDevices.toList(),
-    );
-    return nonceRequest.someNoncesRequested();
-  }
-
-  Future<bool> _shouldShowNonceStep() async {
-    final devices = _form.selectedDevices.toList();
-    final nonceRequest = await coord.createNonceRequest(devices: devices);
-    return nonceRequest.someNoncesRequested();
-  }
+  bool get allWalletDevicesConnected =>
+      _deviceSetup.connectedIds.containsAll(_deviceSetup.participants);
 
   bool get canGoNext => switch (_step) {
     WalletCreateStep.name =>
       _nameError == null && _nameController.value.text.isNotEmpty,
-    WalletCreateStep.devices =>
-      _deviceList.devices.isNotEmpty &&
-          !devicesNeedUpgrade &&
-          !devicesUsed &&
-          !devicesIncompatible &&
-          !hasDuplicateDeviceNames &&
-          _deviceList.devices.every((d) => _form.deviceNames.containsKey(d.id)),
+    WalletCreateStep.devices => _deviceSetup.ready,
     WalletCreateStep.nonceReplenish => false, // Auto-advances, no manual next
     WalletCreateStep.threshold =>
       allWalletDevicesConnected &&
           _form.threshold != null &&
           _form.threshold! > 0 &&
-          _form.threshold! <= _form.selectedDevices.length,
+          _form.threshold! <= _deviceSetup.participants.length,
   };
   bool get canGoBack => _step.index != 0;
-
-  /// Device ids whose chosen name collides (case-insensitively, after
-  /// trimming) with another device being named in this keygen. Two devices in
-  /// the same wallet must not share a name, so these block advancing. Only the
-  /// currently connected devices ([_deviceList]) participate — a name retained
-  /// from a since-disconnected device must not block a remaining device.
-  Set<DeviceId> get duplicateNamedDeviceIds => duplicateNamedDeviceIdsAmong(
-    _deviceList.devices.map((dev) => dev.id).toSet(),
-    _form.deviceNames,
-  );
-
-  bool get hasDuplicateDeviceNames => duplicateNamedDeviceIds.isNotEmpty;
 
   bool setNetwork(BitcoinNetwork network) {
     if (_asRef != null) return false;
@@ -514,12 +403,9 @@ class WalletCreateController extends ChangeNotifier {
         _form.name = _nameController.text.trim();
         return true;
       case WalletCreateStep.devices:
-        _form.selectedDevices.clear();
-        _form.selectedDevices.addAll(_deviceList.devices.map((dev) => dev.id));
-        final needsNonces = await _shouldShowNonceStep();
-        if (needsNonces) {
-          final devices = _form.selectedDevices.toList();
-          final nonceRequest = await coord.createNonceRequest(devices: devices);
+        final devices = _deviceSetup.confirm().toList();
+        final nonceRequest = await coord.createNonceRequest(devices: devices);
+        if (nonceRequest.someNoncesRequested()) {
           _nonceStream = coord
               .replenishNonces(nonceRequest: nonceRequest, devices: devices)
               .toBehaviorSubject();
@@ -539,7 +425,7 @@ class WalletCreateController extends ChangeNotifier {
 
   void next(BuildContext context) async {
     if (_step == WalletCreateStep.devices &&
-        connectedDeviceCount == 1 &&
+        _deviceSetup.connectedDeviceCount == 1 &&
         canGoNext) {
       final confirmed = await showDialog<bool>(
         context: context,
@@ -588,7 +474,7 @@ class WalletCreateController extends ChangeNotifier {
       if (nextStep == WalletCreateStep.threshold) {
         // Validate before rendering: returning to device selection can reduce
         // the device count below the previously chosen threshold.
-        _form.ensureValidThreshold();
+        _form.ensureValidThreshold(_deviceSetup.participants.length);
       }
       _step = nextStep;
       notifyListeners();
@@ -635,9 +521,9 @@ class WalletCreateController extends ChangeNotifier {
 
   String? get nextText => switch (_step) {
     WalletCreateStep.name => null,
-    WalletCreateStep.devices => switch (_deviceList.devices.length) {
+    WalletCreateStep.devices => switch (_deviceSetup.connectedDeviceCount) {
       1 => 'Continue with 1 device',
-      _ => 'Continue with ${_deviceList.devices.length} devices',
+      final n => 'Continue with $n devices',
     },
     WalletCreateStep.nonceReplenish => null,
     WalletCreateStep.threshold => 'Generate keys',
@@ -657,19 +543,6 @@ class WalletCreateController extends ChangeNotifier {
     WalletCreateStep.nonceReplenish => '',
     WalletCreateStep.threshold => '',
   };
-
-  void setDeviceName(DeviceId id, String name) async {
-    final trimmed = name.trim();
-    if (trimmed.isNotEmpty) {
-      _form.deviceNames[id] = trimmed;
-      notifyListeners();
-      await coord.updateNamePreview(id: id, name: trimmed);
-    } else {
-      _form.deviceNames.remove(id);
-      notifyListeners();
-      await coord.sendCancel(id: id);
-    }
-  }
 }
 
 enum WalletCreateStep { name, devices, nonceReplenish, threshold }
@@ -708,10 +581,7 @@ class WalletCreatePage extends StatefulWidget {
 }
 
 class _WalletCreatePageState extends State<WalletCreatePage> {
-  static const topSectionPadding = EdgeInsets.fromLTRB(16, 0, 16, 16);
-  static const sectionPadding = EdgeInsets.fromLTRB(16, 16, 16, 24);
   late WalletCreateController _controller;
-  final _upgradeController = DeviceActionUpgradeController();
   bool _keygenInFlight = false;
 
   @override
@@ -723,14 +593,6 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
 
   @override
   void dispose() {
-    // dispose all dynamic controllers
-    for (final c in _nameControllers.values) {
-      c.dispose();
-    }
-    for (final n in _nameFocusNodes.values) {
-      n.dispose();
-    }
-    _upgradeController.dispose();
     _controller.dispose();
     super.dispose();
   }
@@ -754,107 +616,12 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
     );
   }
 
-  Widget buildDevicesBody(BuildContext context) {
-    final theme = Theme.of(context);
-    final parentCtx = context;
-    return MultiSliver(
-      children: [
-        SliverDeviceList(
-          deviceBuilder: (context, device) {
-            void focusName() => _nameFocusNodes
-                .putIfAbsent(device.id, () => FocusNode())
-                .requestFocus();
-            return AddDeviceRow(
-              device: device,
-              eligibility: device.firmwareUpgradeEligibility(),
-              nameEditor: (context) => _inlineNameField(context, device),
-              onEditName: focusName,
-              onUpgrade: () async => await _upgradeController.run(parentCtx),
-            );
-          },
-        ),
-
-        if (_controller.devicesCanUpgrade && !_controller.devicesIncompatible)
-          SliverToBoxAdapter(
-            child: Card.outlined(
-              margin: EdgeInsets.symmetric(vertical: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  ListTile(
-                    dense: true,
-                    contentPadding: EdgeInsets.symmetric(horizontal: 16),
-                    title: Text(
-                      'One or more devices require a firmware update before continuing.',
-                    ),
-                    leading: Icon(
-                      Icons.system_update_alt_rounded,
-                      color: Colors.orange,
-                    ),
-                    trailing: TextButton(
-                      onPressed: () async =>
-                          await _upgradeController.run(context),
-                      child: Text('Start Upgrade'),
-                    ),
-                    onTap: () async => await _upgradeController.run(context),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        if (_controller.devicesIncompatible)
-          SliverToBoxAdapter(
-            child: Card.outlined(
-              margin: EdgeInsets.symmetric(vertical: 8),
-              child: ListTile(
-                dense: true,
-                contentPadding: EdgeInsets.symmetric(horizontal: 16),
-                title: Text(
-                  'One or more devices have incompatible firmware. Unplug them to continue.',
-                ),
-                leading: Icon(
-                  Icons.warning_rounded,
-                  color: theme.colorScheme.error,
-                ),
-              ),
-            ),
-          ),
-        SliverToBoxAdapter(
-          child: AnimatedGradientCard(
-            child: ListTile(
-              dense: true,
-              title: Text(
-                'Plug in all devices to include them in this wallet.',
-              ),
-              contentPadding: EdgeInsets.symmetric(horizontal: 16),
-              leading: Icon(Icons.info_rounded),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  final Map<DeviceId, TextEditingController> _nameControllers = {};
-  final Map<DeviceId, FocusNode> _nameFocusNodes = {};
-
-  Widget _inlineNameField(BuildContext context, ConnectedDevice device) {
-    final currentName = _controller.form.deviceNames[device.id] ?? '';
-    return DeviceNameField(
-      controller: _nameControllers.putIfAbsent(
-        device.id,
-        () => TextEditingController(text: currentName),
-      ),
-      focusNode: _nameFocusNodes.putIfAbsent(device.id, () => FocusNode()),
-      isDuplicate: _controller.duplicateNamedDeviceIds.contains(device.id),
-      onChanged: (name) => _controller.setDeviceName(device.id, name),
-    );
-  }
+  Widget buildDevicesBody(BuildContext context) =>
+      DeviceSetupView(controller: _controller.deviceSetup);
 
   Widget buildThresholdBody(BuildContext context) {
     final form = _controller.form;
-    final totalCount = form.selectedDevices.length;
+    final totalCount = _controller.deviceSetup.participants.length;
     assert(totalCount > 0);
     // `form.threshold` is seeded by `WalletCreateController.next()` when it
     // transitions into the threshold step; just read it here.
@@ -889,7 +656,7 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
 
     // Warn loudly before creating a 1-of-N wallet: a single threshold means
     // any one device or backup is enough to spend everything.
-    final totalDevices = form.selectedDevices.length;
+    final totalDevices = _controller.deviceSetup.participants.length;
     if (form.threshold == 1 && totalDevices > 1) {
       final proceed =
           await showDialog<bool>(
@@ -943,11 +710,11 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
 
     setState(() => _keygenInFlight = true);
     try {
-      final selectedDevices = form.selectedDevices.toList();
+      final participants = _controller.deviceSetup.participants.toList();
       final stream = coord
           .generateNewKey(
             threshold: form.threshold!,
-            devices: selectedDevices,
+            devices: participants,
             keyName: form.name!,
             network: form.network,
           )
@@ -963,7 +730,7 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
 
       final keygenController = _controller._buildKeygenController(
         context,
-        selectedDevices,
+        participants,
       );
       _controller._keygenController = keygenController;
 
@@ -977,19 +744,17 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
           }
 
           if (state.aborted != null) {
-            await _controller.resetKeygenState(coord.deviceListState().devices);
+            await _controller.resetKeygenState();
             return;
           }
 
           if (!state.allAcks) continue;
 
+          final names = _controller.deviceSetup.names;
           final deviceNames = [
             for (final id in state.devices)
-              if (_controller.form.deviceNames[id] != null)
-                DeviceNameCommit(
-                  id: id,
-                  name: _controller.form.deviceNames[id]!,
-                ),
+              if (names[id] case final name?)
+                DeviceNameCommit(id: id, name: name),
           ];
 
           // The "Final check" dialog owns the finalize itself: tapping Yes
@@ -1057,7 +822,7 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           Text(
-                                            '${form.threshold}-of-${form.selectedDevices.length}',
+                                            '${form.threshold}-of-${_controller.deviceSetup.participants.length}',
                                             style: theme.textTheme.labelLarge,
                                           ),
                                           Text(
@@ -1248,93 +1013,38 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final mediaQuery = MediaQuery.of(context);
-    final windowSize = WindowSizeContext.of(context);
-    final isFullscreen = windowSize == WindowSizeClass.compact;
-
     final network = _controller.form.network;
     final appBarTrailingText = network.isMainnet()
         ? ''
         : ' (${network.displayName})';
 
-    final header = TopBarSliver(
+    final column = MultiStepDialogScaffold(
+      stepKey: _controller.step,
       title: Text('${_controller.title}$appBarTrailingText'),
+      subtitle: _controller.subtitle,
       leading: IconButton(
         icon: Icon(Icons.arrow_back_rounded),
         onPressed: () => goBackOrClose(context),
         tooltip: 'Back',
       ),
-    );
-
-    final column = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Flexible(
-          child: AnimatedSwitcher(
-            duration: Durations.medium4,
-            reverseDuration: Duration.zero,
-            transitionBuilder: (child, animation) {
-              final curvedAnimation = CurvedAnimation(
-                parent: animation,
-                curve: Curves.easeInOutCubicEmphasized,
-              );
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: _controller.isAnimationForward
-                      ? const Offset(1, 0)
-                      : const Offset(-1, 0),
-                  end: Offset.zero,
-                ).animate(curvedAnimation),
-                child: FadeTransition(opacity: animation, child: child),
-              );
-            },
-            child: CustomScrollView(
-              key: ValueKey<WalletCreateStep>(_controller.step),
-              physics: ClampingScrollPhysics(),
-              shrinkWrap: windowSize != WindowSizeClass.compact,
-              slivers: [
-                header,
-                if (_controller.subtitle.isNotEmpty)
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: topSectionPadding.copyWith(
-                        top: isFullscreen ? null : 8,
-                      ),
-                      child: Text(
-                        _controller.subtitle,
-                        style: theme.textTheme.titleMedium,
-                      ),
-                    ),
-                  ),
-                SliverPadding(
-                  padding: sectionPadding,
-                  sliver: buildBody(context),
-                ),
-                SliverPadding(padding: EdgeInsets.only(bottom: 16)),
-              ],
-            ),
-          ),
-        ),
-        if (_controller.step != WalletCreateStep.nonceReplenish)
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (SettingsContext.of(context)?.settings.isInDeveloperMode() ??
-                  false)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-                  child: NetworkAdvancedOptions(
+      showClose: true,
+      forward: _controller.isAnimationForward,
+      duration: Durations.medium4,
+      reverseDuration: Duration.zero,
+      body: buildBody(context),
+      footer: _controller.step == WalletCreateStep.nonceReplenish
+          ? null
+          : Column(
+              mainAxisSize: MainAxisSize.min,
+              spacing: 16,
+              children: [
+                if (SettingsContext.of(context)?.settings.isInDeveloperMode() ??
+                    false)
+                  NetworkAdvancedOptions(
                     selected: _controller.form.network,
                     onChanged: _controller.setNetwork,
                   ),
-                ),
-              Padding(
-                padding: EdgeInsets.all(
-                  16,
-                ).add(EdgeInsets.only(bottom: mediaQuery.viewInsets.bottom)),
-                child: Align(
+                Align(
                   alignment: Alignment.centerRight,
                   child: FilledButton(
                     onPressed:
@@ -1357,10 +1067,8 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
-      ],
+              ],
+            ),
     );
 
     return PopScope(
@@ -1485,198 +1193,5 @@ class _LargeCircularProgressIndicatorState
   void dispose() {
     _controller.dispose();
     super.dispose();
-  }
-}
-
-/// One connected device on Add devices: its art, its name, and anything stopping it from joining
-/// the wallet.
-class AddDeviceRow extends StatelessWidget {
-  const AddDeviceRow({
-    super.key,
-    required this.device,
-    required this.eligibility,
-    required this.nameEditor,
-    required this.onEditName,
-    required this.onUpgrade,
-  });
-
-  final ConnectedDevice device;
-  final FirmwareUpgradeEligibility eligibility;
-
-  /// Built only for a device that can be named here.
-  final WidgetBuilder nameEditor;
-  final VoidCallback onEditName;
-  final VoidCallback onUpgrade;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final art = DeviceIdentityArt.forDevice(device, focusable: false);
-
-    if (device.name case final name?) {
-      return DeviceArtCard(
-        focusable: false,
-        art: art,
-        main: DeviceNameText(name),
-        notice: DeviceNotice(
-          icon: Icons.warning_rounded,
-          title: 'Already holds a key',
-          detail: 'Unplug to continue',
-          color: cs.error,
-        ),
-      );
-    }
-
-    return switch (eligibility) {
-      FirmwareUpgradeEligibility_UpToDate() => DeviceArtCard(
-        focusable: false,
-        art: art,
-        main: nameEditor(context),
-        // The name field it focuses is itself a Tab stop.
-        trailing: ExcludeFocusTraversal(
-          child: IconButton(
-            icon: Icon(
-              Icons.edit_rounded,
-              color: cs.onSurfaceVariant,
-              size: 20,
-            ),
-            tooltip: 'Edit device name',
-            onPressed: onEditName,
-          ),
-        ),
-        onTap: onEditName,
-      ),
-      FirmwareUpgradeEligibility_CanUpgrade() => DeviceArtCard(
-        focusable: false,
-        art: art,
-        main: const DevicePlaceholderText('Name it after upgrading'),
-        notice: const DeviceNotice(
-          icon: Icons.system_update_alt_rounded,
-          title: 'Old firmware',
-          detail: 'Tap to upgrade',
-          color: Colors.orange,
-        ),
-        onTap: onUpgrade,
-      ),
-      FirmwareUpgradeEligibility_CannotUpgrade(:final reason) => DeviceArtCard(
-        focusable: false,
-        art: art,
-        main: const DevicePlaceholderText("Can't join this wallet"),
-        notice: DeviceNotice(
-          icon: Icons.warning_rounded,
-          title: 'Incompatible firmware',
-          detail: reason,
-          color: cs.error,
-        ),
-      ),
-    };
-  }
-}
-
-/// The name a device will be given in the new wallet. Continue needs every device named, so an
-/// empty field is outlined and says so.
-class DeviceNameField extends StatelessWidget {
-  const DeviceNameField({
-    super.key,
-    required this.controller,
-    required this.focusNode,
-    required this.isDuplicate,
-    required this.onChanged,
-  });
-
-  final TextEditingController controller;
-  final FocusNode focusNode;
-  final bool isDuplicate;
-  final ValueChanged<String> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    return ListenableBuilder(
-      listenable: controller,
-      builder: (context, _) {
-        final empty = controller.text.trim().isEmpty;
-        const radius = BorderRadius.all(Radius.circular(8));
-        final nameStyle = DeviceNameText.styleOf(context);
-        OutlineInputBorder solid(Color color) => OutlineInputBorder(
-          borderRadius: radius,
-          borderSide: BorderSide(color: color),
-        );
-
-        // Pulls the outline into the gutter so the typed name lines up with read-only names.
-        return Transform.translate(
-          offset: const Offset(-9, 0),
-          child: TextField(
-            controller: controller,
-            focusNode: focusNode,
-            style: nameStyle,
-            maxLength: DeviceName.maxLength(),
-            inputFormatters: [nameInputFormatter],
-            textCapitalization: TextCapitalization.sentences,
-            decoration: InputDecoration(
-              hintText: 'Enter device name',
-              hintStyle: nameStyle?.copyWith(color: cs.onSurfaceVariant),
-              isDense: true,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 8,
-                vertical: 6,
-              ),
-              counterText: '',
-              enabledBorder: empty
-                  ? _DashedOutlineInputBorder(
-                      borderRadius: radius,
-                      borderSide: BorderSide(color: cs.outline),
-                    )
-                  : solid(Colors.transparent),
-              focusedBorder: solid(cs.primary.withValues(alpha: 0.6)),
-              errorBorder: solid(cs.error),
-              focusedErrorBorder: solid(cs.error),
-              helperText: empty ? 'Name it to continue' : null,
-              helperStyle: theme.textTheme.bodySmall?.copyWith(
-                color: cs.onSurfaceVariant,
-              ),
-              errorText: isDuplicate
-                  ? 'Name already used in this wallet'
-                  : null,
-            ),
-            onChanged: onChanged,
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _DashedOutlineInputBorder extends OutlineInputBorder {
-  const _DashedOutlineInputBorder({super.borderSide, super.borderRadius});
-
-  @override
-  _DashedOutlineInputBorder copyWith({
-    BorderSide? borderSide,
-    BorderRadius? borderRadius,
-    double? gapPadding,
-  }) => _DashedOutlineInputBorder(
-    borderSide: borderSide ?? this.borderSide,
-    borderRadius: borderRadius ?? this.borderRadius,
-  );
-
-  @override
-  void paint(
-    Canvas canvas,
-    Rect rect, {
-    double? gapStart,
-    double gapExtent = 0.0,
-    double gapPercentage = 0.0,
-    TextDirection? textDirection,
-  }) {
-    final outline = Path()
-      ..addRRect(borderRadius.toRRect(rect).deflate(borderSide.width / 2));
-    final paint = borderSide.toPaint();
-    for (final metric in outline.computeMetrics()) {
-      for (var at = 0.0; at < metric.length; at += 7) {
-        canvas.drawPath(metric.extractPath(at, at + 4), paint);
-      }
-    }
   }
 }
