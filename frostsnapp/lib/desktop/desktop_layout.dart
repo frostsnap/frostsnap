@@ -9,3 +9,8 @@ bool isDesktopPlatform(TargetPlatform platform) => switch (platform) {
   TargetPlatform.iOS ||
   TargetPlatform.fuchsia => false,
 };
+
+/// Whether to lay the app out as a desktop app: on every desktop platform,
+/// at any window size. Tests pick the platform with
+/// `debugDefaultTargetPlatformOverride`.
+bool isDesktopLayout() => isDesktopPlatform(defaultTargetPlatform);

@@ -105,13 +105,22 @@ class SuperWalletContext extends InheritedWidget {
     required KeyId keyId,
     required Widget child,
     Key? key,
+  }) =>
+      walletContext(keyId, key: key, child: child) ??
+      // This key doesn't have a full wallet
+      KeyContext(keyId: keyId, child: child);
+
+  /// The wallet's context, or `null` if [keyId] has no full wallet.
+  ///
+  /// Also for acting on a wallet from outside its subtree, such as the
+  /// desktop menu bar; the default [child] is then never built.
+  WalletContext? walletContext(
+    KeyId keyId, {
+    Key? key,
+    Widget child = const SizedBox.shrink(),
   }) {
     final record = txStateStream(keyId);
-
-    if (record == null) {
-      // This key doesn't have a full wallet
-      return KeyContext(keyId: keyId, child: child);
-    }
+    if (record == null) return null;
     final wallet = record.$1;
     final txStream = record.$2;
     final backupStream = this.backupStream(keyId);
