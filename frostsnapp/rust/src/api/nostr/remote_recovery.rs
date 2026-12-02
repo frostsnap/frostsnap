@@ -13,9 +13,9 @@ use frostsnap_core::schnorr_fun::frost::{ShareImage, SharedKey};
 use frostsnap_core::{AccessStructureRef, DeviceId, SymmetricKey};
 use frostsnap_nostr::keygen::{DeviceKind, ThirdPartySigner};
 pub use frostsnap_nostr::recovery::{
-    FinishedRecovery, ObservedShare, PendingFinish, RecoveredKey, RecoveryChannelMetadata,
-    RecoveryLobbyClient, RecoveryLobbyEvent, RecoveryLobbyHandle, RecoveryLobbySnapshot,
-    RecoveryLobbyState, RecoveryParticipantInfo, SharePost,
+    FinishedRecovery, ObservedShare, PendingFinish, RecoveredKey, RecoveryCancelReason,
+    RecoveryChannelMetadata, RecoveryLobbyClient, RecoveryLobbyEvent, RecoveryLobbyHandle,
+    RecoveryLobbySnapshot, RecoveryLobbyState, RecoveryParticipantInfo, SharePost,
 };
 use frostsnap_nostr::{Client, EventId, PublicKey};
 use frostsnapp_macros::broadcast_handle;
@@ -124,6 +124,12 @@ pub struct _RecoveryLobbyState {
     pub pending_finish: Option<PendingFinish>,
 }
 
+#[frb(mirror(RecoveryCancelReason))]
+pub enum _RecoveryCancelReason {
+    LeaderCancelled,
+    MalformedMetadata,
+}
+
 #[frb(mirror(PendingFinish), non_opaque)]
 pub struct _PendingFinish {
     pub missing: u32,
@@ -158,6 +164,7 @@ pub(crate) struct RecoveryBridge {
     /// and the state that comes just before it.
     pub finish_failed: BehaviorBroadcast<bool>,
     pub cancelled: Arc<AtomicBool>,
+    pub cancel_reason: Arc<Mutex<Option<RecoveryCancelReason>>>,
     pub cancelled_pre_state: Arc<Mutex<bool>>,
     pub ready: Arc<Notify>,
     pub state_changed: Arc<Notify>,
@@ -170,6 +177,7 @@ impl RecoveryBridge {
             finished_slot: Arc::new(Mutex::new(None)),
             finish_failed: BehaviorBroadcast::seeded(false),
             cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_reason: Arc::new(Mutex::new(None)),
             cancelled_pre_state: Arc::new(Mutex::new(false)),
             ready: Arc::new(Notify::new()),
             state_changed: Arc::new(Notify::new()),
@@ -182,6 +190,7 @@ impl RecoveryBridge {
             finished_slot: self.finished_slot.clone(),
             finish_failed: self.finish_failed.clone(),
             cancelled: self.cancelled.clone(),
+            cancel_reason: self.cancel_reason.clone(),
             cancelled_pre_state: self.cancelled_pre_state.clone(),
             ready: self.ready.clone(),
             state_changed: self.state_changed.clone(),
@@ -195,6 +204,7 @@ pub(crate) struct RecoveryBridgeSink {
     finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
     finish_failed: BehaviorBroadcast<bool>,
     cancelled: Arc<AtomicBool>,
+    cancel_reason: Arc<Mutex<Option<RecoveryCancelReason>>>,
     cancelled_pre_state: Arc<Mutex<bool>>,
     ready: Arc<Notify>,
     state_changed: Arc<Notify>,
@@ -237,7 +247,8 @@ impl Sink<RecoveryLobbyEvent> for RecoveryBridgeSink {
                 self.finish_failed.add(&true);
                 self.state_changed.notify_waiters();
             }
-            RecoveryLobbyEvent::Cancelled { .. } => {
+            RecoveryLobbyEvent::Cancelled { reason } => {
+                *self.cancel_reason.lock().unwrap() = Some(reason);
                 self.cancelled.store(true, Ordering::SeqCst);
                 let bcast_present = self.broadcast.lock().unwrap().is_some();
                 if !bcast_present {
@@ -264,6 +275,7 @@ pub struct RemoteRecoveryLobbyHandle {
     finished_slot: Arc<Mutex<Option<FinishedSlotInner>>>,
     finish_failed: BehaviorBroadcast<bool>,
     cancelled: Arc<AtomicBool>,
+    cancel_reason: Arc<Mutex<Option<RecoveryCancelReason>>>,
     closed: Arc<AtomicBool>,
     state_changed: Arc<Notify>,
     /// Shares this app posted to this lobby during this session, keyed by the post's event id.
@@ -311,6 +323,7 @@ impl RemoteRecoveryLobbyHandle {
             finished_slot: bridge.finished_slot.clone(),
             finish_failed: bridge.finish_failed.clone(),
             cancelled: bridge.cancelled.clone(),
+            cancel_reason: bridge.cancel_reason.clone(),
             closed: Arc::new(AtomicBool::new(false)),
             state_changed: bridge.state_changed.clone(),
             posted: Mutex::new(HashMap::new()),
@@ -321,6 +334,13 @@ impl RemoteRecoveryLobbyHandle {
     #[frb(sync)]
     pub fn invite_link(&self) -> String {
         self.invite_link.clone()
+    }
+
+    /// Why the lobby stopped, once it has. A lobby with a state can only stop because the
+    /// leader cancelled it, since bad metadata stops the lobby before it has one.
+    #[frb(sync)]
+    pub fn cancel_reason(&self) -> Option<RecoveryCancelReason> {
+        self.cancel_reason.lock().unwrap().clone()
     }
 
     #[frb(sync)]

@@ -119,6 +119,9 @@ class _FakeHandle extends _Fake implements RemoteRecoveryLobbyHandle {
   FinishFailedBcast subFinishFailed() => _FakeFailedBcast(finishFailed.stream);
 
   @override
+  RecoveryCancelReason? cancelReason() => null;
+
+  @override
   String inviteLink() => 'frostsnap://recovery/00';
 
   bool posting = false;

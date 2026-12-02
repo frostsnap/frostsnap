@@ -766,6 +766,22 @@ class _OrgKeygenPageState extends State<OrgKeygenPage> {
 // Lobby + Keygen page (post-handle-acquisition)
 // =============================================================================
 
+/// What a member hears when the keygen lobby stops, for each reason the lobby gives.
+String lobbyCancelledMessage(CancelReason? reason) {
+  const next = 'You can start a new session or join a different invite.';
+  return switch (reason) {
+    CancelReason.hostCancelled =>
+      'The host cancelled this keygen session. $next',
+    CancelReason.selectedMemberLeft =>
+      'A member the host chose left after the keygen started, so this keygen '
+          'session stopped. $next',
+    CancelReason.hostEquivocated =>
+      'The host sent two conflicting starts, so this keygen session stopped '
+          'to keep every member on the same keygen. $next',
+    null => 'This keygen session stopped. $next',
+  };
+}
+
 /// Lobby/review/accept-keygen flow. Pops with [AccessStructureRef] on success.
 class LobbyAndKeygenPage extends StatefulWidget {
   const LobbyAndKeygenPage({
@@ -773,11 +789,15 @@ class LobbyAndKeygenPage extends StatefulWidget {
     required this.handle,
     required this.isHost,
     required this.walletName,
+    @visibleForTesting this.deviceSetup,
+    @visibleForTesting this.stateStream,
   });
 
   final RemoteLobbyHandle handle;
   final bool isHost;
   final String walletName;
+  final DeviceSetupController? deviceSetup;
+  final Stream<LobbySnapshot>? stateStream;
 
   @override
   State<LobbyAndKeygenPage> createState() => _LobbyAndKeygenPageState();
@@ -810,6 +830,8 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
       handle: widget.handle,
       isHost: widget.isHost,
       walletName: widget.walletName,
+      deviceSetup: widget.deviceSetup,
+      stateStream: widget.stateStream,
     );
     _ctrl.addListener(_onUpdate);
     _ctrl.addListener(_watchForCancellation);
@@ -854,17 +876,16 @@ class _LobbyAndKeygenPageState extends State<LobbyAndKeygenPage> {
     _reactedToCancel = true;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
-      if (!_ctrl.isHost) {
+      final reason = widget.handle.cancelReason();
+      // A host who cancelled knows why. A member leaving is news to the host too.
+      if (!_ctrl.isHost || reason == CancelReason.selectedMemberLeft) {
         await showDialog<void>(
           context: context,
           barrierDismissible: false,
           builder: (ctx) => AlertDialog(
             icon: const Icon(Icons.cancel_outlined),
             title: const Text('Lobby cancelled'),
-            content: const Text(
-              'The host cancelled this keygen session. '
-              'You can start a new session or join a different invite.',
-            ),
+            content: Text(lobbyCancelledMessage(reason)),
             actions: [
               TextButton(
                 onPressed: () => Navigator.of(ctx).pop(),

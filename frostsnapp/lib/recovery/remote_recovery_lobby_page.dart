@@ -50,6 +50,9 @@ class RecoveryLobbyView extends StatelessWidget {
   /// Whether the leader's latest Finish failed to verify. The lobby goes on, so the leader can
   /// try again.
   final bool finishFailed;
+
+  /// Why the lobby stopped, once it has.
+  final RecoveryCancelReason? cancelReason;
   final Future<void> Function() onFinish;
   final Future<void> Function() onCancel;
   final Future<void> Function() onLeave;
@@ -79,6 +82,7 @@ class RecoveryLobbyView extends StatelessWidget {
     required this.error,
     required this.recoveredRef,
     this.finishFailed = false,
+    this.cancelReason,
     required this.onFinish,
     required this.onCancel,
     required this.onLeave,
@@ -166,7 +170,10 @@ class RecoveryLobbyView extends StatelessWidget {
                   if (s.cancelled) ...[
                     const SizedBox(height: 16),
                     Text(
-                      'Recovery lobby cancelled by leader.',
+                      cancelReason == RecoveryCancelReason.malformedMetadata
+                          ? "The leader's lobby details can't be read, so this "
+                                'recovery stopped.'
+                          : 'The leader cancelled this recovery.',
                       style: theme.textTheme.titleMedium?.copyWith(
                         color: theme.colorScheme.error,
                       ),

@@ -640,6 +640,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
                     error: _error,
                     recoveredRef: _recoveredRef,
                     finishFailed: _finishFailed,
+                    cancelReason: handle.cancelReason(),
                     onFinish: _finish,
                     onCancel: _cancel,
                     onLeave: _leave,

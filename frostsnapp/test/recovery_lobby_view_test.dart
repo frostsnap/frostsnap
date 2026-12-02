@@ -508,11 +508,36 @@ void main() {
         ),
       ),
     );
-    expect(find.textContaining('cancelled by leader'), findsOneWidget);
+    expect(find.text('The leader cancelled this recovery.'), findsOneWidget);
     // Nothing left to announce on a cancelled lobby — plain Close,
     // no Leave.
     expect(find.text('Close'), findsOneWidget);
     expect(find.text('Leave lobby'), findsNothing);
+
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          cancelReason: RecoveryCancelReason.malformedMetadata,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    expect(
+      find.text(
+        "The leader's lobby details can't be read, so this recovery stopped.",
+      ),
+      findsOneWidget,
+    );
   });
 
   testWidgets('joiner Leave lobby publishes leave via onLeave', (tester) async {

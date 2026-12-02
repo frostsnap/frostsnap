@@ -9,6 +9,7 @@ use frostsnap_coordinator::Sink;
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::DeviceId;
 use frostsnap_nostr::channel::ChannelKeys;
+pub use frostsnap_nostr::keygen::CancelReason;
 pub use frostsnap_nostr::keygen::{
     DeviceKind, DeviceRegistration, LobbySnapshot, LobbyState, ParticipantInfo, ParticipantStatus,
     ResolvedKeygen, SelectedCoordinator, SelectedParticipant, ThirdPartySigner,
@@ -160,10 +161,18 @@ pub(crate) struct SessionInit {
     pub channel_keys: ChannelKeys,
 }
 
+#[frb(mirror(CancelReason))]
+pub enum _CancelReason {
+    HostCancelled,
+    SelectedMemberLeft,
+    HostEquivocated,
+}
+
 #[derive(Clone)]
 struct LobbyBridgeSink {
     broadcast: BehaviorBroadcast<LobbySnapshot>,
     session_init: Arc<Mutex<Option<SessionInit>>>,
+    cancel_reason: Arc<Mutex<Option<CancelReason>>>,
     state_changed: Arc<Notify>,
 }
 
@@ -187,7 +196,10 @@ impl Sink<LobbyEvent> for LobbyBridgeSink {
             LobbyEvent::AllAcked => {
                 self.state_changed.notify_waiters();
             }
-            LobbyEvent::Cancelled { .. } => {
+            LobbyEvent::Cancelled { reason } => {
+                // The reason is in place before the cancelled state goes out, so the page that
+                // reacts to that state can read it.
+                *self.cancel_reason.lock().unwrap() = Some(reason);
                 if let Some(mut snapshot) = self.broadcast.latest() {
                     if !snapshot.state.cancelled {
                         snapshot.state.cancelled = true;
@@ -219,6 +231,7 @@ pub struct RemoteLobbyHandle {
     state_broadcast: BehaviorBroadcast<LobbySnapshot>,
     client: Client,
     session_init: Arc<Mutex<Option<SessionInit>>>,
+    cancel_reason: Arc<Mutex<Option<CancelReason>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     state_changed: Arc<Notify>,
 }
@@ -227,6 +240,7 @@ pub struct RemoteLobbyHandle {
 pub(crate) struct LobbyBridge {
     pub broadcast: BehaviorBroadcast<LobbySnapshot>,
     pub session_init: Arc<Mutex<Option<SessionInit>>>,
+    pub cancel_reason: Arc<Mutex<Option<CancelReason>>>,
     pub state_changed: Arc<Notify>,
 }
 
@@ -245,6 +259,7 @@ impl RemoteLobbyHandle {
             state_broadcast: bridge.broadcast,
             client,
             session_init: bridge.session_init,
+            cancel_reason: bridge.cancel_reason,
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state_changed: bridge.state_changed,
         }
@@ -253,16 +268,19 @@ impl RemoteLobbyHandle {
     pub(crate) fn build_bridge() -> (LobbyBridge, impl Sink<LobbyEvent> + Clone) {
         let broadcast = BehaviorBroadcast::seeded(LobbySnapshot::default());
         let session_init: Arc<Mutex<Option<SessionInit>>> = Default::default();
+        let cancel_reason: Arc<Mutex<Option<CancelReason>>> = Default::default();
         let state_changed: Arc<Notify> = Arc::new(Notify::new());
         let sink = LobbyBridgeSink {
             broadcast: broadcast.clone(),
             session_init: session_init.clone(),
+            cancel_reason: cancel_reason.clone(),
             state_changed: state_changed.clone(),
         };
         (
             LobbyBridge {
                 broadcast,
                 session_init,
+                cancel_reason,
                 state_changed,
             },
             sink,
@@ -277,6 +295,12 @@ impl RemoteLobbyHandle {
     #[frb(sync)]
     pub fn my_pubkey(&self) -> PublicKey {
         self.keys.public_key().into()
+    }
+
+    /// Why the lobby stopped, once it has.
+    #[frb(sync)]
+    pub fn cancel_reason(&self) -> Option<CancelReason> {
+        self.cancel_reason.lock().unwrap().clone()
     }
 
     #[frb(sync)]
