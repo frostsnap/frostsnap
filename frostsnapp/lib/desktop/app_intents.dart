@@ -59,3 +59,25 @@ SingleActivator? shortcutFor(Intent intent, TargetPlatform platform) {
   }
   return null;
 }
+
+/// How [key] is written in a menu or on a button: `⇧⌘H` on macOS,
+/// `Ctrl+Shift+H` elsewhere.
+String shortcutLabel(SingleActivator key, TargetPlatform platform) {
+  final trigger = key.trigger.keyLabel;
+  if (platform == TargetPlatform.macOS || platform == TargetPlatform.iOS) {
+    return [
+      if (key.control) '⌃',
+      if (key.alt) '⌥',
+      if (key.shift) '⇧',
+      if (key.meta) '⌘',
+      trigger,
+    ].join();
+  }
+  return [
+    if (key.control) 'Ctrl',
+    if (key.alt) 'Alt',
+    if (key.shift) 'Shift',
+    if (key.meta) 'Meta',
+    trigger,
+  ].join('+');
+}

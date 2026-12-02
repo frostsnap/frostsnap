@@ -1,8 +1,14 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/desktop/app_commands.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
+import 'package:frostsnap/desktop/desktop_wallet_view.dart';
+import 'package:frostsnap/desktop/tx_table.dart';
+import 'package:frostsnap/settings.dart';
+
+import 'support/fakes.dart';
 
 final macOS = TargetPlatformVariant.only(TargetPlatform.macOS);
 final linux = TargetPlatformVariant.only(TargetPlatform.linux);
@@ -285,6 +291,37 @@ void main() {
     expect(find.text('New or Restore Wallet…'), findsOneWidget);
   }, variant: materialMenus);
 
+  testWidgets('an app command closes an open row menu', (tester) async {
+    await setWindow(tester, const Size(1280, 800));
+    await tester.pumpWidget(
+      harness(
+        CommandLog().commands(),
+        body: SettingsContext(
+          settings: FakeSettings(),
+          child: TxTable(
+            rows: [TxTableRow.canonical(FakeTx('abc', delta: 5), balance: 5)],
+            onOpen: (_) {},
+            onCopyTxid: (_) {},
+            onExplore: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Received'), buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    expect(find.text('Copy transaction ID'), findsOneWidget);
+
+    // A command that opens nothing on top, so only the command closes it.
+    await chord(
+      tester,
+      LogicalKeyboardKey.metaLeft,
+      LogicalKeyboardKey.keyH,
+      shift: true,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Copy transaction ID'), findsNothing);
+  }, variant: macOS);
+
   testWidgets(
     'no shortcuts on a phone',
     (tester) async {
@@ -478,4 +515,23 @@ void main() {
     },
     variant: materialMenus,
   );
+
+  testWidgets('the Send button, its key and its menu item run one command', (
+    tester,
+  ) async {
+    await setWindow(tester, const Size(1280, 800));
+    final menu = NativeMenu(tester);
+    final log = CommandLog();
+    await tester.pumpWidget(
+      harness(
+        log.commands(),
+        body: DesktopWalletActions(outgoing: 0, onMore: () {}),
+      ),
+    );
+
+    await tester.tap(find.text('Send'));
+    await chord(tester, LogicalKeyboardKey.metaLeft, LogicalKeyboardKey.keyS);
+    await menu.select(tester, 'Send…');
+    expect(log.counts, {'send': 3});
+  }, variant: macOS);
 }
