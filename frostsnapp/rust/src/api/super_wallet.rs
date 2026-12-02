@@ -301,14 +301,21 @@ impl SuperWallet {
             .gap_stranded_value(master_appkey, feerate)
     }
 
-    /// Also requires each of `signers` to have a nonce for every input the wallet signs.
+    /// Read an imported PSBT for signing. Refused when it spends a frozen coin — see
+    /// [`CoordSuperWallet::template_from_psbt`]. Also requires each of `signers` to have a nonce
+    /// for every input the wallet signs.
     pub fn psbt_to_unsigned_tx(
         &self,
         psbt: &Psbt,
         master_appkey: MasterAppkey,
         signers: &mut SignerSelection,
     ) -> Result<UnsignedTx, PsbtValidationError> {
-        UnsignedTx::from_psbt(psbt, master_appkey, signers)
+        UnsignedTx::from_psbt(
+            psbt,
+            master_appkey,
+            &mut self.inner.lock().unwrap(),
+            signers,
+        )
     }
 }
 
@@ -338,5 +345,41 @@ impl super::coordinator::Coordinator {
         self.0
             .verify_address(key_id, address_index, SinkWrap(sink))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::test_wallet::TestWallet;
+
+    /// The app imports every PSBT through this, so it is where a PSBT spending a frozen coin has
+    /// to be refused, and taken again once the coin is unfrozen.
+    #[test]
+    fn an_imported_psbt_spending_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let psbt = w.psbt_spending(coin, 3, 500_000);
+        let import = |w: &TestWallet| {
+            w.super_wallet.psbt_to_unsigned_tx(
+                &psbt,
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+        };
+        assert!(import(&w).is_ok(), "nothing is frozen yet");
+
+        w.set_frozen(coin, true);
+        let err = import(&w).expect_err("the coin it spends is frozen");
+        assert!(
+            err.to_string()
+                .starts_with("This PSBT spends the frozen coin of 500,000 sats at "),
+            "got: {err}"
+        );
+
+        w.set_frozen(coin, false);
+        assert!(
+            import(&w).is_ok(),
+            "and it is taken once the coin is unfrozen"
+        );
     }
 }

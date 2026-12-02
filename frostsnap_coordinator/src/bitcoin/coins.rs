@@ -250,10 +250,13 @@ impl CoordSuperWallet {
     /// checked, not only the ones this key signs: a frozen outpoint is always a coin this app
     /// holds, and a transaction spending it links it whichever key signs the rest.
     pub fn template_from_psbt(
-        &self,
+        &mut self,
         psbt: &Psbt,
         master_appkey: MasterAppkey,
     ) -> Result<TransactionTemplate, PsbtValidationError> {
+        // Read for this key, so tracked from here on, as every read of a key is: signing it
+        // later asks that the wallet track the key, and a PSBT can be the first thing to read it.
+        self.lazily_initialize_key(master_appkey);
         let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
         match self.frozen_input(&template) {
             Some(frozen) => {
