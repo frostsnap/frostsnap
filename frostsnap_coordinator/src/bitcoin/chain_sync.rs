@@ -82,6 +82,10 @@ impl<I: Send, O: Send> ReqAndResponse<I, O> {
 /// [`LOOKAHEAD`]: super::wallet::LOOKAHEAD
 const SUBSCRIPTION_LOOKAHEAD: u32 = 50;
 
+/// How many addresses past a keychain's next index the server watches. The tracker's window
+/// runs through `next_index + SUBSCRIPTION_LOOKAHEAD + 1`, so one more than the lookahead.
+pub const WATCHED_PAST_NEXT: u32 = SUBSCRIPTION_LOOKAHEAD + 1;
+
 pub const SUPPORTED_NETWORKS: [bitcoin::Network; 4] = {
     use bitcoin::Network::*;
     [Bitcoin, Signet, Testnet, Regtest]
@@ -768,6 +772,28 @@ mod test {
             },
         );
         ElectrumScriptHash::new(&spk)
+    }
+
+    /// The Addresses tab tells the user how far past the next address the wallet watches, so
+    /// that number has to be the tracker's own boundary.
+    #[test]
+    fn the_server_watches_exactly_watched_past_next_beyond_the_next_index() {
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let keychain = (master_appkey, BitcoinAccountKeychain::external());
+        let descriptor = descriptor_for_account_keychain(keychain, bitcoin::NetworkKind::Main);
+        let mut tracker = DerivedSpkTracker::new(SUBSCRIPTION_LOOKAHEAD);
+        let next = 7;
+        tracker.insert_descriptor(keychain, descriptor, next, []);
+
+        let watched = |index| {
+            tracker
+                .indices_of_spk_hash(spk_hash_at(keychain, index))
+                .next()
+                .is_some()
+        };
+        assert!(watched(next + WATCHED_PAST_NEXT), "the last one counted");
+        assert!(!watched(next + WATCHED_PAST_NEXT + 1), "the first one not");
     }
 
     /// Pins the upstream contract `monitor_keychain` rides on (bdk_electrum_streaming >= 0.5.3):

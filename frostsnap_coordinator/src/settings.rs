@@ -39,6 +39,37 @@ impl FromStr for ElectrumEnabled {
     }
 }
 
+/// How the app chooses between its light and dark themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
+impl std::fmt::Display for Appearance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Appearance::System => write!(f, "system"),
+            Appearance::Light => write!(f, "light"),
+            Appearance::Dark => write!(f, "dark"),
+        }
+    }
+}
+
+impl FromStr for Appearance {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "system" => Ok(Appearance::System),
+            "light" => Ok(Appearance::Light),
+            "dark" => Ok(Appearance::Dark),
+            _ => Err(anyhow::anyhow!("invalid appearance value: {}", s)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Settings {
     pub electrum_servers: BTreeMap<bitcoin::Network, String>,
@@ -46,6 +77,8 @@ pub struct Settings {
     pub electrum_enabled: BTreeMap<bitcoin::Network, ElectrumEnabled>,
     pub developer_mode: bool,
     pub hide_balance: bool,
+    /// `None` until the user picks one, so each platform can keep its own default.
+    pub appearance: Option<Appearance>,
 }
 
 impl Settings {
@@ -55,6 +88,10 @@ impl Settings {
 
     pub fn set_hide_balance(&mut self, value: bool, mutations: &mut Vec<Mutation>) {
         self.mutate(Mutation::SetHideBalance { value }, mutations);
+    }
+
+    pub fn set_appearance(&mut self, value: Appearance, mutations: &mut Vec<Mutation>) {
+        self.mutate(Mutation::SetAppearance { value }, mutations);
     }
 
     pub fn get_electrum_server(&self, network: bitcoin::Network) -> String {
@@ -131,6 +168,9 @@ impl Settings {
             Mutation::SetElectrumEnabled { network, enabled } => {
                 self.electrum_enabled.insert(network, enabled);
             }
+            Mutation::SetAppearance { value } => {
+                self.appearance = Some(value);
+            }
         }
     }
 }
@@ -154,6 +194,9 @@ pub enum Mutation {
     SetElectrumEnabled {
         network: bitcoin::Network,
         enabled: ElectrumEnabled,
+    },
+    SetAppearance {
+        value: Appearance,
     },
 }
 
@@ -202,6 +245,13 @@ impl Persist<rusqlite::Connection> for Settings {
                     },
                     "hide_balance" => Mutation::SetHideBalance {
                         value: bool::from_str(value.as_str())?,
+                    },
+                    "appearance" => match Appearance::from_str(&value) {
+                        Ok(value) => Mutation::SetAppearance { value },
+                        Err(_) => {
+                            event!(Level::WARN, value = value, "invalid appearance setting",);
+                            continue;
+                        }
                     },
                     electrum_server if electrum_server.starts_with("electrum_server_") => {
                         let network = electrum_server.strip_prefix("electrum_server_").unwrap();
@@ -332,9 +382,57 @@ impl Persist<rusqlite::Connection> for Settings {
                         params![format!("electrum_enabled_{}", network), enabled.to_string()],
                     )?;
                 }
+                Mutation::SetAppearance { value } => {
+                    event!(
+                        Level::DEBUG,
+                        value = value.to_string(),
+                        "changed appearance"
+                    );
+                    conn.execute(
+                        "INSERT OR REPLACE INTO fs_app_global_settings (key, value) VALUES (?1, ?2)",
+                        params!["appearance", value.to_string()],
+                    )?;
+                }
             }
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::persist::Persisted;
+
+    #[test]
+    fn appearance_round_trips_and_defaults_to_none() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut settings = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+        assert_eq!(settings.appearance, None);
+
+        for appearance in [Appearance::Light, Appearance::Dark, Appearance::System] {
+            settings
+                .mutate2(&mut conn, |settings, update| {
+                    settings.set_appearance(appearance, update);
+                    Ok(())
+                })
+                .unwrap();
+            let reloaded = Persisted::<Settings>::new(&mut conn, ()).unwrap();
+            assert_eq!(reloaded.appearance, Some(appearance));
+        }
+    }
+
+    #[test]
+    fn unknown_appearance_is_ignored() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        Settings::migrate(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO fs_app_global_settings (key, value) VALUES ('appearance', 'sepia')",
+            [],
+        )
+        .unwrap();
+        let settings = Settings::load(&mut conn, ()).unwrap();
+        assert_eq!(settings.appearance, None);
     }
 }

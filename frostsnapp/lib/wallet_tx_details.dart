@@ -57,16 +57,21 @@ sealed class TxNeedsSignatures extends TxSigningParams {
 
 /// Signing a transaction the caller has just built.
 class StartSigning extends TxNeedsSignatures {
+  /// The wallet whose coins it spends, asked at the start whether any has been frozen since.
+  final SuperWallet superWallet;
+
   const StartSigning({
     required super.accessStructureRef,
     required super.devices,
     required super.unsignedTx,
+    required this.superWallet,
   });
 
   @override
   Future<SigningSessionHandle> startSigning() => coord.startSigningTx(
     accessStructureRef: accessStructureRef,
     unsignedTx: unsignedTx,
+    superWallet: superWallet,
     devices: devices,
   );
 }
@@ -229,8 +234,14 @@ class TxSentOrReceivedTile extends StatelessWidget {
     final accentColor = isSigning
         ? theme.colorScheme.primary
         : txDetails.isSend
-        ? Colors.redAccent.harmonizeWith(theme.colorScheme.primary)
-        : Colors.green.harmonizeWith(theme.colorScheme.primary);
+        ? legibleAccent(
+            theme,
+            Colors.redAccent,
+          ).harmonizeWith(theme.colorScheme.primary)
+        : legibleAccent(
+            theme,
+            Colors.green,
+          ).harmonizeWith(theme.colorScheme.primary);
 
     return ListTile(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12.0)),
@@ -1150,6 +1161,7 @@ Future<void> explorerAction(
 }
 
 void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
+  // Light in either appearance: QR codes scan most reliably dark-on-light.
   final theme = Theme.of(context).copyWith(
     colorScheme: ColorScheme.fromSeed(
       brightness: Brightness.light,
