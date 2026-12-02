@@ -80,6 +80,19 @@ shared_secret = prefix_hash("NOSTR_CHANNEL_SHARED_SECRET", channel_secret)
 - `shared_secret` is the symmetric 32-byte key that encrypts and authenticates every outer event in
   the channel.
 
+A keygen or recovery lobby binds its host into its keys. `ChannelKeys::for_lobby` derives both
+values from the 16-byte channel secret followed by the host's 32-byte pubkey.
+
+```text
+channel_id    = prefix_hash("NOSTR_LOBBY_CHANNEL_ID/1",    channel_secret || host_pubkey)
+shared_secret = prefix_hash("NOSTR_LOBBY_SHARED_SECRET/1", channel_secret || host_pubkey)
+```
+
+`host_pubkey` is the 32-byte x-only key from the invite link. A wallet signing channel and a keygen
+protocol subchannel keep `from_channel_secret`. Changing the host's key in a link lands a joiner in
+a different, empty channel. On `7100ee45`, lobbies use `from_channel_secret`, and
+`nostr-phase0-fixes` adds `for_lobby`.
+
 #### Vector
 
 `frostsnap_nostr/src/channel.rs` (`channel_keys_from_access_structure_id_are_pinned`) pins
@@ -93,23 +106,41 @@ shared_secret = prefix_hash("NOSTR_CHANNEL_SHARED_SECRET", channel_secret)
 | `channel_id` | `1313de94eb60f7f5b4958b5d213217e3f385d6a7763921ec58248b47559a4af2` |
 | `shared_secret` | `ecd65643e33beb64b70f3d8560dbd517ee90a861c560c3400752a6bc2f9f2fc1` |
 
+#### Lobby vector
+
+`frostsnap_nostr/src/channel.rs` (`lobby_channel_keys_are_pinned`) pins `channel_id` and
+`shared_secret` for two channel secrets, both with the host key 1·G.
+`lobby_channel_keys_and_invite_links_are_pinned` in PR #707 pins the same values.
+
+| Value | Hex |
+| ----- | --- |
+| `host_pubkey` (x-only 1·G) | `79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798` |
+| `channel_secret` | `5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c` |
+| `channel_id` | `02e0d3ec50a8d6bb31fba6d2dfd4100c9172109c71d698c4c8699feed2f638f1` |
+| `shared_secret` | `179fce87464370ca0714a787e5ce7d35660413b8d20fdd7a1f4b15cf505f1102` |
+| `channel_secret` | `42424242424242424242424242424242` |
+| `channel_id` | `14f9dae107979d309859cb1e698c130f37c96d433db40f6a9a3dce2eac48fac9` |
+| `shared_secret` | `69577eaf99853243799afe24d585c3a7c8f02a751cae92eb1931e2e6ed0345e3` |
+
 ### Invites
 
-A `ChannelSecret` travels out of band as a URI, and the URI's scheme selects the UI flow.
+A `ChannelSecret` travels out of band as a URI. The scheme selects the UI flow, and the second
+segment says whom to trust.
 
 | Flow | URI | Builder and parser (`nostr::channel`) |
 | ---- | --- | ------------------------------------- |
-| Wallet signing channel | `frostsnap://channel/<32-hex-chars>` | `ChannelSecret::invite_link` and `parse_frostsnap_link` |
-| Keygen lobby | `frostsnap://keygen/<32-hex-chars>` | `ChannelSecret::keygen_invite_link` and `parse_keygen_link` |
-| Recovery lobby | `frostsnap://recovery/<32-hex-chars>` | `ChannelSecret::recovery_invite_link` and `parse_recovery_link` |
+| Wallet signing channel | `frostsnap://channel/<32-hex secret>/<64-hex creation event id>` | `WalletInvite::link` and `parse_frostsnap_link` |
+| Keygen lobby | `frostsnap://keygen/<32-hex secret>/<64-hex host pubkey>` | `LobbyInvite::keygen_link` and `parse_keygen_link` |
+| Recovery lobby | `frostsnap://recovery/<32-hex secret>/<64-hex leader pubkey>` | `LobbyInvite::recovery_link` and `parse_recovery_link` |
 
-Emitters write lowercase hex, 32 characters for 16 bytes. Parsers require an exact prefix match,
-valid hex (case-insensitive through `hex::decode`) and a decoded length of exactly 16 bytes.
-
-On `7100ee45`, `LobbyClient::invite_link` calls `channel_secret.invite_link()` and returns a
-`frostsnap://channel/…` link where a `frostsnap://keygen/…` link belongs. Callers that need a keygen
-link should use `ChannelSecret::keygen_invite_link`. `nostr-phase0-fixes` makes
-`LobbyClient::invite_link` return the keygen link.
+Emitters write lowercase hex. Parsers require the exact lowercase prefix, 32 hex characters, one
+`/`, 64 hex characters and no trailing text. Hex is case-insensitive. A lobby pubkey MUST decode to
+a valid x-only secp256k1 point. A wallet link's second segment is the inner ID of the kind-40
+creation event that the sender's client accepted. Parsers MUST reject a link that carries only the
+secret, because accepting one would let anyone strip the second segment. Keygen, wallet and
+recovery links are 116, 117 and 118 bytes, which fit QR version 6 in byte mode at error-correction
+level L. On `7100ee45`, each link carries only the secret, and `nostr-phase0-fixes` adds the second
+segment.
 
 ## 2. Outer events
 
@@ -297,9 +328,18 @@ which has no `pubkey` field, and take the author from `inner.pubkey`.
 
 ### Creation
 
-`ChannelRunner` latches the first kind-40 (`Kind::ChannelCreation`) inner event it processes into
-`ChannelState.creation_event`. Later kind-40 events don't replace the first, though each one still
-emits `ChannelRunnerEvent::CreationEventReceived`.
+Every channel passes kind-40 (`Kind::ChannelCreation`) inner events through a creation check, and
+the runner ignores an event that fails the check. A keygen or recovery lobby accepts only a kind-40
+whose `inner.pubkey` equals the host or leader pubkey in the invite link. A signing channel applies
+the rules in section 5. `ChannelRunner` latches the first accepted kind-40 it processes into
+`ChannelState.creation_event`. Replay and relay lookups run oldest first, so after a complete read
+the oldest accepted event wins. A member whose read was incomplete, or who gets a creation event
+live, keeps the first one it processes, so two members can keep different accepted events.
+`nostr-phase0-fixes` breaks a same-second tie the same way in the replay and in the creation lookup,
+taking the higher outer event ID first. Later accepted kind-40 events don't replace the first,
+though each one still emits `ChannelRunnerEvent::CreationEventReceived`. On `7100ee45`, the runner
+has no creation check and latches the first kind-40 from any author, and `nostr-phase0-fixes` adds
+the checks.
 
 ## 4. Keygen
 
@@ -310,9 +350,10 @@ private keygen protocol subchannel. Both channels set NIP-40 `expiration` to 24 
 
 ### Lobby
 
-1. The host generates a random 16-byte `ChannelSecret`, shares `frostsnap://keygen/<hex>`, and
-   builds a kind-40 `ChannelCreation` event, signed by the host, that carries
-   `LobbyChannelMetadata`.
+1. The host generates a random 16-byte `ChannelSecret`, shares
+   `frostsnap://keygen/<secret hex>/<host pubkey hex>`, derives the lobby keys with
+   `ChannelKeys::for_lobby`, and builds a kind-40 `ChannelCreation` event, signed by the host, that
+   carries `LobbyChannelMetadata`.
 
    ```rust
    pub struct LobbyChannelMetadata {
@@ -321,10 +362,15 @@ private keygen protocol subchannel. Both channels set NIP-40 `expiration` to 24 
    }
    ```
 
-   When this creation event arrives, the lobby sets `lobby.initiator = Some(creation.pubkey)`, fills
-   in `key_name` and `purpose`, and adds the host to `lobby.participants` with status `Joining`.
+   Joiners accept only a creation event signed by the host in the link. When it arrives, the lobby
+   sets `lobby.initiator = Some(creation.pubkey)`, fills in `key_name` and `purpose`, and adds the
+   host to `lobby.participants` with status `Joining`.
 2. Joiners open the lobby without an `init_event` and immediately dispatch
-   `KeygenLobbyMessage::Presence`, so peers add them as `Joining`.
+   `KeygenLobbyMessage::Presence`, so peers add them as `Joining`. `nostr-phase0-fixes` holds every
+   keygen and recovery lobby send until `ChannelRunnerEvent::ReplayComplete` and gives each member's
+   lobby messages strictly rising `created_at` values, so a new handle's first message sorts after
+   the messages an earlier handle sent. On that branch, `leave` first stops the automatic
+   `Presence` or waits for it to go out, so a joiner who leaves at once stays gone.
 
 ### Messages (kind `9002`)
 
@@ -351,7 +397,9 @@ pub struct SubchannelInvite {
 ```
 
 - **`Presence` (`0x00`).** The lobby adds an unknown sender to `participants` as `Joining`. A
-  `Ready` participant stays `Ready`.
+  `Ready` participant stays `Ready`. `nostr-phase0-fixes` counts a `Presence` or `Register` only
+  when it's newer than the author's latest `Leave`, and a `Leave` in the same second wins, so an
+  older `Leave` that arrives late doesn't remove a member who came back.
 - **`Register` (`0x01`).** The lobby sets the sender's `devices`, `register_event_id` and status
   `Ready`, and the new `Register` replaces any earlier one from that author. Each `device_id` MUST
   be a valid compressed secp256k1 point, distinct within the registration and distinct from the
@@ -388,11 +436,18 @@ pub struct SubchannelInvite {
        start that arrives before the creation event has no known initiator, so the lobby ignores
        the start, and the creation event doesn't trigger a retry. Only a later `Register` that the
        start references triggers a retry. `nostr-phase0-fixes` retries held starts from the
-       initiator when the creation event arrives.
+       initiator when the creation event arrives. It also ignores a host's `StartKeygen` or
+       `CancelLobby` whose inner `created_at` isn't newer than the creation event's, since the
+       host's clock stamps its own lobby messages after its creation event, so a message that old
+       comes from another lobby with the same host.
     3. The first resolved `StartKeygen` wins on each client, and the lobby ignores later starts. If
        an initiator retries with a different participant set and the `Register`s arrive in
        different orders on different clients, peers can latch different starts, enter different DKG
-       subchannels and stall the round.
+       subchannels and stall the round. `nostr-phase0-fixes` makes a host handle reuse its own
+       earlier `StartKeygen` from the replay and refuse a start with another selection or
+       threshold. Members on that branch cancel the lobby with `CancelReason::HostEquivocated`
+       when the host signed two different `StartKeygen` events, valid or not, in any delivery
+       order.
     4. `lobby.key_name` and `lobby.purpose` MUST already be known from the creation event.
     5. At least one `e` tag MUST be present. Receivers SHOULD bound the `e`-tag count, for example
        to 64. `nostr-phase0-fixes` requires 1 to 64 valid `e` tags.
@@ -406,8 +461,10 @@ pub struct SubchannelInvite {
        sequence. It skips referenced events that aren't valid `Register`s with a warning and keeps
        going. It doesn't require distinct authors, so a repeated `e` tag duplicates the
        `SelectedParticipant`, `coordinator_ids` and `devices_in_order` entries, and it doesn't
-       reject duplicate, invalid or colliding `DeviceId`s (F8). `nostr-phase0-fixes` fetches once
-       per start and rejects starts that fail these checks.
+       reject duplicate, invalid or colliding `DeviceId`s (F8). `nostr-phase0-fixes` fetches all
+       missing events of a start in one lookup and rejects starts that fail these checks. A held
+       start whose lookup came back incomplete looks again after 5 seconds, and then after waits
+       that double, four times in all.
     7. `threshold` MUST satisfy `1 <= threshold <= total_selected_devices`.
   - **Keygen ID.** `core::KeygenId` is the first 16 bytes of the `StartKeygen`'s 32-byte inner
     `EventId` (`frostsnap_nostr/src/lib.rs`, `From<EventId> for KeygenId`). Honest starts won't
@@ -443,7 +500,9 @@ pub struct SubchannelInvite {
   `lobby.cancelled = true` and emits `LobbyEvent::Cancelled`.
 - **`CancelLobby` (`0x04`).** Only the initiator can cancel, and the lobby ignores a `CancelLobby`
   from anyone else. Cancelling is terminal. The lobby sets `lobby.cancelled = true` and emits
-  `LobbyEvent::Cancelled`, and from then on it MUST ignore every lobby message. On `7100ee45`,
+  `LobbyEvent::Cancelled`, and from then on it MUST ignore every lobby message. On
+  `nostr-phase0-fixes`, `LobbyEvent::Cancelled { reason }` says why, with `HostCancelled`,
+  `SelectedMemberLeft` or `HostEquivocated`. On `7100ee45`,
   `process_event` doesn't check `lobby.cancelled`, so a cancelled lobby still processes `Presence`,
   `Register`, `StartKeygen`, `AckKeygen` and `Leave`, and each further `CancelLobby` from the
   initiator emits `Cancelled` again. `nostr-phase0-fixes` ignores every message once the lobby is
@@ -569,14 +628,30 @@ pub struct ParticipantShares {
 
 `ChannelInitData::to_channel_creation_event` encodes `ChannelInitData` as Base64(bincode) in a
 kind-40 inner event that a fresh throwaway keypair signs (`Keys::generate()`). `ChannelClient` marks
-its runner with `.signing_channel()` so the throwaway author doesn't join `members`. On
-`CreationEventReceived`, a receiver MUST decode `ChannelInitData`, check that
+its runner with `.signing_channel()` so the throwaway author doesn't join `members`. A receiver MUST
+decode `ChannelInitData`. It MUST check that
 `init_data.access_structure_id() == key_context.access_structure_id()` and
-`init_data.purpose == key_context.purpose`, and check that every `ShareIndex` fits in
-`1..=u32::MAX` before it emits `ChannelEvent::ChannelState { participants }`. On `7100ee45`,
-`ChannelClient` doesn't check `access_structure_id` or `purpose`, and `ChannelParticipant::from`
-panics on an index of `2^32` or more through `u32::try_from(*si).expect(…)` (F2).
-`nostr-phase0-fixes` adds both checks.
+`init_data.purpose == key_context.purpose`. It MUST check that every `ShareIndex` fits in
+`1..=u32::MAX`, and that no `ShareIndex` and no pubkey appears twice.
+
+A member that publishes its own init data accepts only a creation event that gives the same share
+indices to the same pubkeys. Display fields such as `key_name` may differ, so two creators of one
+wallet keep the same oldest event. A creator refuses to publish init data that names a share index
+or a pubkey twice, since every member would ignore that event. Any other member also requires that
+the event assigns every share index in the member's saved owner list to the same pubkey, and it
+ignores an event that gives one of those indices to another pubkey. The event may name indices that
+the owner list lacks. An ignored event never emits `ChannelEvent::ChannelState`, and the member
+keeps its owner list. A client that joins from a `frostsnap://channel/` link passes the inner ID the
+link pins to `ChannelClient::with_creation_event_id` and accepts only that creation event.
+
+`ChannelEvent::ChannelState { creation_event_id, participants }` carries the inner ID of the
+accepted event, so a member can build an invite link.
+
+On `7100ee45`, `ChannelClient` checks none of these rules, `ChannelState` carries only
+`participants`, and `ChannelParticipant::from` panics on an index of `2^32` or more through
+`u32::try_from(*si).expect(…)` (F2). `nostr-phase0-fixes` adds the checks and `creation_event_id`,
+and it holds up to 256 signing events until the creation event arrives, so the signing tree checks
+every offer against the creation event's share owners.
 
 ### Chat (kind `42`)
 
@@ -719,9 +794,12 @@ one `e` tag naming the `Request`'s inner event ID.
 2. If the round is already `confirmed` or `cancelled`, the tree emits `SigningEvent::Rejected`.
 3. `binonces` MUST NOT be empty, and every entry MUST have `entry.binonces.len() == n_signatures`.
 4. No `share_index` may repeat within the offer.
-5. No `share_index` may collide with a `share_index` that an earlier offer for this `request_id`
+5. No `share_index` may belong to another pubkey in the tree's owner list. The list comes from
+   `ChannelClient::with_share_owners` and the accepted creation event. `7100ee45` keeps no owner
+   list (F6b), and `nostr-phase0-fixes` adds the check.
+6. No `share_index` may collide with a `share_index` that an earlier offer for this `request_id`
    already claimed, and the earlier offer keeps the index.
-6. Each accepted offer goes into `state.offers`, starts or resets the request's settling timer,
+7. Each accepted offer goes into `state.offers`, starts or resets the request's settling timer,
    emits `SigningEvent::Offer`, and drains any `Partial` events stashed while they waited for this
    offer ID.
 
@@ -804,7 +882,10 @@ For each local device in the confirmed subset, the coordinator calls
   behind the device instead, so a later offer from that stream can name nonces the device has
   already used, and the device refuses that sign request (`NoncesUnavailable::IndexUsed`). Wrapping
   `persist_update` in a SQLite transaction makes the write atomic. `nostr-phase0-fixes` stages
-  `ConsumeNonces` first and writes each staged batch in one SQLite transaction.
+  `ConsumeNonces` first and writes each staged batch in one SQLite transaction. A log that an older
+  build wrote can still hold `Used` with no `ConsumeNonces`, so on that branch applying
+  `UseRemoteSignSession` also spends the reservation's nonces, and replaying such a log can't offer
+  them again.
 - A retry while the session is `Used` is allowed only if the recomputed `SignSessionId` equals the
   pinned `sign_session_id`, and a different subset gets `NoSuchRemoteSignSession`.
 - When the device returns its `DeviceSigning::SignatureShare`, core verifies every share against
@@ -824,6 +905,9 @@ The coordinator publishes one `Partial` per device, with one `e` tag naming `req
 - It rejects an empty `offer_subset` and repeated IDs in `offer_subset`.
 - If a referenced offer ID is missing from `state.offers`, it stashes the `Partial` under the first
   missing offer ID until that offer lands.
+- It rejects a `Partial` unless an offer in `offer_subset` comes from the partial's author and
+  carries `signature_shares.share_index`, which also covers indices the owner list lacks.
+  `7100ee45` skips this check, and `nostr-phase0-fixes` adds the check.
 - It resolves the binonces from `offer_subset`, derives `session_id` through
   `GroupSignReq::from_binonces` and emits `SigningEvent::Partial`. The tree doesn't check
   `state.confirmed` or `state.cancelled` for partials, doesn't check that the resolved binonces
@@ -916,9 +1000,10 @@ sets NIP-40 `expiration` to 30 days (`RECOVERY_MESSAGE_TTL`).
 
 ### Lobby
 
-1. The leader generates a random 16-byte `ChannelSecret`, shares `frostsnap://recovery/<hex>`, and
-   publishes a kind-40 `ChannelCreation` event, signed by the leader, that carries
-   `RecoveryChannelMetadata`.
+1. The leader generates a random 16-byte `ChannelSecret`, shares
+   `frostsnap://recovery/<secret hex>/<leader pubkey hex>`, derives the lobby keys with
+   `ChannelKeys::for_lobby`, and publishes a kind-40 `ChannelCreation` event, signed by the leader,
+   that carries `RecoveryChannelMetadata`.
 
    ```rust
    pub struct RecoveryChannelMetadata {
@@ -932,12 +1017,17 @@ sets NIP-40 `expiration` to 30 days (`RECOVERY_MESSAGE_TTL`).
    arrives (`frostsnap_nostr/src/recovery/lobby.rs`, `RecoveryLobbyClient::run`). Unlike a keygen
    lobby, `RecoveryLobbyClient::run` doesn't publish `Presence` by itself, and joiners call
    `RecoveryLobbyHandle::announce_presence` explicitly. The runner's member and profile blocks wait
-   outside the gate, so profiles go out with the first snapshot.
-3. On `CreationEventReceived`, the lobby decodes `RecoveryChannelMetadata`, sets `leader` to
-   `creation.pubkey`, adds the leader to `participants`, and drains `pre_gate_buffer` in arrival
-   order. If `RecoveryChannelMetadata` fails to decode, the task emits
-   `RecoveryLobbyEvent::Cancelled` and exits. `nostr-phase0-fixes` sorts the buffer so that buffered
-   shares come before any buffered `Finish` that references those shares.
+   outside the gate, so profiles go out with the first snapshot. `nostr-phase0-fixes` holds at most
+   256 events there, and when the buffer is full, a leader's event takes the place of the oldest
+   event from anyone else, because the runner never delivers an inner event twice.
+3. On `CreationEventReceived` for a creation event signed by the leader in the link, the lobby
+   decodes `RecoveryChannelMetadata`, sets `leader` to `creation.pubkey`, adds the leader to
+   `participants`, and drains `pre_gate_buffer`. If the leader's `RecoveryChannelMetadata` fails to
+   decode, the task emits `RecoveryLobbyEvent::Cancelled` and exits, and on `nostr-phase0-fixes` the
+   event carries `RecoveryCancelReason::MalformedMetadata`. A creation event from any
+   other author never reaches the lobby. On `7100ee45`, the lobby drains the buffer in arrival
+   order, and `nostr-phase0-fixes` sorts the buffer so that buffered shares come before any
+   buffered `Finish` that references those shares.
 
 ### Messages (kind `9003`)
 
@@ -963,7 +1053,9 @@ pub struct SharePost {
 ```
 
 - **`Presence` (`0x00`).** The lobby adds or updates the author in `participants` and clears
-  `left`, because a returning member is present again.
+  `left`, because a returning member is present again. `nostr-phase0-fixes` marks a member left
+  when their latest `Leave` is at least as new as their latest `Presence` or `Share`, by
+  `created_at`, so `left` comes out the same in any delivery order.
 - **`Share` (`0x01`).** `post.share_image.index` MUST fit in `1..=u32::MAX`, and receivers MUST drop
   out-of-range indices on arrival (F3). On `7100ee45`, nothing checks the index until
   `channel_participants()` calls `.expect(…)`. `nostr-phase0-fixes` drops those shares on arrival.
@@ -987,23 +1079,57 @@ pub struct SharePost {
   - When a key is found, `recompute_current_recovery` collects every posted share whose
     `share_image` equals `shared_key.share_image(index)` into `winning_share_refs` and emits
     `RecoveryLobbyEvent::RecoveryAvailable`.
+  - `nostr-phase0-fixes` keeps only the newest share per member and device in the pool, at most 32
+    per member and 64 in total. It runs fuzzy recovery once over the whole pool on a blocking
+    thread, first trying every share at once and then searching subsets within a work cap. Every
+    honest pool of up to 64 shares recovers at any threshold, and a search that runs out of work
+    keeps a key that carries every fingerprint bit its threshold can hold. When the pool turns a
+    share away or a search runs out of work, it sets `RecoveryLobbyState::too_many_shares`. Anyone
+    with the link can cause that by posting shares, so the remedy is a new lobby whose link goes
+    only to the group. The lobby also remembers up to 256 `Share` events by event ID apart from the
+    pool. Once that memory is full, the lobby keeps a share the held `Finish` names with that
+    `Finish` and drops the share along with the `Finish`. A `Finish` resolves against those
+    remembered shares and the pool, so it can name a share that a newer share from the same device
+    replaced.
 - **`Finish` (`0x02`).** Only the leader can finish, and the lobby ignores a `Finish` from anyone
-  else. `Finish` is terminal and latches once, and the lobby MUST ignore every `Finish` once
-  `state.finished` or `state.cancelled` is set. On `7100ee45`, `process_event` doesn't check
-  `state.cancelled` on `Finish`. It keeps processing `Presence`, `Share` (rerunning fuzzy recovery)
-  and `Leave` after both `cancelled` and `finished`, and it still accepts `CancelLobby` after
-  `finished`. `nostr-phase0-fixes` ignores every message once the lobby is cancelled or finished.
-  - Every `ref_id` in `share_refs` MUST match an observed `Share` in `state.shares`, and
-    `RecoveringAccessStructure::new` over only those shares, with `threshold_hint` and the
-    fingerprint, MUST produce `shared_key: Some(_)`. Otherwise the lobby emits
-    `RecoveryLobbyEvent::FinishVerificationFailed` and doesn't latch.
+  else. `nostr-phase0-fixes` also ignores a leader's `Finish` or `CancelLobby` no newer than the
+  lobby's creation event, which comes from another lobby with the same leader. `Finish` is terminal
+  and latches once, and the lobby MUST ignore every `Finish` once `state.finished` or
+  `state.cancelled` is set. On `7100ee45`, `process_event` doesn't check `state.cancelled` on
+  `Finish`. It keeps processing `Presence`, `Share` (rerunning fuzzy recovery) and `Leave` after
+  both `cancelled` and `finished`, and it still accepts `CancelLobby` after `finished`.
+  `nostr-phase0-fixes` ignores every message once the lobby is cancelled or finished.
+  - If `share_refs` is empty, has more than `MAX_FINISH_REFS` (64) entries, repeats an ID, or has
+    fewer entries than `threshold_hint`, the lobby emits
+    `RecoveryLobbyEvent::FinishVerificationFailed` at once and doesn't hold the `Finish`.
+  - When every `ref_id` names a `Share` the lobby has seen, fuzzy recovery
+    (`frost_backup::recovery::find_valid_subset_within`) over only those shares, with
+    `threshold_hint` and the fingerprint, MUST find a key within its work cap. Otherwise the lobby
+    emits `FinishVerificationFailed` and doesn't latch.
   - This check only shows that some subset of the referenced shares recovers a key. The lobby
     stores `share_refs` as sent, including refs to shares that don't fit the recovered key.
     Receivers SHOULD keep only the refs whose share fits the key (F3).
-  - A `Finish` that arrives before a share it references fails, and nothing retries the `Finish`
-    when the share arrives. The leader has to publish a new `Finish`, because the runner drops a
-    second copy of the same inner event. `nostr-phase0-fixes` fixes this order only inside the
-    pre-gate buffer.
+  - If `share_refs` names a `Share` that the lobby hasn't seen, the lobby holds the `Finish`. It
+    holds one at most and replaces it only with a newer one by `(created_at, id)`. It records each
+    referenced `Share` as it arrives from replay, the subscription or a lookup, whether or not the
+    share pool keeps that share. Once the runner sends `ChannelRunnerEvent::ReplayComplete`
+    (section 8), the lobby looks up the missing inner event IDs across the channel's history on
+    relays (`FINISH_LOOKUP_TIMEOUT`, 5 seconds). The lookup takes only the `Share` messages it
+    finds, and a newer `Finish` stops the older one's lookup. If a referenced share is still missing
+    `FINISH_SHARE_GRACE` (3 seconds) after the lookup ends, the lobby sets `pending_finish.gave_up`
+    and emits `FinishVerificationFailed` once. It keeps holding the `Finish`, so a late share still
+    finishes the lobby. `FinishVerificationFailed` is never terminal, and the leader can publish a
+    new `Finish`. `CancelLobby` from the leader drops a held `Finish`.
+    `RecoveryLobbyState::pending_finish` reports `missing`, `total` and `gave_up` for the held
+    `Finish`. Every `FinishVerificationFailed` comes right after a `StateChanged` that carries the
+    current `pending_finish`.
+  - When a `Finish` resolves, the lobby adds the referenced shares to `state.shares` and to their
+    authors' `posted_shares` before it latches `state.finished`.
+  - On `7100ee45`, the lobby runs none of the `share_refs` checks above, fails a `Finish` at once
+    when it names a share the lobby hasn't seen, and verifies with
+    `RecoveringAccessStructure::new`, which has no work cap. `nostr-phase0-fixes` adds the
+    `share_refs` checks, the work cap and the held `Finish`, and it verifies a `Finish` on a
+    blocking thread.
   - On success, the lobby latches `state.finished` and emits
     `RecoveryLobbyEvent::Finished(finished, ras, key_name, purpose)`.
   - Each app persists the recovered wallet with `FrostCoordinator::finalize_remote_recovery` and
@@ -1015,11 +1141,14 @@ pub struct SharePost {
     `ChannelInitData.participants` when it opens its signing channel. It doesn't check that each
     share fits the recovered key, so an incompatible share in a `Finish` still puts its author and
     index in the map, and an index above `u32::MAX` panics the call on `7100ee45`.
-    `nostr-phase0-fixes` skips out-of-range indices and still maps incompatible shares.
+    `nostr-phase0-fixes` skips out-of-range indices and still maps incompatible shares. It also
+    leaves out a share index that two members posted, because every member ignores init data that
+    names an index twice.
 - **`Leave` (`0x03`).** The lobby sets `participant.left = true`, and a later `Presence` or `Share`
   clears the flag.
 - **`CancelLobby` (`0x04`).** Only the leader can cancel. Cancelling is terminal. The lobby latches
-  `state.cancelled = true` and emits `RecoveryLobbyEvent::Cancelled`, and once the lobby is
+  `state.cancelled = true` and emits `RecoveryLobbyEvent::Cancelled`, which carries
+  `RecoveryCancelReason::LeaderCancelled` on `nostr-phase0-fixes`, and once the lobby is
   cancelled or finished it MUST ignore every later lobby message (`Presence`, `Share`, `Finish`,
   `Leave` and `CancelLobby`).
 
@@ -1062,6 +1191,17 @@ This is `ReceiveAddressPayload { derivation_index: 7, memo: "invoice-42" }`.
 ```text
 07                 derivation_index = 7 (varint u32)
 0a 696e766f6963652d3432             "invoice-42" (10 bytes)
+```
+
+These are the keygen, wallet and recovery invite links (section 1) for secret `[0x5c; 16]`, with
+host 1·G in the lobby links and creation event ID `[0x31; 32]` in the wallet link. They're 116, 117
+and 118 bytes long, and `lobby_channel_keys_and_invite_links_are_pinned` in
+`frostsnap_nostr/tests/wire_vectors.rs` pins each link and its length.
+
+```text
+frostsnap://keygen/5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c/79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
+frostsnap://channel/5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c/3131313131313131313131313131313131313131313131313131313131313131
+frostsnap://recovery/5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c/79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798
 ```
 
 ### Catalog
@@ -1114,20 +1254,45 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
    `7100ee45`, with `nostr_sdk`'s default `MemoryDatabase`, which tracks IDs without keeping events
    (`events: false`), this fetch marks the relay's existing events as `Saved` without keeping their
    bodies, so the later subscription drops those events undelivered. `nostr-phase0-fixes`
-   subscribes first and replays what it fetched in order, and each of its history fetches keeps at
-   most 10,000 events or 32 MiB of serialized outer events, so a replay after a fetch can still
-   miss part of the history.
+   subscribes first and replays what it fetched in order. On that branch, a creation lookup that
+   comes back incomplete with no creation event makes `fetch_init_event` return an error instead of
+   `None`. A creator in that case doesn't publish its creation event. It looks again after 2
+   seconds, doubling the wait up to 60 seconds, and publishes once a lookup shows that the channel
+   has no creation event, or after six lookups that couldn't tell. Publishing then is safe, because
+   the event carries the creator's own init data and members keep the oldest creation event they
+   accept, so a second copy leaves every member with the same channel state. A creation publish
+   that no relay accepted is tried again the same way.
 2. **Replay.** The runner queries `client.database().query(filter)` for cached outer events.
+   `nostr-phase0-fixes` reads the database page by page instead, the same way it reads each relay in
+   step 4. When that read is cut short and holds no creation event, the runner looks for one in the
+   database by itself.
 3. **Subscription.** The runner opens `client.notifications()` first and then calls
-   `client.subscribe(filter, None)`.
+   `client.subscribe(filter, None)`. When the live notification queue overflows,
+   `nostr-phase0-fixes` reads the history from the relays again, and an overflow during that read
+   runs it once more.
 4. **Sync.** The runner spawns `client.sync(filter, &SyncOptions::default())` (NIP-77
    negentropy). When the sync finishes, it queries the local database again, oldest first, and
    processes every outer event ID that isn't in `seen_ids`, which catches events that a lagging
-   broadcast receiver missed and events that the sync found.
+   broadcast receiver missed and events that the sync found. `nostr-phase0-fixes` replaces the sync
+   with a paged read. It reads each relay page by page, 500 events a page, newest first, with its
+   own cursor for each relay. It keeps only outer events that decrypt under the channel key, at most
+   10,000 events and 32 MiB per read. A read counts as complete only when it stayed within those
+   limits, at least one relay read in full, and every other relay read in full or couldn't be
+   reached. A relay reads in full when it showed its oldest event and the walk could show that it
+   read every second in full. When a page sits wholly in one second and brings nothing new, the
+   relay may have cut that second short, so the walk checks the second. A longer page from the same
+   relay settles it, and so does a probe for one event more than the walk saw, or a NIP-45 `COUNT`
+   for that second. A relay that doesn't connect within 2 seconds, or closes the query with an
+   `auth-required:`, `restricted:` or `blocked:` prefix, counts as unreachable. A timeout, a failed
+   relay, no relay at all, an event newer than the page asked for or outside the filter, more than
+   200 pages, or a second the walk can't check makes the read incomplete.
 5. **Order.** The runner task processes `startup_init_event` and then `published_init_event`, when
    they exist, and then the cached `stored_events` oldest first (`.rev()`). It signals
    `replayed_tx`, which triggers the `Generated` identity's publish-after-fold check, and then enters
-   its live `select!` loop.
+   its live `select!` loop. `nostr-phase0-fixes` sends `ChannelRunnerEvent::ReplayComplete` once it
+   has delivered the local database and a complete read of the relays. When a read is incomplete,
+   it reads again after 1, 2 and 4 seconds, and after the fourth read it sends `ReplayComplete` with
+   what it has.
 
 ### Publishing
 
@@ -1166,7 +1331,7 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
 | Remote keygen (`remote_keygen::State`) | Memory on `FrostCoordinator` | The state is ephemeral, and `clear_tmp_data` wipes the state. An app restart during a keygen loses the round, and only the finalized key persists through `mutate_new_key`. |
 | Remote recovery | Core keeps no state. Channel events live in the Nostr database and on relays. | Each start rebuilds the fold from the Nostr replay. The finalized key and `DeviceNeedsConsolidation` persist through `finalize_remote_recovery`. |
 | Channel events and the signing tree | Outer events in the caller's `NostrDatabase` (such as `NostrLMDB`), with `SigningEventTree`, `ActivityState` and `seen_*` in memory | `SigningEventTree`, `seen_*`, `address_announcements` and `signing_starts_by_txid` rebuild from the Nostr database replay and relay sync. `ActivityState.observed_txs` comes only from local wallet notifications and isn't rebuilt from the Nostr replay. |
-| `NostrIdentity` | The app's settings store outside `frostsnap_nostr` | It serializes with `serde` and validates on deserialize (`Nsec::parse`). Apps MUST NOT store the identity in `fs_app_global_settings` (section 9). |
+| `NostrIdentity` | The app's settings store outside `frostsnap_nostr` | The secret key MUST NOT be stored in plaintext. Apps MUST seal it with an AEAD under a key held by the platform key store and MUST NOT store it in `fs_app_global_settings` (section 9). Clearing the identity MUST delete the sealed key and MUST wipe the local Nostr event database. The identity validates on load (`Nsec::parse`). |
 
 ## 9. Security
 
@@ -1220,10 +1385,11 @@ relay list. `ChannelRunner::run` lives in `frostsnap_nostr/src/channel_runner.rs
    (`all_used_nonce_streams`). `sign_with_nonce_reservation` moves a reservation from `Open` to
    `Used`, pins its `SignSessionId`, and stages an untied `ConsumeNonces` mutation next to
    `UseRemoteSignSession`, and apps MUST flush both atomically before the USB send (see the
-   `7100ee45` caveat in section 5). A retry of a `Used` reservation against a different subset is
-   refused. Hardware devices also destroy nonces as they sign
-   (`frostsnap_core/src/device_nonces.rs`), so two coordinators that disagree on a subset lose
-   liveness, and they never lose secret shares.
+   `7100ee45` caveat in section 5). `nostr-phase0-fixes` also spends a `Used` reservation's nonces
+   when it applies `UseRemoteSignSession`, which covers logs that older builds wrote. A retry of a
+   `Used` reservation against a different subset is refused. Hardware devices also destroy nonces as
+   they sign (`frostsnap_core/src/device_nonces.rs`), so two coordinators that disagree on a subset
+   lose liveness, and they never lose secret shares.
 2. **Dark Skippy.** `RemoteSignRandomness` blinds the final nonce against an observer who only sees
    the signature on chain. Signers commit their binonces in `OpenNonceStreams` before
    `Request.randomness` exists. An honest coordinator never sends `randomness` or other members'
@@ -1292,25 +1458,27 @@ shipping.
 
 ### 3. Authentication (F1, F2, F6b, F9, F10)
 
-- **F1. Unauthenticated host and leader.** The runner latches the first kind-40 event it sees,
-  `fetch_init_event` iterates newest first while the database replay goes oldest first, and lobbies
-  take `initiator` or `leader` from that event's author. Anyone with the invite link can race a
-  forged kind-40 event to hijack `StartKeygen`, `Finish` and `CancelLobby`. A fix is to commit the
-  host's or leader's pubkey in `frostsnap://keygen/` and `frostsnap://recovery/` invite links, or
-  derive `channel_id` from that pubkey, and to ignore creation events from other authors.
-- **F2 and F6b. Unauthenticated `ChannelInitData` and share indices.** A throwaway key signs the
-  signing channel's kind-40 creation event and the first event seen wins, and `SigningEventTree`
-  doesn't check that an offer's author owns the `share_index` values the offer names. A peer can
-  spoof `ChannelInitData`, panic `ChannelClient` on `7100ee45` with a `ShareIndex` of `2^32` or
-  more, or claim honest members' indices in back-dated offers to stall signing and lock their nonce
-  streams. A fix is to range-check `ShareIndex` (`1..=u32::MAX`), verify `access_structure_id` and
-  `purpose` on `ChannelInitData`, authenticate the binding from pubkey to share indices, and enforce
-  that binding on `Offer` and `Partial`. `nostr-phase0-fixes` adds the range and `ChannelInitData`
-  checks, and the binding needs a wire change.
+- **F1. Unauthenticated host and leader.** `nostr-phase0-fixes` resolves this finding. Invite links
+  pin the host's or leader's pubkey, lobby keys derive from it, and lobbies ignore creation events
+  from any other author (sections 1 and 3).
+- **F2 and F6b. Unauthenticated `ChannelInitData` and share indices.** Members check the signing
+  channel's creation event against their saved owner lists, and invitees pin its inner ID
+  (section 5). `SigningEventTree` refuses an offer that names a share the owner list gives to
+  someone else, and a partial whose author made no offer in its `offer_subset` for that share.
+  Signing events wait for the creation event, so the owner list is complete before the tree takes an
+  offer. A share index that the owner list lacks stays open to any member. On `7100ee45`, the first
+  creation event seen wins, and nothing checks who owns a share index. A peer there can spoof
+  `ChannelInitData`, panic `ChannelClient` with a `ShareIndex` of `2^32` or more, or claim honest
+  members' indices in back-dated offers to stall signing and lock their nonce streams.
+  `nostr-phase0-fixes` adds the range, `ChannelInitData`, owner-list and ownership checks. A member
+  with no saved owner list and no pinned link still can't tell a forged roster from the real one,
+  and closing the open indices needs a roster that every member can authenticate.
 - **F9. Cross-channel replay.** Inner events carry no signed tag that binds them to a channel. A
   peer present in two lobbies with the same host can replay a signed `StartKeygen` and its
   `Register`s from an earlier channel into a new lobby. A fix is to require a signed inner
   `["h", "<channel_id_hex>"]` tag on every inner event and drop mismatches on receipt.
+  `nostr-phase0-fixes` ignores a host's or leader's control messages no newer than the lobby's
+  creation event, which stops replays from older lobbies but not from a lobby that's still open.
 - **F10. Permanent signing secret.** Maintainers need to decide whether a signing channel that
   derives from `AccessStructureId` and can't be rotated is acceptable, given its exposure through
   recovery and through signing requests to devices (section 9), or whether signing channels should
@@ -1351,14 +1519,17 @@ shipping.
   check only, because the hostage key passes the check. A check code that members compare out of
   band shows that they recovered the same key, and it can't show that the key belongs to the
   original wallet. The search itself should run once over all posts, or take the threshold from the
-  hint alone.
+  hint alone. `nostr-phase0-fixes` runs one search over the whole pool, so the first posts no longer
+  fix the threshold, and the check against an authenticated wallet reference stays open.
 - **F5. Fuzzy-recovery CPU cost.** Every `Share` calls `RecoveringAccessStructure::new`, which
   calls `add_share` and so `try_fuzzy_recovery` once per share. That makes `O(n)` fuzzy searches per
   `Share` and `O(k^2)` across `k` shares, all run synchronously on the async task. Without a
   `threshold_hint`, each search goes through subset sizes `2..=n_indices`, and even with a hint,
   duplicate posts at each index multiply the combinations. A fix is to cap posts per author and per
   index, run fuzzy recovery once per post off the async executor with a hard search budget, and
-  decide whether remote lobbies should require `threshold_hint`.
+  decide whether remote lobbies should require `threshold_hint`. `nostr-phase0-fixes` caps the
+  pool at 32 shares per member and 64 in all, and it runs one bounded search at a time on a
+  blocking thread, for the pool and for a `Finish`.
 
 ### 5. Transport (F11, F13)
 
@@ -1381,12 +1552,11 @@ shipping.
   from sending public kind-0 queries to relays on a cache miss for channel members, especially
   `Generated` identities, and whether to default to a `Generated` identity per channel plus custom
   or private relays and Tor or proxy support.
-- **Message order.** A `Finish` that arrives before its shares fails for good (section 6). On
-  `7100ee45`, a `StartKeygen` that arrives before the keygen lobby's creation event also stays
-  ignored unless a `Register` it references arrives afterwards (section 4). Relays needn't return
-  stored events oldest first, so a member catching up can hit either case. Lobbies should hold such
-  messages and retry them when the missing events arrive. `nostr-phase0-fixes` retries the held
-  start and orders the recovery pre-gate buffer, and a live `Finish` still isn't retried.
+- **Message order.** On `7100ee45`, a `StartKeygen` that arrives before the keygen lobby's creation
+  event stays ignored unless a `Register` it references arrives afterwards (section 4). Relays
+  needn't return stored events oldest first, so a member catching up can get the start before the
+  creation event. `nostr-phase0-fixes` retries the held start. It also holds a recovery `Finish`
+  that arrives before its shares and retries it when they arrive (section 6).
 - **Unbounded memory (F11).** Bounds are needed on `seen_ids` (which grows before the MAC check),
   `seen_inner_ids`, `ChannelState.members`, keygen's `events_by_id` and `participants`, the DKG's
   `RemoteKeygenState.buffered`, signing's `SigningEventTree.requests`, per-request `offers` and
@@ -1395,6 +1565,9 @@ shipping.
   fetches, and the outer content length before Base64 decoding (at most 87,472 bytes for
   `MAX_PAYLOAD_SIZE = 65,603`). Serde-decoded fields in sign tasks need their own collection
   limits, because the bincode limit doesn't count sequences inside serde fields (section 3).
+  `nostr-phase0-fixes` bounds the outer content length, history reads, `StartKeygen` `e` tags and
+  fetches, the DKG buffer, recovery's `pre_gate_buffer`, share pool and remembered shares, and the
+  signing events held before the creation event, and the rest of this list is still open.
 
 ### 6. Interoperability
 
