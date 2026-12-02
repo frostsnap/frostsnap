@@ -59,7 +59,7 @@ static void my_application_activate(GApplication* application) {
   FlView* view = fl_view_new(project);
   // A minimum on the view, not the window, so it is exact whether or not a
   // header bar shares the window.
-  gtk_widget_set_size_request(GTK_WIDGET(view), 1030, 500);
+  gtk_widget_set_size_request(GTK_WIDGET(view), 1030, 600);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 

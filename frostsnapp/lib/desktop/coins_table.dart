@@ -463,6 +463,7 @@ class CoinsSummary extends StatelessWidget {
 const _rowHeight = 40.0;
 const _cellPadding = EdgeInsets.symmetric(horizontal: 12);
 // Each fits its longest label in full at the default text size.
+// desktop_window_test.dart checks this at the minimum window size.
 const _checkWidth = 40.0;
 const _addressWidth = 180.0;
 const _originWidth = 115.0;

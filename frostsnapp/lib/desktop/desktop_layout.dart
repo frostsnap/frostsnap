@@ -9,7 +9,7 @@ const desktopDefaultWindowSize = Size(1280, 800);
 /// The smallest desktop window: sidebar, header and every table column
 /// show in full. Measured, not guessed: see `desktop_window_test.dart`.
 /// The native runners enforce it; keep them in step.
-const desktopMinWindowSize = Size(1030, 500);
+const desktopMinWindowSize = Size(1030, 600);
 
 /// Platforms with a pointer, a keyboard and resizable windows.
 bool isDesktopPlatform(TargetPlatform platform) => switch (platform) {

@@ -278,6 +278,7 @@ Future<_FakeBuildTxState> _openAmountStep(
   Size window, {
   void Function(_FakeBuildTxState state)? before,
   int maxInputs = 100,
+  List<OutPoint>? initialCoins,
 }) async {
   tester.view.physicalSize = window;
   tester.view.devicePixelRatio = 1.0;
@@ -312,6 +313,7 @@ Future<_FakeBuildTxState> _openAmountStep(
                   superWallet: wallet,
                   masterAppkey: MasterAppkey(field0: U8Array65(Uint8List(65))),
                   txStream: const Stream.empty(),
+                  initialCoins: initialCoins,
                 ),
               ),
               child: const Text('open'),
@@ -812,6 +814,54 @@ void main() {
         signersStepMustGoBack(amountValid: true, selectedCoinsGone: false),
         isFalse,
       );
+    });
+  });
+
+  group('Send opened with coins chosen, as the desktop Coins tab opens it', () {
+    final desktop = _windows['on a desktop']!;
+
+    testWidgets('spends exactly those coins', (tester) async {
+      final state = await _openAmountStep(
+        tester,
+        desktop,
+        initialCoins: [FakeOutPoint('a'), FakeOutPoint('c')],
+      );
+      expect([for (final coin in state.selected!) '$coin'], ['a', 'c']);
+    });
+
+    testWidgets('leaves the choice to the wallet when none were chosen', (
+      tester,
+    ) async {
+      expect((await _openAmountStep(tester, desktop)).selected, isNull);
+    });
+
+    testWidgets('leaves the choice to the wallet for an empty choice', (
+      tester,
+    ) async {
+      final state = await _openAmountStep(
+        tester,
+        desktop,
+        initialCoins: const [],
+      );
+      expect(state.selected, isNull);
+    });
+
+    testWidgets('says so when the devices can\'t sign that many at once', (
+      tester,
+    ) async {
+      await _openAmountStep(
+        tester,
+        desktop,
+        maxInputs: 2,
+        initialCoins: [FakeOutPoint('a'), FakeOutPoint('b'), FakeOutPoint('c')],
+      );
+      expect(
+        find.text(
+          'You chose 3 coins, and your devices can sign 2 coins at a time right now.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.byTooltip('Why is this limited?'), findsOneWidget);
     });
   });
 }

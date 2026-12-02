@@ -208,15 +208,28 @@ impl SuperWallet {
             .map(|path| path.label())
     }
 
+    /// Also pushes a fresh [`TxState`] to the wallet's stream when the address was not shared
+    /// yet. Nothing on chain changed, but the address list marks the next address from this, and
+    /// an address can be handed out from Receive, Check address or the list itself.
     pub fn mark_address_shared(
         &self,
         master_appkey: MasterAppkey,
         derivation_index: u32,
     ) -> Result<bool> {
-        self.inner
-            .lock()
-            .unwrap()
-            .mark_address_shared(master_appkey, derivation_index)
+        let mut inner = self.inner.lock().unwrap();
+        let already_shared = inner.mark_address_shared(master_appkey, derivation_index)?;
+        if !already_shared {
+            let wallet_streams = self.wallet_streams.lock().unwrap();
+            if let Some(stream) = wallet_streams.get(&master_appkey) {
+                if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
+                    tracing::error!(
+                        err = err.to_string(),
+                        "failed to push shared-address change"
+                    );
+                }
+            }
+        }
+        Ok(already_shared)
     }
 
     pub fn rebroadcast(&self, txid: String) -> Result<()> {

@@ -2,8 +2,15 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/addresses_table.dart';
 import 'package:frostsnap/desktop/app_intents.dart';
+import 'package:frostsnap/desktop/coins_table.dart';
 import 'package:frostsnap/desktop/table_layout.dart';
+import 'package:frostsnap/desktop/wallet_views.dart';
+import 'package:frostsnap/snackbar.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
+import 'package:frostsnap/theme.dart';
+import 'package:frostsnap/wallet_receive.dart';
 import 'package:frostsnap/desktop/tx_table.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
@@ -42,14 +49,203 @@ class DesktopWalletView extends StatelessWidget {
           BackupWarningBanner(frostKey: frostKey, shrink: false),
         const StrandedCoinsBanner(),
       ],
-      minFillHeight: _minTableHeight * columnScale(context),
-      fill: _WalletTxTable(walletCtx: walletCtx),
+      minFillHeight: _minViewHeight * columnScale(context),
+      fill: _WalletViews(walletCtx: walletCtx),
     );
   }
 }
 
-/// Room for the table's headings and three rows at the default text size.
-const _minTableHeight = 32.0 + 3 * 40.0;
+/// Room for the view strip, the Coins tab's actions, and a table's headings
+/// and three rows, at the default text size.
+const _minViewHeight = 48.0 + 120.0 + 32.0 + 3 * 40.0;
+
+/// The strip and whichever view of the wallet it has chosen.
+class _WalletViews extends StatelessWidget {
+  final WalletContext walletCtx;
+
+  const _WalletViews({required this.walletCtx});
+
+  @override
+  Widget build(BuildContext context) {
+    final views = HomeContext.of(context)!.walletViews;
+    return ListenableBuilder(
+      listenable: views,
+      builder: (context, _) {
+        final view = views.of(walletCtx.keyId);
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                // The same command as the menu and the keys.
+                child: WalletViewStrip(
+                  view: view,
+                  onChanged: (choice) =>
+                      Actions.maybeInvoke(context, choice.intent),
+                ),
+              ),
+            ),
+            Expanded(
+              child: switch (view) {
+                WalletView.transactions => _WalletTxTable(walletCtx: walletCtx),
+                WalletView.coins => _WalletCoinsTable(walletCtx: walletCtx),
+                WalletView.addresses => _WalletAddressesTable(
+                  walletCtx: walletCtx,
+                ),
+              },
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Feeds [CoinsTable] from the wallet, re-listing the coins on every update.
+class _WalletCoinsTable extends StatelessWidget {
+  final WalletContext walletCtx;
+
+  const _WalletCoinsTable({required this.walletCtx});
+
+  void _setFrozen(BuildContext context, List<Coin> coins, bool frozen) {
+    final failures = setCoinsFrozen(
+      coins,
+      frozen,
+      (coin) => walletCtx.superWallet.setCoinFrozen(
+        masterAppkey: walletCtx.masterAppkey,
+        outpoint: coin.outpoint,
+        frozen: frozen,
+      ),
+    );
+    if (failures.isEmpty) return;
+    final (_, error) = failures.first;
+    showErrorSnackbar(
+      context,
+      '${frozen ? 'Freezing' : 'Unfreezing'} ${failures.length} of '
+      '${coins.length} coins failed. ${displayExceptionMessage(error)}',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<TxState>(
+      stream: walletCtx.txStream,
+      builder: (context, _) => CoinsTable(
+        coins: walletCtx.superWallet.listCoins(
+          masterAppkey: walletCtx.masterAppkey,
+        ),
+        tipHeight: walletCtx.superWallet.height(),
+        onSpend: (coins) => showPickOutgoingTxDialog(
+          context,
+          walletCtx,
+          coins: [for (final coin in coins) coin.outpoint],
+        ),
+        onSetFrozen: (coins, frozen) => _setFrozen(context, coins, frozen),
+        onCopyAddress: (coin) => copyToClipboard(coin.address),
+        onCopyOutpoint: (coin) => copyToClipboard('${coin.outpoint}'),
+        onExplore: (coin) =>
+            explorerAction(context, txid: '${coin.outpoint}'.split(':').first),
+      ),
+    );
+  }
+}
+
+/// Feeds [AddressesTable] from the wallet. Handing an address out anywhere
+/// pushes a wallet update, and a signing session that starts or ends changes
+/// which change address is next, so the table re-reads on either.
+class _WalletAddressesTable extends StatefulWidget {
+  final WalletContext walletCtx;
+
+  const _WalletAddressesTable({required this.walletCtx});
+
+  @override
+  State<_WalletAddressesTable> createState() => _WalletAddressesTableState();
+}
+
+class _WalletAddressesTableState extends State<_WalletAddressesTable> {
+  WalletContext get walletCtx => widget.walletCtx;
+
+  /// Made once: a new stream on each wallet update would replay the last
+  /// signal and read the rows a second time.
+  late final _reservationChanges = walletCtx.signingSessionSignals
+      .map((_) => _reservations())
+      .distinct();
+
+  /// Copying a receive address hands it out, as Copy in Receive does. The
+  /// unfinished backup comes up first, the copy marks the address shared so
+  /// Receive offers a fresh one next, and the device checks it right after.
+  /// A change address is only copied: the table has already warned.
+  Future<void> _copy(BuildContext context, AddressRow row) async {
+    if (row.isChange) {
+      await copyToClipboard(row.address);
+      return;
+    }
+    if (!await readyToReceive(context, walletCtx)) return;
+    if (!await copyToClipboard(row.address)) return;
+    await walletCtx.wallet.markAddressShared(row.index);
+    if (context.mounted) _showInReceive(context, row, verify: true);
+  }
+
+  /// Receive hands its address out, so it waits on the backup too.
+  Future<void> _openInReceive(
+    BuildContext context,
+    AddressRow row, {
+    required bool verify,
+  }) async {
+    if (!await readyToReceive(context, walletCtx)) return;
+    if (context.mounted) _showInReceive(context, row, verify: verify);
+  }
+
+  void _showInReceive(
+    BuildContext context,
+    AddressRow row, {
+    required bool verify,
+  }) {
+    // Receive derives the receive keychain from an index, so a change row
+    // never gets this far.
+    if (row.isChange) return;
+    final address = walletCtx.wallet.getAddressInfo(row.index);
+    if (address == null) return;
+    showAddressInReceive(context, walletCtx, address, verify: verify);
+  }
+
+  /// The transactions still being signed or broadcast. Their sessions hold
+  /// change addresses, so the table re-reads when one starts or ends, not on
+  /// every signature along the way.
+  /// Sorted, since the same sessions can be listed in another order.
+  String _reservations() => ([
+    for (final unbroadcast in coord.unbroadcastedTxs(
+      sWallet: walletCtx.superWallet,
+      masterAppkey: walletCtx.masterAppkey,
+    ))
+      unbroadcast.tx.txid,
+  ]..sort()).join(',');
+
+  @override
+  Widget build(BuildContext context) {
+    final superWallet = walletCtx.superWallet;
+    final masterAppkey = walletCtx.masterAppkey;
+    return StreamBuilder<TxState>(
+      stream: walletCtx.txStream,
+      builder: (context, _) => StreamBuilder<String>(
+        stream: _reservationChanges,
+        builder: (context, _) => AddressesTable(
+          rowsFor: (change) => superWallet.addressRows(
+            coord: coord,
+            masterAppkey: masterAppkey,
+            change: change,
+          ),
+          scanAhead: superWallet.addressScanAhead(),
+          onCopy: (row) => _copy(context, row),
+          onVerify: (row) => _openInReceive(context, row, verify: true),
+          onShowInReceive: (row) => _openInReceive(context, row, verify: false),
+        ),
+      ),
+    );
+  }
+}
 
 /// The wallet's name and balance beside its main actions.
 class DesktopWalletHeader extends StatelessWidget {
