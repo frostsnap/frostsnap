@@ -229,8 +229,14 @@ class TxSentOrReceivedTile extends StatelessWidget {
     final accentColor = isSigning
         ? theme.colorScheme.primary
         : txDetails.isSend
-        ? Colors.redAccent.harmonizeWith(theme.colorScheme.primary)
-        : Colors.green.harmonizeWith(theme.colorScheme.primary);
+        ? legibleAccent(
+            theme,
+            Colors.redAccent,
+          ).harmonizeWith(theme.colorScheme.primary)
+        : legibleAccent(
+            theme,
+            Colors.green,
+          ).harmonizeWith(theme.colorScheme.primary);
 
     return ListTile(
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12.0)),
@@ -1150,6 +1156,7 @@ Future<void> explorerAction(
 }
 
 void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
+  // Light in either appearance: QR codes scan most reliably dark-on-light.
   final theme = Theme.of(context).copyWith(
     colorScheme: ColorScheme.fromSeed(
       brightness: Brightness.light,
