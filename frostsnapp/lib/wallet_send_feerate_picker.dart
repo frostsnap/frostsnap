@@ -140,7 +140,7 @@ class _FeeRatePickerDialogState extends State<FeeRatePickerDialog> {
             Eta.low => estimates?.low,
             Eta.medium => estimates?.medium,
             Eta.high => estimates?.high,
-          } ??
+          }?.toStringAsFixed(1) ??
           '~';
       feerateTextOrInput = Padding(
         padding: EdgeInsets.only(right: 16.0),
