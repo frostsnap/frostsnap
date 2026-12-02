@@ -275,6 +275,15 @@ class _WalletMoreState extends State<WalletMore> {
   }
 }
 
+/// Opens the wallet's less frequent actions: signing, backups, keys and more.
+Future<void> showWalletMore(BuildContext context, WalletContext walletCtx) =>
+    showBottomSheetOrDialog(
+      context,
+      title: Text('More Actions'),
+      builder: (context, scrollController) =>
+          walletCtx.wrap(WalletMore(scrollController: scrollController)),
+    );
+
 /// Opens PSBT signing for the wallet.
 Future<void> showLoadPsbt(BuildContext context, WalletContext walletCtx) =>
     MaybeFullscreenDialog.show(
