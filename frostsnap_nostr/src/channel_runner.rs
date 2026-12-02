@@ -381,44 +381,6 @@ impl ChannelRunner {
 
         let message_expiration = self.message_expiration;
         let signing_channel = self.signing_channel;
-        let mut startup_init_event = None;
-        let mut published_init_event = None;
-        if let Some(init_event) = &self.init_event {
-            let existing_init = match fetch_init_event_with_key(
-                &client,
-                &channel_id_hex,
-                &conversation_key,
-            )
-            .await
-            {
-                Ok(existing) => existing,
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to fetch channel init");
-                    None
-                }
-            };
-
-            if let Some(existing) = existing_init {
-                startup_init_event = Some(existing);
-            } else {
-                match send_prepared_message(
-                    &client,
-                    &self.channel_keys,
-                    init_event.clone(),
-                    expiration_from(message_expiration),
-                )
-                .await
-                {
-                    Ok(output) if !output.success.is_empty() => {
-                        published_init_event = Some((output.val, init_event.clone()));
-                    }
-                    Ok(output) => {
-                        tracing::warn!("no relay accepted channel init: {:?}", output.failed,);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "failed to publish channel init"),
-                }
-            }
-        }
 
         let (event_tx, event_rx) = mpsc::channel::<ChannelRunnerEvent>(64);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<RunnerCmd>(32);
@@ -431,32 +393,104 @@ impl ChannelRunner {
 
         // Step 1: Load cached events from the local database so the UI
         // shows history even without internet. The runner task replays them.
-        let stored_events = client.database().query(filter.clone()).await?;
-        tracing::debug!(count = stored_events.len(), "loaded cached events");
+        let mut initial_events = client.database().query(filter.clone()).await?;
+        tracing::debug!(count = initial_events.len(), "loaded cached events");
 
-        // Step 2: Subscribe for live events from relays. The receiver
-        // comes first so it sees everything the subscription delivers. It
-        // isn't drained during the replay and can lag on a busy channel;
-        // the database query after sync picks up anything it dropped.
+        // Step 2: Subscribe for live events from relays BEFORE any init-event
+        // pre-fetch so newly arriving events aren't missed between pre-fetch
+        // and subscription setup. The receiver comes first so it sees
+        // everything the subscription delivers. It isn't drained during the
+        // replay and can lag on a busy channel; the sync/backfill pass picks
+        // up anything it dropped.
         let mut notifications = client.notifications();
         let channel_sub_id: SubscriptionId = client.subscribe(filter.clone(), None).await?.val;
+
+        // Step 3: Check for / publish the channel creation event. Any outer
+        // events fetched from relays here are merged into `initial_events` so
+        // nostr-sdk's default Tracker-only database (which marks fetched IDs
+        // seen without retaining bodies) does not cause pre-existing relay
+        // events to be silently dropped by the subscription.
+        let mut published_init_event = None;
+        if let Some(init_event) = &self.init_event {
+            let has_cached_init = find_creation_event(&initial_events, &conversation_key).is_some();
+            if !has_cached_init {
+                let has_relay_init = match client
+                    .fetch_events(filter.clone(), Duration::from_secs(10))
+                    .await
+                {
+                    Ok(fetched) => {
+                        let found = find_creation_event(&fetched, &conversation_key).is_some();
+                        initial_events = initial_events.merge(fetched);
+                        found
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to fetch channel init");
+                        false
+                    }
+                };
+
+                if !has_relay_init {
+                    match send_prepared_message(
+                        &client,
+                        &self.channel_keys,
+                        init_event.clone(),
+                        expiration_from(message_expiration),
+                    )
+                    .await
+                    {
+                        Ok(output) if !output.success.is_empty() => {
+                            published_init_event = Some((output.val, init_event.clone()));
+                        }
+                        Ok(output) => {
+                            tracing::warn!("no relay accepted channel init: {:?}", output.failed,);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "failed to publish channel init"),
+                    }
+                }
+            }
+        }
+
         let channel_keys = self.channel_keys.clone();
         let state = self.state.clone();
 
-        // Step 3: Sync with relays in background. Sync-discovered events don't
+        // Step 4: Sync with relays in background. Sync-discovered events don't
         // arrive through our subscription (sync uses its own ephemeral
-        // subscription), so after sync we query the database and emit anything
-        // we haven't already seen.
-        let (sync_done_tx, mut sync_done_rx) = mpsc::channel::<()>(1);
+        // subscription). On nostr-sdk's default Tracker-only database
+        // (`events: false`), both `sync` and any prior `fetch_init_event` mark
+        // event IDs seen without retaining bodies, causing `subscribe` to drop
+        // them while `database().query()` returns empty. When the DB query is
+        // still empty after `sync`, backfill via `fetch_events` so every event
+        // `sync` (or an earlier probe) marked seen is delivered with its body.
+        let (sync_done_tx, mut sync_done_rx) =
+            mpsc::channel::<Option<nostr_sdk::prelude::Events>>(1);
         {
             let sync_client = client.clone();
             let sync_filter = filter;
             tokio::spawn(async move {
                 let sync_opts = SyncOptions::default();
-                if let Err(e) = sync_client.sync(sync_filter, &sync_opts).await {
+                if let Err(e) = sync_client.sync(sync_filter.clone(), &sync_opts).await {
                     tracing::warn!(error = %e, "background sync failed");
                 }
-                let _ = sync_done_tx.send(()).await;
+                let db_empty = sync_client
+                    .database()
+                    .query(sync_filter.clone())
+                    .await
+                    .is_ok_and(|events| events.is_empty());
+                let fetched = if db_empty {
+                    match sync_client
+                        .fetch_events(sync_filter, Duration::from_secs(10))
+                        .await
+                    {
+                        Ok(events) => Some(events),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "background backfill fetch failed");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let _ = sync_done_tx.send(fetched).await;
             });
         }
 
@@ -469,19 +503,6 @@ impl ChannelRunner {
             // `notifications` until the replay is done.
             let mut seen_ids = HashSet::<nostr_sdk::EventId>::new();
             let mut seen_inner_ids = HashSet::<nostr_sdk::EventId>::new();
-            if let Some(inner_event) = startup_init_event {
-                process_inner_event_once(
-                    &inner_event,
-                    &mut seen_inner_ids,
-                    &state,
-                    &client,
-                    &profile_tx,
-                    &event_tx,
-                    None,
-                    signing_channel,
-                )
-                .await;
-            }
             if let Some((outer_event_id, inner_event)) = published_init_event {
                 seen_ids.insert(outer_event_id);
                 process_inner_event_once(
@@ -497,8 +518,10 @@ impl ChannelRunner {
                 .await;
             }
             // Oldest first so events are processed in order
-            for event in stored_events.to_vec().into_iter().rev() {
-                seen_ids.insert(event.id);
+            for event in initial_events.to_vec().into_iter().rev() {
+                if !seen_ids.insert(event.id) {
+                    continue;
+                }
                 if let Ok(inner) = decrypt_inner_event(&event, &conversation_key) {
                     process_inner_event_once(
                         &inner,
@@ -526,7 +549,8 @@ impl ChannelRunner {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(RunnerCmd::Publish { inner_event, done }) => {
-                                let inner_event_id: EventId = inner_event.id.into();
+                                let raw_inner_id = inner_event.id;
+                                let inner_event_id: EventId = raw_inner_id.into();
                                 let send_result = send_prepared_message(
                                     &client,
                                     &channel_keys,
@@ -538,16 +562,17 @@ impl ChannelRunner {
                                         let _ = done.send(Err(e));
                                     }
                                     Ok(output) => {
-                                        // Mark outer id seen so the
-                                        // subscription echo is filtered —
-                                        // the caller gets the relay result
-                                        // via `Output`, the inner event
-                                        // will still be processed via
-                                        // `seen_inner_ids` dedup if it
-                                        // reaches us any other way (e.g.
-                                        // the consumer has already done
-                                        // its optimistic local insert).
-                                        seen_ids.insert(output.val);
+                                        // Only mark seen once at least one relay
+                                        // accepted the event, so a failed publish
+                                        // does not suppress later retries or
+                                        // deliveries. Record both outer and inner
+                                        // IDs so a peer cannot re-wrap our inner
+                                        // event in a new outer envelope and have
+                                        // it re-delivered to us.
+                                        if !output.success.is_empty() {
+                                            seen_ids.insert(output.val);
+                                            seen_inner_ids.insert(raw_inner_id);
+                                        }
                                         let _ = done.send(Ok(SendOutcome {
                                             inner_event_id,
                                             relay_success: output.success,
@@ -655,42 +680,56 @@ impl ChannelRunner {
                                 .await;
                         }
                     }
-                    Some(()) = sync_done_rx.recv() => {
-                        // Sync finished — query DB for any events we missed
+                    Some(backfill_events) = sync_done_rx.recv() => {
+                        // Sync + backfill finished — query DB and merge any
+                        // fetched backfill events for anything we missed.
                         let db_filter = Filter::new()
                             .custom_tag(
                                 SingleLetterTag::lowercase(Alphabet::H),
                                 channel_keys.channel_id_hex(),
                             )
                             .kind(Kind::Custom(4));
-                        match client.database().query(db_filter).await {
-                            Ok(events) => {
-                                for event in events.to_vec().into_iter().rev() {
-                                    if !seen_ids.insert(event.id) {
-                                        continue;
-                                    }
-                                    if let Ok(inner) = decrypt_inner_event(&event, &conversation_key) {
-                                        process_inner_event_once(
-                                            &inner,
-                                            &mut seen_inner_ids,
-                                            &state,
-                                            &client,
-                                            &profile_tx,
-                                            &event_tx,
-                                            None,
-                                            signing_channel,
-                                        )
-                                        .await;
-                                    }
+                        let merged = match (client.database().query(db_filter).await, backfill_events) {
+                            (Ok(events), Some(backfill)) => Some(events.merge(backfill)),
+                            (Ok(events), None) => Some(events),
+                            (Err(e), backfill) => {
+                                tracing::warn!(error = %e, "failed to query after sync");
+                                backfill
+                            }
+                        };
+                        if let Some(merged) = merged {
+                            for event in merged.to_vec().into_iter().rev() {
+                                if !seen_ids.insert(event.id) {
+                                    continue;
+                                }
+                                if let Ok(inner) = decrypt_inner_event(&event, &conversation_key) {
+                                    process_inner_event_once(
+                                        &inner,
+                                        &mut seen_inner_ids,
+                                        &state,
+                                        &client,
+                                        &profile_tx,
+                                        &event_tx,
+                                        None,
+                                        signing_channel,
+                                    )
+                                    .await;
                                 }
                             }
-                            Err(e) => tracing::warn!(error = %e, "failed to query after sync"),
                         }
                     }
                     notification = notifications.recv() => {
                         match notification {
-                            Ok(RelayPoolNotification::Event { subscription_id, event, .. }) => {
-                                if subscription_id != channel_sub_id {
+                            Ok(RelayPoolNotification::Event { event, .. }) => {
+                                // Match by channel filter (kind 4 + `h` tag) instead of
+                                // `subscription_id == channel_sub_id`. `nostr-relay-pool`
+                                // emits `RelayPoolNotification::Event` only once per event
+                                // per client — tagged with whichever subscription delivered
+                                // it first — so a concurrent `fetch_events` (e.g. backfill
+                                // or `fetch_inner_event`) closing after EOSE would otherwise
+                                // mark a live event seen under its ephemeral sub ID and
+                                // cause our main subscription's copy to be suppressed.
+                                if !matches_channel(&event, &channel_id_hex) {
                                     continue;
                                 }
                                 if !seen_ids.insert(event.id) {
@@ -1284,6 +1323,27 @@ pub fn decode_bincode<T: bincode::Decode<()>>(inner_event: &Event) -> Result<T> 
     Ok(val)
 }
 
+fn matches_channel(event: &Event, channel_id_hex: &str) -> bool {
+    event.kind == Kind::Custom(4)
+        && event.tags.iter().any(|tag| {
+            tag.kind() == TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H))
+                && tag.content() == Some(channel_id_hex)
+        })
+}
+
+fn find_creation_event(
+    events: &nostr_sdk::prelude::Events,
+    conversation_key: &ConversationKey,
+) -> Option<Event> {
+    // `nostr_sdk::prelude::Events` iterates newest-first; reverse so we match oldest-first replay.
+    let ordered: Vec<&Event> = events.iter().collect();
+    ordered.into_iter().rev().find_map(|event| {
+        decrypt_inner_event(event, conversation_key)
+            .ok()
+            .filter(|inner| inner.kind == Kind::ChannelCreation)
+    })
+}
+
 async fn fetch_init_event_with_key(
     client: &Client,
     channel_id_hex: &str,
@@ -1297,16 +1357,7 @@ async fn fetch_init_event_with_key(
         .kind(Kind::Custom(4));
 
     let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
-
-    for event in events.into_iter() {
-        if let Ok(inner) = decrypt_inner_event(&event, conversation_key) {
-            if inner.kind == Kind::ChannelCreation {
-                return Ok(Some(inner));
-            }
-        }
-    }
-
-    Ok(None)
+    Ok(find_creation_event(&events, conversation_key))
 }
 
 fn spawn_profile_fetch(
@@ -1351,5 +1402,371 @@ async fn fetch_profile_from_relays(client: &Client, pubkey: PublicKey) -> Option
             tracing::debug!(pubkey = %pubkey, error = %e, "failed to fetch profile");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel::ChannelSecret;
+    use crate::{NostrIdentity, Nsec, ToBech32};
+    use nostr_relay_builder::prelude::{
+        BoxedFuture, LocalRelay, MockRelay, PolicyResult, RelayBuilder, WritePolicy,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn test_identity(keys: &Keys, name: &str) -> NostrIdentity {
+        NostrIdentity::Generated {
+            nsec: Nsec(keys.secret_key().to_bech32().expect("valid key")),
+            name: name.to_string(),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    async fn connected_client(relay_url: &RelayUrl) -> Client {
+        let client = Client::builder().build();
+        client.add_relay(relay_url).await.unwrap();
+        client.connect().await;
+        client
+    }
+
+    async fn build_creation(keys: &Keys, content: &str, created_at: u64) -> Event {
+        EventBuilder::new(Kind::ChannelCreation, content)
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .build(keys.public_key())
+            .sign(keys)
+            .await
+            .unwrap()
+    }
+
+    async fn send_outer_with_created_at(
+        client: &Client,
+        channel_keys: &ChannelKeys,
+        inner_event: Event,
+        outer_created_at: u64,
+    ) {
+        let encrypted = encrypt_inner_event(&inner_event, channel_keys).unwrap();
+        let ephemeral = Keys::generate();
+        let outer = EventBuilder::new(Kind::Custom(4), encrypted)
+            .custom_created_at(Timestamp::from_secs(outer_created_at))
+            .tag(Tag::custom(
+                TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
+                vec![channel_keys.channel_id_hex()],
+            ))
+            .build(ephemeral.public_key())
+            .sign_with_keys(&ephemeral)
+            .unwrap();
+        let out = client.send_event(&outer).await.unwrap();
+        assert!(!out.success.is_empty(), "{:?}", out.failed);
+    }
+
+    #[tokio::test]
+    async fn with_init_event_delivers_preexisting_relay_events_on_default_db() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x11; 16]));
+
+        let alice = Keys::generate();
+        let alice_client = connected_client(&url).await;
+        let existing_init = build_creation(&alice, "alice-init", 1_700_000_000).await;
+        let preexisting_chat = ChannelMessageDraft::text("hello before join", vec![])
+            .prepare(&alice)
+            .await
+            .unwrap();
+        let chat_id: EventId = preexisting_chat.id.into();
+
+        send_outer_with_created_at(&alice_client, &channel_keys, existing_init, 1_700_000_000)
+            .await;
+        send_outer_with_created_at(
+            &alice_client,
+            &channel_keys,
+            preexisting_chat,
+            1_700_000_001,
+        )
+        .await;
+
+        let bob = Keys::generate();
+        let bob_client = connected_client(&url).await;
+        let bob_init = build_creation(&bob, "bob-init", 1_700_000_010).await;
+        let (handle, mut rx) = ChannelRunner::new(channel_keys)
+            .with_init_event(bob_init)
+            .with_identity(test_identity(&bob, "bob"))
+            .unwrap()
+            .run(bob_client)
+            .await
+            .unwrap();
+
+        let mut saw_creation = false;
+        let mut saw_chat = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(saw_creation && saw_chat) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(ChannelRunnerEvent::CreationEventReceived)) => saw_creation = true,
+                Ok(Some(ChannelRunnerEvent::ChatMessage {
+                    message_id,
+                    content,
+                    ..
+                })) if message_id == chat_id => {
+                    assert_eq!(content, "hello before join");
+                    saw_chat = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        assert!(saw_creation, "expected CreationEventReceived");
+        assert_eq!(
+            handle.creation_event().unwrap().content,
+            "alice-init",
+            "existing creation event must win over local init_event"
+        );
+        assert!(
+            saw_chat,
+            "pre-existing relay chat must be delivered even with default MemoryDatabase"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_init_event_before_run_delivers_preexisting_events_on_default_db() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x12; 16]));
+
+        let alice = Keys::generate();
+        let alice_client = connected_client(&url).await;
+        let existing_init = build_creation(&alice, "alice-init", 1_700_000_000).await;
+        let preexisting_chat = ChannelMessageDraft::text("already on relay", vec![])
+            .prepare(&alice)
+            .await
+            .unwrap();
+        let chat_id: EventId = preexisting_chat.id.into();
+
+        send_outer_with_created_at(&alice_client, &channel_keys, existing_init, 1_700_000_000)
+            .await;
+        send_outer_with_created_at(
+            &alice_client,
+            &channel_keys,
+            preexisting_chat,
+            1_700_000_001,
+        )
+        .await;
+
+        let bob = Keys::generate();
+        let bob_client = connected_client(&url).await;
+        let runner = ChannelRunner::new(channel_keys)
+            .with_identity(test_identity(&bob, "bob"))
+            .unwrap();
+        let probed = runner.fetch_init_event(&bob_client).await.unwrap().unwrap();
+        assert_eq!(probed.content, "alice-init");
+
+        let (_handle, mut rx) = runner.run(bob_client).await.unwrap();
+
+        let mut saw_chat = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_chat {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(ChannelRunnerEvent::ChatMessage {
+                    message_id,
+                    content,
+                    ..
+                })) if message_id == chat_id => {
+                    assert_eq!(content, "already on relay");
+                    saw_chat = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        assert!(
+            saw_chat,
+            "pre-existing relay chat must be delivered even after prior fetch_init_event"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_init_event_prefers_oldest_creation_event() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x13; 16]));
+
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let publisher = connected_client(&url).await;
+        let oldest = build_creation(&alice, "first-creation", 1_700_000_000).await;
+        let newer = build_creation(&bob, "second-creation", 1_700_000_100).await;
+
+        send_outer_with_created_at(&publisher, &channel_keys, oldest, 1_700_000_000).await;
+        send_outer_with_created_at(&publisher, &channel_keys, newer, 1_700_000_100).await;
+
+        let reader = connected_client(&url).await;
+        let runner = ChannelRunner::new(channel_keys);
+        let init = runner.fetch_init_event(&reader).await.unwrap().unwrap();
+        assert_eq!(init.content, "first-creation");
+    }
+
+    #[tokio::test]
+    async fn publish_dedups_rewrapped_inner_event() {
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x14; 16]));
+
+        let alice = Keys::generate();
+        let alice_client = connected_client(&url).await;
+        let (handle, mut rx) = ChannelRunner::new(channel_keys.clone())
+            .with_identity(test_identity(&alice, "alice"))
+            .unwrap()
+            .run(alice_client)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let own_inner = ChannelMessageDraft::text("my own published msg", vec![])
+            .prepare(&alice)
+            .await
+            .unwrap();
+        let own_inner_id: EventId = own_inner.id.into();
+        let outcome = handle.publish_prepared(own_inner.clone()).await.unwrap();
+        assert!(outcome.any_relay_success());
+
+        // Peer re-wraps Alice's exact inner event in a fresh outer event, then sends a sentinel.
+        let bob = Keys::generate();
+        let bob_client = connected_client(&url).await;
+        let rewrap_out = send_prepared_message(&bob_client, &channel_keys, own_inner, None)
+            .await
+            .unwrap();
+        assert!(!rewrap_out.success.is_empty());
+
+        let sentinel = ChannelMessageDraft::text("after-rewrap", vec![])
+            .prepare(&bob)
+            .await
+            .unwrap();
+        let sentinel_id: EventId = sentinel.id.into();
+        let sentinel_out = send_prepared_message(&bob_client, &channel_keys, sentinel, None)
+            .await
+            .unwrap();
+        assert!(!sentinel_out.success.is_empty());
+
+        let mut saw_rewrapped = false;
+        let mut saw_sentinel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_sentinel {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(ChannelRunnerEvent::ChatMessage { message_id, .. }))
+                    if message_id == own_inner_id =>
+                {
+                    saw_rewrapped = true;
+                }
+                Ok(Some(ChannelRunnerEvent::ChatMessage { message_id, .. }))
+                    if message_id == sentinel_id =>
+                {
+                    saw_sentinel = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        assert!(saw_sentinel, "expected sentinel message after rewrap");
+        assert!(
+            !saw_rewrapped,
+            "re-wrapped copy of our own published inner event must be deduplicated"
+        );
+    }
+
+    #[derive(Debug)]
+    struct ToggleWritePolicy {
+        accept: Arc<AtomicBool>,
+    }
+
+    impl WritePolicy for ToggleWritePolicy {
+        fn admit_event<'a>(
+            &'a self,
+            _event: &'a Event,
+            _addr: &'a std::net::SocketAddr,
+        ) -> BoxedFuture<'a, PolicyResult> {
+            Box::pin(async move {
+                if self.accept.load(Ordering::SeqCst) {
+                    PolicyResult::Accept
+                } else {
+                    PolicyResult::Reject("rejected for test".into())
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_publish_does_not_suppress_later_delivery() {
+        let accept = Arc::new(AtomicBool::new(false));
+        let relay = LocalRelay::new(RelayBuilder::default().write_policy(ToggleWritePolicy {
+            accept: accept.clone(),
+        }));
+        relay.run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x15; 16]));
+
+        let alice = Keys::generate();
+        let alice_client = connected_client(&url).await;
+        let (handle, mut rx) = ChannelRunner::new(channel_keys.clone())
+            .with_identity(test_identity(&alice, "alice"))
+            .unwrap()
+            .run(alice_client)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let inner = ChannelMessageDraft::text("retry me", vec![])
+            .prepare(&alice)
+            .await
+            .unwrap();
+        let inner_id: EventId = inner.id.into();
+
+        // First publish is rejected by relay.
+        let outcome = handle.publish_prepared(inner.clone()).await.unwrap();
+        assert!(!outcome.any_relay_success());
+
+        // Now relay accepts writes and the same inner event lands on the relay.
+        accept.store(true, Ordering::SeqCst);
+        let peer_client = connected_client(&url).await;
+        let out = send_prepared_message(&peer_client, &channel_keys, inner, None)
+            .await
+            .unwrap();
+        assert!(!out.success.is_empty());
+
+        let mut saw_event = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !saw_event {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(ChannelRunnerEvent::ChatMessage { message_id, .. }))
+                    if message_id == inner_id =>
+                {
+                    saw_event = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+
+        assert!(
+            saw_event,
+            "a rejected publish must not poison seen_inner_ids against later delivery"
+        );
     }
 }
