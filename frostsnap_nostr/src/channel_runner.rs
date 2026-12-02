@@ -228,6 +228,11 @@ pub enum ChannelRunnerEvent {
     /// Channel-infrastructure pass-through — see [`ChannelInfraEvent`].
     Channel(ChannelInfraEvent),
     CreationEventReceived,
+    /// The start-up replay is over. The local database has gone out, and so has a read of the
+    /// relays that was complete, or the last of a few tries when no read was. Sent once. A
+    /// lobby waits for it before it sends, so a new handle's clock has seen this member's
+    /// earlier messages.
+    ReplayComplete,
 }
 
 // =============================================================================
@@ -548,14 +553,23 @@ impl ChannelRunner {
                 find_creation_event(&initial_events, &conversation_key, &creation).is_some();
             let shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
-                let first = if read_in_full {
-                    CatchUp::default()
-                } else {
-                    catch_up(&client, &channel_keys, &creation, creation_known)
-                        .await
-                        .0
+                if !read_in_full
+                    && !initial_read(
+                        &client,
+                        &channel_keys,
+                        &creation,
+                        creation_known,
+                        &catch_up_tx,
+                    )
+                    .await
+                {
+                    return;
+                }
+                let replayed = CatchUp {
+                    initial: true,
+                    ..CatchUp::default()
                 };
-                if catch_up_tx.send(first).await.is_err() {
+                if catch_up_tx.send(replayed).await.is_err() {
                     return;
                 }
                 if let Some(init_event) = unsettled_init {
@@ -618,6 +632,8 @@ impl ChannelRunner {
                 }
             }
             let _ = replayed_tx.send(());
+            // The first catch-up read completes the start-up replay.
+            let mut replay_complete = false;
 
             loop {
                 tokio::select! {
@@ -762,6 +778,7 @@ impl ChannelRunner {
                         }
                     }
                     Some(catch_up) = catch_up_rx.recv() => {
+                        let first = catch_up.initial && !replay_complete;
                         if let Some((outer_event_id, inner_event)) = catch_up.published_init {
                             seen_ids.insert(outer_event_id);
                             process_inner_event_once(
@@ -794,6 +811,10 @@ impl ChannelRunner {
                                 )
                                 .await;
                             }
+                        }
+                        if first {
+                            replay_complete = true;
+                            let _ = event_tx.send(ChannelRunnerEvent::ReplayComplete).await;
                         }
                     }
                     notification = notifications.recv() => {
@@ -1573,6 +1594,45 @@ struct CatchUp {
     events: Events,
     /// This member's creation event, published because the channel had none.
     published_init: Option<(nostr_sdk::EventId, Event)>,
+    /// The start-up read is over, so the runner sends `ReplayComplete` after these events.
+    initial: bool,
+}
+
+/// How many times the start-up read tries the relays before it gives up on a full read.
+const INITIAL_READ_ATTEMPTS: u32 = 4;
+
+/// The first wait between start-up reads. Each later wait doubles.
+const INITIAL_READ_RETRY: Duration = Duration::from_secs(1);
+
+/// Reads the relays until one read is complete or the attempts run out, and hands every read's
+/// events to the runner as it goes. Returns false when the runner is gone.
+async fn initial_read(
+    client: &Client,
+    channel_keys: &ChannelKeys,
+    creation: &CreationRules,
+    mut creation_known: bool,
+    catch_up_tx: &mpsc::Sender<CatchUp>,
+) -> bool {
+    let conversation_key = ConversationKey::new(channel_keys.shared_secret);
+    let mut wait = INITIAL_READ_RETRY;
+    for attempt in 1..=INITIAL_READ_ATTEMPTS {
+        let (read, complete) = catch_up(client, channel_keys, creation, creation_known).await;
+        creation_known |= find_creation_event(&read.events, &conversation_key, creation).is_some();
+        if catch_up_tx.send(read).await.is_err() {
+            return false;
+        }
+        if complete {
+            return true;
+        }
+        if attempt < INITIAL_READ_ATTEMPTS {
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        }
+    }
+    tracing::warn!(
+        "the relays never gave a full read of the channel, so the runner goes on with what it has"
+    );
+    true
 }
 
 /// Reads the channel's history from the relays for the runner to replay. When the read was
@@ -1723,6 +1783,7 @@ async fn settle_creation(
                 return Some(CatchUp {
                     events,
                     published_init: published,
+                    ..CatchUp::default()
                 });
             }
         }
@@ -2198,6 +2259,33 @@ mod tests {
         )
         .await;
         assert_eq!(found.map(|event| event.id), Some(creation_outer.id));
+    }
+
+    #[tokio::test]
+    async fn replay_complete_waits_for_a_full_first_read() {
+        let refusals = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let relay = LocalRelay::new(
+            RelayBuilder::default()
+                .default_filter_limit(PAGED_QUERY_LIMIT * 2)
+                .query_policy(RefuseFirstPages { refusals }),
+        );
+        relay.run().await.unwrap();
+        let url = relay.url().await;
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x1f; 16]));
+        let started = tokio::time::Instant::now();
+        let (_handle, mut rx) = ChannelRunner::new(channel_keys)
+            .with_identity(test_identity(&Keys::generate(), "bob"))
+            .unwrap()
+            .run(connected_client(&url).await)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !matches!(rx.recv().await, Some(ChannelRunnerEvent::ReplayComplete)) {}
+        })
+        .await
+        .expect("a later read completes");
+        // The first read was refused, so the replay ends only after the retry a second later.
+        assert!(started.elapsed() >= INITIAL_READ_RETRY);
     }
 
     #[tokio::test]

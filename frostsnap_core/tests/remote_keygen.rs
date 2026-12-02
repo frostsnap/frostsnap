@@ -983,3 +983,115 @@ fn early_invalid_buffered_messages_do_not_deadlock_phase_transition() {
         .finalize_remote_keygen(keygen_id, TEST_ENCRYPTION_KEY, &mut rng2)
         .expect("DKG must complete cleanly despite early invalid buffered messages");
 }
+
+#[test]
+fn one_sender_cannot_crowd_out_other_early_messages() {
+    use frostsnap_core::test::TEST_ENCRYPTION_KEY;
+    use frostsnap_core::SessionHash;
+
+    let mut rng1 = ChaCha20Rng::seed_from_u64(202);
+    let mut run1 = Run::generate_remote(&[1, 1], &mut rng1);
+    let begin1 = BeginKeygen::new(
+        run1.all_device_ids(),
+        2,
+        "buffer cap".into(),
+        KeyPurpose::Test,
+        &mut rng1,
+    );
+    let keygen_id = begin1.keygen_id;
+    run1.start_remote_keygen(begin1, &mut rng1);
+
+    let mut all_broadcasts: Vec<RemoteKeygenMessage> = Vec::new();
+    run1.run_until(&mut DefaultEnv, &mut rng1, |run| {
+        for msg in &run.message_queue {
+            if let Send::Broadcast {
+                from,
+                payload: BroadcastPayload::RemoteKeygen(payload),
+                ..
+            } = msg
+            {
+                let rk = RemoteKeygenMessage {
+                    from: *from,
+                    payload: payload.clone(),
+                };
+                if !all_broadcasts.contains(&rk) {
+                    all_broadcasts.push(rk);
+                }
+            }
+        }
+        false
+    })
+    .unwrap();
+
+    let coord0_id = run1.coordinator_ids()[0];
+    let device0_id = run1.all_device_ids()[0];
+    let mut inputs_for_0 = Vec::new();
+    let mut certs_for_0 = Vec::new();
+    let mut acks_for_0 = Vec::new();
+    for msg in all_broadcasts {
+        if msg.from == coord0_id {
+            continue;
+        }
+        match msg.payload {
+            RemoteKeygenPayload::Input(_) => inputs_for_0.push(msg),
+            RemoteKeygenPayload::Certification(_) => certs_for_0.push(msg),
+            RemoteKeygenPayload::Ack(_) => acks_for_0.push(msg),
+        }
+    }
+
+    let mut rng2 = ChaCha20Rng::seed_from_u64(202);
+    let mut run2 = Run::generate_remote(&[1, 1], &mut rng2);
+    let begin2 = BeginKeygen::new(
+        run2.all_device_ids(),
+        2,
+        "buffer cap".into(),
+        KeyPurpose::Test,
+        &mut rng2,
+    );
+    let coord_ids = run2.coordinator_ids();
+    let local_devs = run2.participants[0].devices.keys().copied().collect();
+    let kp0 = run2.participants[0].keypair;
+    run2.participants[0]
+        .coordinator
+        .begin_remote_keygen(begin2, &coord_ids, &local_devs, kp0, &mut rng2)
+        .unwrap();
+
+    // One known device floods early Acks while coord 0 still waits for inputs.
+    for _ in 0..256 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(
+                keygen_id,
+                RemoteKeygenMessage {
+                    from: device0_id,
+                    payload: RemoteKeygenPayload::Ack(SessionHash([0xCC; 32])),
+                },
+            )
+            .unwrap();
+    }
+
+    // The other parties' early Certifications still fit in the buffer, so each one arrives once
+    // and the keygen finishes without any message sent twice.
+    for cert in certs_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, cert)
+            .unwrap();
+    }
+    for input in inputs_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, input)
+            .unwrap();
+    }
+    for ack in acks_for_0 {
+        run2.participants[0]
+            .coordinator
+            .apply_keygen_message(keygen_id, ack)
+            .unwrap();
+    }
+    run2.participants[0]
+        .coordinator
+        .finalize_remote_keygen(keygen_id, TEST_ENCRYPTION_KEY, &mut rng2)
+        .expect("a flood from one sender must not drop anyone else's early Certification");
+}

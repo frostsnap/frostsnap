@@ -4,6 +4,7 @@ use crate::channel_runner::{
     ChannelRunner, ChannelRunnerEvent, ChannelRunnerHandle, GroupMember, SendOutcome,
     BINCODE_CONFIG,
 };
+use crate::send_clock::SendClock;
 use crate::{EventId, PublicKey};
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -26,6 +27,17 @@ pub const KEYGEN_MESSAGE_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Maximum number of `e`-tags accepted on a `StartKeygen` event. Bounds
 /// per-event validation and on-demand relay lookups for untrusted inputs.
 const MAX_START_KEYGEN_E_TAGS: usize = 64;
+
+/// Starts the lobby keeps per author. Two show that the host started twice.
+const MAX_STARTS_KEPT: usize = 2;
+
+/// How long a held start waits before it looks for missing Registers again after a lookup
+/// came back incomplete. Each later wait doubles.
+const REGISTER_LOOKUP_RETRY: Duration = Duration::from_secs(5);
+
+/// How many timed lookups the lobby makes for missing Registers. A new Register still starts
+/// another lookup after these run out.
+const REGISTER_LOOKUP_RETRIES: u32 = 4;
 
 // =============================================================================
 // Wire types
@@ -264,17 +276,6 @@ impl ResolvedKeygen {
 }
 
 impl LobbyState {
-    fn upsert_joining(&mut self, author: PublicKey) {
-        self.participants
-            .entry(author)
-            .or_insert_with(|| ParticipantInfo {
-                pubkey: author,
-                status: ParticipantStatus::Joining,
-                devices: Vec::new(),
-                register_event_id: None,
-            });
-    }
-
     fn process_register(
         &mut self,
         author: PublicKey,
@@ -328,9 +329,8 @@ pub enum LobbyEvent {
         resolved: ResolvedKeygen,
         channel_keys: ChannelKeys,
     },
-    /// The initiator aborted the lobby with `CancelLobby`, or a selected
-    /// participant left after `StartKeygen`. Receivers should drop their handles.
-    Cancelled,
+    /// The lobby ended before the keygen did. Receivers should drop their handles.
+    Cancelled { reason: CancelReason },
     /// Every selected participant has published `AckKeygen` (or is the
     /// initiator, whose `StartKeygen` publication counts as the implicit
     /// ack). Consumers can now begin the DKG protocol on the subchannel.
@@ -340,6 +340,17 @@ pub enum LobbyEvent {
 // =============================================================================
 // Helpers
 // =============================================================================
+
+/// Why a keygen lobby ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelReason {
+    /// The host sent `CancelLobby`.
+    HostCancelled,
+    /// A member the host selected left after `StartKeygen`.
+    SelectedMemberLeft,
+    /// The host signed two different `StartKeygen` events, and members may have taken either.
+    HostEquivocated,
+}
 
 pub fn nostr_pubkey_to_device_id(pubkey: &PublicKey) -> DeviceId {
     let mut bytes = [0u8; 33];
@@ -523,12 +534,37 @@ impl LobbyClient {
         let event_loop_keys = local_nostr_keys.clone();
         let clock = Arc::new(SendClock::default());
         let event_loop_clock = clock.clone();
+        let own_start: Arc<Mutex<Option<PreparedStart>>> = Arc::default();
+        let event_loop_own_start = own_start.clone();
         tokio::spawn(async move {
             let mut lobby = LobbyState::default();
             // Latest member block from the runner (block pattern).
             let mut members: Vec<GroupMember> = Vec::new();
             let mut runtime = LobbyRuntime::default();
-            while let Some(event) = events.recv().await {
+            loop {
+                let retry_at = runtime.lookup_retry_at;
+                let event = tokio::select! {
+                    event = events.recv() => match event {
+                        Some(event) => event,
+                        None => break,
+                    },
+                    // A held start whose lookup came back incomplete looks again, whether or
+                    // not another Register arrives.
+                    _ = tokio::time::sleep_until(retry_at.unwrap_or_else(tokio::time::Instant::now)), if retry_at.is_some() => {
+                        runtime.lookup_retry_at = None;
+                        process_held_starts(
+                            &mut lobby,
+                            &members,
+                            &mut runtime,
+                            &sink,
+                            &client,
+                            &channel_keys,
+                            &event_loop_keys,
+                        )
+                        .await;
+                        continue;
+                    }
+                };
                 match event {
                     ChannelRunnerEvent::CreationEventReceived => {
                         if lobby.initiator.is_some() {
@@ -547,7 +583,8 @@ impl LobbyClient {
                                 event_loop_clock.observe(creation.created_at);
                             }
                             lobby.initiator = Some(creation_author);
-                            lobby.upsert_joining(creation_author);
+                            runtime.note_presence(creation_author, creation.created_at);
+                            refresh_member(&mut lobby, &runtime, creation_author);
                             match LobbyChannelMetadata::decode_content(&creation.content) {
                                 Ok(meta) => {
                                     lobby.key_name = Some(meta.key_name);
@@ -563,30 +600,40 @@ impl LobbyClient {
                             }
                             sink.send(snapshot(&lobby, &members));
 
-                            if has_initiator_cancel(&runtime.events_by_id, creation_author) {
-                                lobby.cancelled = true;
-                                sink.send(LobbyEvent::Cancelled);
-                            } else if !lobby.cancelled
-                                && lobby.keygen.is_none()
-                                && lobby.key_name.is_some()
-                                && lobby.purpose.is_some()
+                            runtime.created_at = Some(creation.created_at);
+                            // Starts from before this lobby no longer take up room.
+                            for starts in runtime.starts_by_author.values_mut() {
+                                starts.retain(|(_, at)| *at > creation.created_at);
+                            }
                             {
-                                for start in find_held_starts(&runtime, creation_author, None) {
-                                    if lobby.cancelled || lobby.keygen.is_some() {
-                                        break;
-                                    }
-                                    process_event(
-                                        &start,
-                                        &mut lobby,
-                                        &members,
-                                        &mut runtime,
-                                        &sink,
-                                        &client,
-                                        &channel_keys,
-                                        &event_loop_keys,
-                                    )
-                                    .await;
+                                let mut own = event_loop_own_start.lock().unwrap();
+                                if own.as_ref().is_some_and(|start| {
+                                    start.event.created_at <= creation.created_at
+                                }) {
+                                    *own = None;
                                 }
+                            }
+                            let reason = if has_initiator_cancel(&runtime, creation_author) {
+                                Some(CancelReason::HostCancelled)
+                            } else if runtime.started_twice(creation_author) {
+                                Some(CancelReason::HostEquivocated)
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = reason {
+                                lobby.cancelled = true;
+                                sink.send(LobbyEvent::Cancelled { reason });
+                            } else if lobby.key_name.is_some() && lobby.purpose.is_some() {
+                                process_held_starts(
+                                    &mut lobby,
+                                    &members,
+                                    &mut runtime,
+                                    &sink,
+                                    &client,
+                                    &channel_keys,
+                                    &event_loop_keys,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -596,6 +643,9 @@ impl LobbyClient {
                             // member sends sorts after it even from a new handle.
                             if inner_event.pubkey == event_loop_keys.public_key() {
                                 event_loop_clock.observe(inner_event.created_at);
+                                if runtime.is_this_lobbys(inner_event.created_at) {
+                                    remember_own_start(&event_loop_own_start, &inner_event);
+                                }
                             }
                             process_event(
                                 &inner_event,
@@ -628,23 +678,45 @@ impl LobbyClient {
                         }
                     }
                     ChannelRunnerEvent::ChatMessage { .. } => {}
+                    ChannelRunnerEvent::ReplayComplete => event_loop_clock.caught_up(),
                 }
             }
+            event_loop_clock.caught_up();
         });
 
         let handle = LobbyHandle {
             runner_handle,
             clock,
-            last_start: Arc::default(),
+            own_start,
+            start_lock: Arc::default(),
+            auto_presence: Arc::default(),
         };
 
         // Joiners publish Presence so others see them in `Joining` state
         // before they've picked devices. Hosts skip — they're already
-        // surfaced via the ChannelCreation handler upserting them.
+        // surfaced via the ChannelCreation handler upserting them. The
+        // Presence waits for the replay, so `run` returns without it. The
+        // task holds no handle, so dropping the last handle stops it and
+        // the runner.
         if !is_host {
-            if let Err(e) = handle.announce_presence(&local_nostr_keys).await {
-                tracing::warn!(error = %e, "failed to announce initial presence");
-            }
+            let (runner_handle, clock) = (handle.runner_handle.clone(), handle.clock.clone());
+            let task = tokio::spawn(async move {
+                let presence = async {
+                    let event = ChannelMessageDraft::app(
+                        KIND_FROSTSNAP_KEYGEN_LOBBY,
+                        &KeygenLobbyMessage::Presence,
+                        vec![],
+                    )?
+                    .created_at(clock.next().await)
+                    .prepare(&local_nostr_keys)
+                    .await?;
+                    runner_handle.dispatch_prepared(event).await
+                };
+                if let Err(e) = presence.await {
+                    tracing::warn!(error = %e, "failed to announce initial presence");
+                }
+            });
+            *handle.auto_presence.0.lock().unwrap() = Some(task);
         }
 
         Ok(handle)
@@ -659,50 +731,67 @@ impl LobbyClient {
 pub struct LobbyHandle {
     runner_handle: ChannelRunnerHandle,
     clock: Arc<SendClock>,
-    last_start: Arc<Mutex<Option<PreparedStart>>>,
+    /// This member's `StartKeygen`, built by this handle or replayed from an earlier one.
+    own_start: Arc<Mutex<Option<PreparedStart>>>,
+    /// Lets one `start_keygen` call build a start at a time.
+    start_lock: Arc<tokio::sync::Mutex<()>>,
+    auto_presence: Arc<AutoPresence>,
+}
+
+/// The Presence a joiner sends by itself once the replay is in. Dropping the last handle
+/// stops it before it goes out.
+#[derive(Default)]
+struct AutoPresence(Mutex<Option<tokio::task::JoinHandle<()>>>);
+
+impl AutoPresence {
+    /// Stops the automatic Presence, or waits for it when it already has a stamp, so a message
+    /// sent after this sorts after the Presence.
+    async fn settle(&self) {
+        let task = self.0.lock().unwrap().take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for AutoPresence {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.get_mut().unwrap().take() {
+            task.abort();
+        }
+    }
 }
 
 /// A signed `StartKeygen` and the selection it was built for.
+#[derive(Clone)]
 struct PreparedStart {
     author: nostr_sdk::PublicKey,
-    selection: Vec<(EventId, PublicKey)>,
+    /// The selected Registers, in the start's order.
+    selection: Vec<EventId>,
     threshold: u16,
     event: Event,
 }
 
-/// Hands out a strictly rising `created_at` for each lobby message this member sends.
-///
-/// Members keep each author's latest `Register` and `Leave` by `created_at`, which counts
-/// whole seconds. Without the clock a quick re-register or a leave and rejoin within one
-/// second would tie, and the tie would pick a winner by event id instead of the order the
-/// user chose. The lobby feeds it this member's own replayed and live messages, so a new
-/// handle after a burst still stamps past the burst.
-#[derive(Default)]
-struct SendClock {
-    last: Mutex<Option<Timestamp>>,
-}
-
-impl SendClock {
-    fn next(&self) -> Timestamp {
-        let mut last = self.last.lock().unwrap();
-        let now = Timestamp::now().as_secs();
-        let next = match *last {
-            Some(prev) => now.max(prev.as_secs() + 1),
-            None => now,
-        };
-        let next = Timestamp::from_secs(next);
-        *last = Some(next);
-        next
+/// Keeps `event` as this member's start when it's a `StartKeygen` and none is kept yet, so a
+/// new handle sends the start an earlier handle sent.
+fn remember_own_start(own_start: &Mutex<Option<PreparedStart>>, event: &Event) {
+    let mut own_start = own_start.lock().unwrap();
+    if own_start.is_some() {
+        return;
     }
-
-    /// Moves the clock past a message this member sent earlier, from this handle or an
-    /// earlier one, so the next message still sorts after that message.
-    fn observe(&self, sent_at: Timestamp) {
-        let mut last = self.last.lock().unwrap();
-        if last.is_none_or(|prev| sent_at > prev) {
-            *last = Some(sent_at);
-        }
-    }
+    let Ok(KeygenLobbyMessage::StartKeygen { threshold, .. }) = decode_bincode(event) else {
+        return;
+    };
+    let Ok(selection) = extract_strict_e_tags(event, MAX_START_KEYGEN_E_TAGS) else {
+        return;
+    };
+    *own_start = Some(PreparedStart {
+        author: event.pubkey,
+        selection,
+        threshold,
+        event: event.clone(),
+    });
 }
 
 impl LobbyHandle {
@@ -740,39 +829,46 @@ impl LobbyHandle {
     /// `ChannelKeys` the same way everyone else does: via a
     /// `LobbyEvent::KeygenResolved` on the sink.
     ///
-    /// A retry with the same selection publishes the same signed event again. Each new start
-    /// carries a new subchannel secret, so a second start after a relay stored the first
-    /// without confirming would split members between two keygens.
+    /// A retry with the same selection publishes the same signed event again, from this
+    /// handle or a new one, since the replay brings back the host's earlier start. Each new
+    /// start carries a new subchannel secret, and members cancel a lobby whose host sent two
+    /// different starts, so a start with another selection fails here.
     pub async fn start_keygen(
         &self,
         keys: &Keys,
         selected_coordinators: &[SelectedCoordinator],
         threshold: u16,
     ) -> Result<SendOutcome> {
-        let selection: Vec<_> = selected_coordinators
+        let selection: Vec<EventId> = selected_coordinators
             .iter()
-            .map(|selected| (selected.register_event_id, selected.pubkey))
+            .map(|selected| selected.register_event_id)
             .collect();
-        let cached = self.last_start.lock().unwrap().as_ref().and_then(|start| {
-            (start.author == keys.public_key()
-                && start.selection == selection
-                && start.threshold == threshold)
-                .then(|| start.event.clone())
-        });
-        let event = match cached {
-            Some(event) => event,
-            None => {
-                let invites = build_subchannel_invites(keys, selected_coordinators)?;
-                let msg = KeygenLobbyMessage::StartKeygen { invites, threshold };
-                let e_tags: Vec<EventId> = selection.iter().map(|(id, _)| *id).collect();
-                let event = self.prepare(keys, &msg, &e_tags).await?;
-                *self.last_start.lock().unwrap() = Some(PreparedStart {
-                    author: keys.public_key(),
-                    selection,
-                    threshold,
-                    event: event.clone(),
-                });
-                event
+        // The replay brings back a start from an earlier handle.
+        self.clock.wait_caught_up().await;
+        let event = {
+            let _building = self.start_lock.lock().await;
+            let kept = self.own_start.lock().unwrap().clone();
+            match kept {
+                Some(start) if start.author == keys.public_key() => {
+                    if start.selection != selection || start.threshold != threshold {
+                        return Err(anyhow::anyhow!(
+                            "This lobby already started a keygen with other devices or another threshold. Cancel the lobby and open a new one to change them."
+                        ));
+                    }
+                    start.event
+                }
+                _ => {
+                    let invites = build_subchannel_invites(keys, selected_coordinators)?;
+                    let msg = KeygenLobbyMessage::StartKeygen { invites, threshold };
+                    let event = self.prepare(keys, &msg, &selection).await?;
+                    *self.own_start.lock().unwrap() = Some(PreparedStart {
+                        author: keys.public_key(),
+                        selection,
+                        threshold,
+                        event: event.clone(),
+                    });
+                    event
+                }
             }
         };
         self.runner_handle.dispatch_prepared(event).await
@@ -781,6 +877,8 @@ impl LobbyHandle {
     /// Publish `Leave` so other participants remove us from their lobby
     /// view. Idempotent.
     pub async fn leave(&self, keys: &Keys) -> Result<SendOutcome> {
+        // A Presence stamped after this Leave would bring the member back.
+        self.auto_presence.settle().await;
         self.send(keys, &KeygenLobbyMessage::Leave, &[]).await
     }
 
@@ -825,7 +923,7 @@ impl LobbyHandle {
         e_tags: &[EventId],
     ) -> Result<Event> {
         ChannelMessageDraft::app(KIND_FROSTSNAP_KEYGEN_LOBBY, msg, e_tags.to_vec())?
-            .created_at(self.clock.next())
+            .created_at(self.clock.next().await)
             .prepare(keys)
             .await
     }
@@ -849,6 +947,16 @@ struct LobbyRuntime {
     events_by_id: HashMap<EventId, Event>,
     /// `StartKeygen` event IDs whose relay lookup for missing Registers completed.
     fetched_starts: HashSet<EventId>,
+    /// When held starts look on the relays again, after a lookup came back incomplete.
+    lookup_retry_at: Option<tokio::time::Instant>,
+    /// Timed lookups made so far.
+    lookup_retries: u32,
+    /// When the host created this lobby. A host message no newer than this comes from another
+    /// lobby, since the host's clock stamps its own messages after its creation event.
+    created_at: Option<Timestamp>,
+    /// Every `StartKeygen` each author signed, valid or not, with its time. Two per author are
+    /// enough to tell, so the lobby keeps no more.
+    starts_by_author: HashMap<PublicKey, Vec<(EventId, Timestamp)>>,
     /// True once `StartKeygen` both selected this coordinator and decrypted a
     /// valid subchannel invite (emitting [`LobbyEvent::KeygenResolved`]).
     keygen_resolved_locally: bool,
@@ -856,6 +964,108 @@ struct LobbyRuntime {
     /// per author so older out-of-order `Register` events cannot overwrite newer ones.
     /// See [`replaces_register`] for the order.
     register_order: HashMap<PublicKey, (nostr_sdk::Timestamp, nostr_sdk::EventId)>,
+    /// Event id and devices of each author's `Register` in `register_order`.
+    register_devices: HashMap<PublicKey, (EventId, Vec<DeviceRegistration>)>,
+    /// Each author's latest `Presence` by `created_at`.
+    presence_at: HashMap<PublicKey, Timestamp>,
+    /// Each author's latest `Leave` by `created_at`.
+    leave_at: HashMap<PublicKey, Timestamp>,
+    /// Ordering key `(created_at, event_id)` of each selected participant's
+    /// referenced `Register` once `StartKeygen` resolves, so a stale pre-rejoin
+    /// `Leave` arriving after `StartKeygen` does not cancel the round.
+    selected_reg_order: HashMap<PublicKey, (nostr_sdk::Timestamp, nostr_sdk::EventId)>,
+}
+
+impl LobbyRuntime {
+    /// Whether `host` signed two different starts. Members may have taken them in either
+    /// order and resolved to either one, so cancelling is the one answer every member reaches.
+    fn started_twice(&self, host: PublicKey) -> bool {
+        self.starts_by_author.get(&host).is_some_and(|starts| {
+            starts
+                .iter()
+                .filter(|(_, at)| self.is_this_lobbys(*at))
+                .count()
+                > 1
+        })
+    }
+
+    /// Whether a host message stamped `at` belongs to this lobby. Someone invited to two of
+    /// the host's lobbies can copy the host's signed messages from one into the other, and
+    /// only the time tells them apart.
+    fn is_this_lobbys(&self, at: Timestamp) -> bool {
+        self.created_at.is_none_or(|created_at| at > created_at)
+    }
+
+    fn note_presence(&mut self, author: PublicKey, at: Timestamp) {
+        let latest = self.presence_at.entry(author).or_insert(at);
+        *latest = (*latest).max(at);
+    }
+
+    fn note_leave(&mut self, author: PublicKey, at: Timestamp) {
+        let latest = self.leave_at.entry(author).or_insert(at);
+        *latest = (*latest).max(at);
+    }
+
+    /// Keeps the Register if it's the author's latest, and returns whether it was.
+    fn note_register(
+        &mut self,
+        author: PublicKey,
+        order: (Timestamp, nostr_sdk::EventId),
+        devices: &[DeviceRegistration],
+    ) -> bool {
+        let is_newer = self
+            .register_order
+            .get(&author)
+            .is_none_or(|existing| replaces_register(order, *existing));
+        if is_newer {
+            self.register_order.insert(author, order);
+            self.register_devices
+                .insert(author, (order.1.into(), devices.to_vec()));
+        }
+        is_newer
+    }
+}
+
+/// Sets `author`'s lobby entry from their latest Presence, Register and Leave, so membership
+/// comes out the same in any delivery order. A Register or a Presence counts only when it's
+/// newer than the author's latest Leave. A Leave in the same second wins, the same rule a
+/// `StartKeygen` applies to its selected members. A Presence never downgrades a Register that
+/// counts. Returns whether the entry changed.
+fn refresh_member(lobby: &mut LobbyState, runtime: &LobbyRuntime, author: PublicKey) -> bool {
+    let left_at = runtime.leave_at.get(&author).copied();
+    let after_leave = |at: Timestamp| left_at.is_none_or(|left| at > left);
+    let entry_key = |lobby: &LobbyState| {
+        lobby
+            .participants
+            .get(&author)
+            .map(|p| (p.status, p.register_event_id))
+    };
+    let before = entry_key(lobby);
+    let register = runtime
+        .register_order
+        .get(&author)
+        .filter(|(at, _)| after_leave(*at))
+        .and_then(|_| runtime.register_devices.get(&author));
+    if let Some((register_id, devices)) = register {
+        lobby.process_register(author, *register_id, devices.clone());
+    } else if runtime
+        .presence_at
+        .get(&author)
+        .is_some_and(|at| after_leave(*at))
+    {
+        lobby.participants.insert(
+            author,
+            ParticipantInfo {
+                pubkey: author,
+                status: ParticipantStatus::Joining,
+                devices: Vec::new(),
+                register_event_id: None,
+            },
+        );
+    } else {
+        lobby.participants.remove(&author);
+    }
+    before != entry_key(lobby)
 }
 
 /// Whether a `Register` ordered at `candidate` replaces the author's `Register` at `current`.
@@ -911,10 +1121,42 @@ fn find_held_starts(
     candidates.into_iter().cloned().collect()
 }
 
-fn has_initiator_cancel(events_by_id: &HashMap<EventId, Event>, initiator: PublicKey) -> bool {
-    events_by_id.values().any(|event| {
+/// Tries the host's held starts, oldest first, until one resolves.
+async fn process_held_starts(
+    lobby: &mut LobbyState,
+    members: &[GroupMember],
+    runtime: &mut LobbyRuntime,
+    sink: &impl Sink<LobbyEvent>,
+    client: &Client,
+    channel_keys: &ChannelKeys,
+    local_nostr_keys: &Keys,
+) {
+    let Some(initiator) = lobby.initiator else {
+        return;
+    };
+    for start in find_held_starts(runtime, initiator, None) {
+        if lobby.cancelled || lobby.keygen.is_some() {
+            break;
+        }
+        process_event(
+            &start,
+            lobby,
+            members,
+            runtime,
+            sink,
+            client,
+            channel_keys,
+            local_nostr_keys,
+        )
+        .await;
+    }
+}
+
+fn has_initiator_cancel(runtime: &LobbyRuntime, initiator: PublicKey) -> bool {
+    runtime.events_by_id.values().any(|event| {
         event.kind == KIND_FROSTSNAP_KEYGEN_LOBBY
             && PublicKey::from(event.pubkey) == initiator
+            && runtime.is_this_lobbys(event.created_at)
             && matches!(decode_bincode(event), Ok(KeygenLobbyMessage::CancelLobby))
     })
 }
@@ -993,11 +1235,35 @@ async fn process_event(
         }
     };
 
+    if let KeygenLobbyMessage::StartKeygen { .. } = msg {
+        let starts = runtime.starts_by_author.entry(author).or_default();
+        if starts.len() < MAX_STARTS_KEPT
+            && !starts.iter().any(|(id, _)| *id == event_id)
+            && runtime
+                .created_at
+                .is_none_or(|created_at| inner_event.created_at > created_at)
+        {
+            starts.push((event_id, inner_event.created_at));
+        }
+    }
+    if lobby
+        .initiator
+        .is_some_and(|initiator| runtime.started_twice(initiator))
+    {
+        tracing::warn!(event_id = %event_id, "the host signed two different starts, so the lobby is cancelled");
+        lobby.cancelled = true;
+        sink.send(LobbyEvent::Cancelled {
+            reason: CancelReason::HostEquivocated,
+        });
+        return;
+    }
+
     let is_initiator = lobby.initiator.as_ref() == Some(&author);
 
     match msg {
         KeygenLobbyMessage::Presence => {
-            lobby.upsert_joining(author);
+            runtime.note_presence(author, inner_event.created_at);
+            refresh_member(lobby, runtime, author);
             sink.send(snapshot(lobby, members));
         }
         KeygenLobbyMessage::Register { devices } => {
@@ -1006,13 +1272,9 @@ async fn process_event(
                 return;
             }
             let order = (inner_event.created_at, inner_event.id);
-            let is_newer = runtime
-                .register_order
-                .get(&author)
-                .is_none_or(|existing| replaces_register(order, *existing));
-            if is_newer {
-                runtime.register_order.insert(author, order);
-                lobby.process_register(author, event_id, devices);
+            if runtime.note_register(author, order, &devices)
+                && refresh_member(lobby, runtime, author)
+            {
                 sink.send(snapshot(lobby, members));
             }
             // A start that arrived before this Register was held back; retry matching
@@ -1044,10 +1306,12 @@ async fn process_event(
                 tracing::warn!(event_id = %event_id, author = %author, "StartKeygen from non-initiator, ignoring");
                 return;
             }
-            // The first start wins. A host can retry a start that a relay stored without
-            // confirming, and taking the retry would drop the acks already given.
+            if !runtime.is_this_lobbys(inner_event.created_at) {
+                tracing::warn!(event_id = %event_id, "StartKeygen from before this lobby, ignoring");
+                return;
+            }
+            // A held start can come round again once it resolved.
             if lobby.keygen.is_some() {
-                tracing::warn!(event_id = %event_id, "StartKeygen after a keygen already started, ignoring");
                 return;
             }
             // `key_name` and `purpose` ride on the `ChannelCreation`
@@ -1084,9 +1348,16 @@ async fn process_event(
                 .collect();
             if !missing_ids.is_empty() && !runtime.fetched_starts.contains(&event_id) {
                 let lookup = fetch_inner_events(client, channel_keys, &missing_ids).await;
-                // A lookup that failed or ran out of time runs again on the next Register.
+                // A lookup that failed or ran out of time runs again on the next Register or
+                // after a short wait, whichever comes first.
                 if lookup.complete {
                     runtime.fetched_starts.insert(event_id);
+                } else if runtime.lookup_retry_at.is_none()
+                    && runtime.lookup_retries < REGISTER_LOOKUP_RETRIES
+                {
+                    let wait = REGISTER_LOOKUP_RETRY * 2u32.pow(runtime.lookup_retries);
+                    runtime.lookup_retries += 1;
+                    runtime.lookup_retry_at = Some(tokio::time::Instant::now() + wait);
                 }
                 for inner in lookup.found {
                     runtime.events_by_id.insert(inner.id.into(), inner);
@@ -1147,20 +1418,18 @@ async fn process_event(
                 return;
             }
 
-            // If a selected participant published `Leave` after the exact `Register`
-            // referenced by this `StartKeygen`, and that `Leave` arrived before
-            // `StartKeygen`, cancel immediately rather than resurrecting the departed
-            // member and spinning up DKG.
-            let selected_left = runtime.events_by_id.values().any(|ev| {
-                if ev.kind != KIND_FROSTSNAP_KEYGEN_LOBBY {
-                    return false;
-                }
-                let leave_author = PublicKey::from(ev.pubkey);
-                let Some(&reg_order) = selected_reg_order.get(&leave_author) else {
-                    return false;
-                };
-                (ev.created_at, ev.id) > reg_order
-                    && matches!(decode_bincode(ev), Ok(KeygenLobbyMessage::Leave))
+            // If a selected participant published `Leave` at or after the timestamp of
+            // the `Register` referenced by this `StartKeygen`, and that `Leave` arrived
+            // before `StartKeygen`, cancel immediately rather than resurrecting the
+            // departed member and spinning up DKG. A Leave older than the Register is a
+            // pre-rejoin Leave and doesn't count. Honest members never send a Register and
+            // a Leave in the same second (see `SendClock`), and a tie from anyone else
+            // counts as a Leave.
+            let selected_left = selected_reg_order.iter().any(|(member, (reg_ts, _))| {
+                runtime
+                    .leave_at
+                    .get(member)
+                    .is_some_and(|left_at| left_at >= reg_ts)
             });
             if selected_left {
                 tracing::info!(
@@ -1168,7 +1437,9 @@ async fn process_event(
                     "selected participant left after referenced Register; cancelling lobby"
                 );
                 lobby.cancelled = true;
-                sink.send(LobbyEvent::Cancelled);
+                sink.send(LobbyEvent::Cancelled {
+                    reason: CancelReason::SelectedMemberLeft,
+                });
                 return;
             }
 
@@ -1176,14 +1447,21 @@ async fn process_event(
             // the selected set, even when their `Register` was fetched
             // on-demand via the relay (e.g. we joined late and never saw it
             // land live). Without this, the FFI's `pending.participants`
-            // filter_map would silently drop them.
+            // filter_map would silently drop them. The fetched Register goes through
+            // the same order as a live one, so an older Register arriving later can't
+            // overwrite a newer one, and a selected Register older than the member's
+            // latest Register doesn't replace that one in `participants`.
             let participants = registers
                 .into_iter()
-                .map(|(pubkey, reg_id, devices)| {
-                    lobby.process_register(pubkey, reg_id, devices.clone());
+                .map(|(pubkey, _, devices)| {
+                    if let Some(&reg_order) = selected_reg_order.get(&pubkey) {
+                        runtime.note_register(pubkey, reg_order, &devices);
+                    }
+                    refresh_member(lobby, runtime, pubkey);
                     SelectedParticipant { pubkey, devices }
                 })
                 .collect();
+            runtime.selected_reg_order = selected_reg_order;
 
             // Resolve the keygen for *every* receiver, selected or
             // not. The participants list, threshold, and event id are
@@ -1288,12 +1566,31 @@ async fn process_event(
             // still in `keygen.participants`), and consumers are
             // supposed to drop the handle on `Cancelled` anyway.
             // One terminal event, no race.
+            runtime.note_leave(author, inner_event.created_at);
             let was_selected = lobby.keygen.as_ref().is_some_and(|r| r.includes(&author));
-            let removed = lobby.participants.remove(&author).is_some();
             if was_selected {
+                // Ignore a stale pre-rejoin Leave strictly older than the
+                // participant's selected Register (same-second Leave still cancels).
+                if runtime
+                    .selected_reg_order
+                    .get(&author)
+                    .is_some_and(|(reg_ts, _)| inner_event.created_at < *reg_ts)
+                {
+                    tracing::info!(
+                        event_id = %event_id,
+                        %author,
+                        "ignoring stale Leave older than selected Register"
+                    );
+                    return;
+                }
+                lobby.participants.remove(&author);
                 lobby.cancelled = true;
-                sink.send(LobbyEvent::Cancelled);
-            } else if removed {
+                sink.send(LobbyEvent::Cancelled {
+                    reason: CancelReason::SelectedMemberLeft,
+                });
+            } else if refresh_member(lobby, runtime, author) {
+                // Before StartKeygen, or for an unselected member, a Leave older than the
+                // member's latest Register or Presence changes nothing.
                 sink.send(snapshot(lobby, members));
             }
         }
@@ -1302,8 +1599,14 @@ async fn process_event(
                 tracing::warn!(event_id = %event_id, author = %author, "CancelLobby from non-initiator, ignoring");
                 return;
             }
+            if !runtime.is_this_lobbys(inner_event.created_at) {
+                tracing::warn!(event_id = %event_id, "CancelLobby from before this lobby, ignoring");
+                return;
+            }
             lobby.cancelled = true;
-            sink.send(LobbyEvent::Cancelled);
+            sink.send(LobbyEvent::Cancelled {
+                reason: CancelReason::HostCancelled,
+            });
         }
     }
 }
@@ -1471,38 +1774,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn held_starts_resolve_to_the_earliest() {
+    async fn two_host_starts_cancel_the_lobby_in_every_order() {
         let members = TwoMembers::new().await;
         let starts = [members.start(1).await, members.start(2).await];
-        let earliest = starts
-            .iter()
-            .min_by_key(|event| (event.created_at, event.id))
-            .unwrap();
-
-        for order in [[0, 1], [1, 0]] {
-            let (lobby, _) = members
-                .joiner_processes(&[
-                    &members.host_register,
-                    &starts[order[0]],
-                    &starts[order[1]],
-                    &members.joiner_register,
-                ])
-                .await;
-            assert_eq!(
-                lobby.keygen.unwrap().keygen_event_id,
-                EventId::from(earliest.id)
-            );
+        let events = [
+            &members.host_register,
+            &starts[0],
+            &starts[1],
+            &members.joiner_register,
+        ];
+        for order in permutations(&events) {
+            let (lobby, emitted) = members.joiner_processes(&order).await;
+            assert!(lobby.cancelled);
+            assert!(emitted.iter().any(|e| matches!(
+                e,
+                LobbyEvent::Cancelled {
+                    reason: CancelReason::HostEquivocated
+                }
+            )));
         }
     }
 
     #[tokio::test]
-    async fn retried_start_keeps_the_first_and_its_acks() {
+    async fn a_host_start_after_a_resolved_one_cancels_the_lobby() {
         let members = TwoMembers::new().await;
         let first = members.start(2).await;
         let ack = members.ack(&first).await;
         let retry = members.start(1).await;
 
-        let (lobby, _) = members
+        let (lobby, emitted) = members
             .joiner_processes(&[
                 &members.host_register,
                 &members.joiner_register,
@@ -1512,9 +1812,13 @@ mod tests {
             ])
             .await;
 
-        let keygen = lobby.keygen.unwrap();
-        assert_eq!(keygen.keygen_event_id, EventId::from(first.id));
-        assert!(keygen.all_acked());
+        assert!(lobby.cancelled);
+        assert!(emitted.iter().any(|e| matches!(
+            e,
+            LobbyEvent::Cancelled {
+                reason: CancelReason::HostEquivocated
+            }
+        )));
     }
 
     #[test]
@@ -2199,6 +2503,41 @@ mod tests {
         .await;
         assert!(lobby.keygen.is_none());
         assert!(!runtime.fetched_starts.contains(&EventId::from(start.id)));
+        assert!(
+            runtime.lookup_retry_at.is_some(),
+            "the lobby schedules another lookup without waiting for a Register"
+        );
+
+        // When the retry fires, the relays answer and the start resolves, with no new
+        // Register in between.
+        let relay = nostr_relay_builder::MockRelay::run().await.unwrap();
+        let client = Client::builder().build();
+        client.add_relay(relay.url().await).await.unwrap();
+        client.connect().await;
+        for register in [&members.host_register, &members.joiner_register] {
+            crate::channel_runner::send_prepared_message(
+                &client,
+                &channel_keys,
+                register.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        process_held_starts(
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &client,
+            &channel_keys,
+            &members.host,
+        )
+        .await;
+        assert_eq!(
+            lobby.keygen.map(|keygen| keygen.keygen_event_id),
+            Some(EventId::from(start.id))
+        );
     }
 
     #[tokio::test]
@@ -2448,7 +2787,9 @@ mod tests {
             "Leave after referenced Register arriving before StartKeygen must cancel"
         );
         assert!(lobby1.keygen.is_none());
-        assert!(emitted1.iter().any(|e| matches!(e, LobbyEvent::Cancelled)));
+        assert!(emitted1
+            .iter()
+            .any(|e| matches!(e, LobbyEvent::Cancelled { .. })));
         assert!(!emitted1
             .iter()
             .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })));
@@ -2523,7 +2864,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wedged_invalid_held_start_does_not_block_valid_successor() {
+    async fn an_invalid_host_start_still_counts_as_a_start() {
         let members = TwoMembers::new().await;
         let selected = vec![
             SelectedCoordinator {
@@ -2536,8 +2877,9 @@ mod tests {
             },
         ];
         let e_tags: Vec<EventId> = selected.iter().map(|s| s.register_event_id).collect();
-        // Earlier invalid StartKeygen (impossible threshold 99) arrives before joiner_register.
-        let bad_earlier = lobby_event_at(
+        // A start no member can resolve (threshold 99) and a valid one. Whether a member
+        // drops the bad one first or resolves the good one first, both count.
+        let bad = lobby_event_at(
             &members.host,
             KeygenLobbyMessage::StartKeygen {
                 invites: build_subchannel_invites(&members.host, &selected).unwrap(),
@@ -2547,8 +2889,7 @@ mod tests {
             100,
         )
         .await;
-        // Later valid StartKeygen also arrives before joiner_register.
-        let good_later = lobby_event_at(
+        let good = lobby_event_at(
             &members.host,
             KeygenLobbyMessage::StartKeygen {
                 invites: build_subchannel_invites(&members.host, &selected).unwrap(),
@@ -2559,22 +2900,23 @@ mod tests {
         )
         .await;
 
-        let (lobby, emitted) = members
-            .joiner_processes(&[
+        for order in [
+            [
                 &members.host_register,
-                &bad_earlier,
-                &good_later,
                 &members.joiner_register,
-            ])
-            .await;
-
-        let resolved = lobby
-            .keygen
-            .expect("valid successor StartKeygen must resolve after invalid earlier start fails");
-        assert_eq!(resolved.keygen_event_id, good_later.id.into());
-        assert!(emitted
-            .iter()
-            .any(|e| matches!(e, LobbyEvent::KeygenResolved { .. })));
+                &bad,
+                &good,
+            ],
+            [
+                &members.host_register,
+                &members.joiner_register,
+                &good,
+                &bad,
+            ],
+        ] {
+            let (lobby, _) = members.joiner_processes(&order).await;
+            assert!(lobby.cancelled);
+        }
     }
 
     #[tokio::test]
@@ -2616,15 +2958,6 @@ mod tests {
             let info = &lobby.participants[&PublicKey::from(joiner.public_key())];
             assert_eq!(info.register_event_id, Some(lower.id.into()));
         }
-    }
-
-    #[test]
-    fn send_clock_gives_each_message_a_later_second() {
-        let clock = SendClock::default();
-        let before = Timestamp::now();
-        let stamps: Vec<_> = (0..4).map(|_| clock.next()).collect();
-        assert!(stamps[0] >= before);
-        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[tokio::test]
@@ -2697,5 +3030,530 @@ mod tests {
             "older out-of-order Register must not overwrite newer ParticipantInfo"
         );
         assert_eq!(info.devices[0].device_id, valid_device_id(41));
+    }
+
+    /// Every order of `items`, by Heap's algorithm.
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        fn heap<T: Clone>(k: usize, items: &mut Vec<T>, out: &mut Vec<Vec<T>>) {
+            if k <= 1 {
+                out.push(items.clone());
+                return;
+            }
+            for i in 0..k {
+                heap(k - 1, items, out);
+                let swap = if k.is_multiple_of(2) { i } else { 0 };
+                items.swap(swap, k - 1);
+            }
+        }
+        let mut out = Vec::new();
+        heap(items.len(), &mut items.to_vec(), &mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn membership_is_the_same_in_every_delivery_order() {
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        let joiner_pk = PublicKey::from(joiner.public_key());
+        let register = |ts: u64| {
+            lobby_event_at(
+                &joiner,
+                KeygenLobbyMessage::Register {
+                    devices: vec![DeviceRegistration {
+                        device_id: valid_device_id(60 + ts as u32),
+                        name: format!("d-{ts}"),
+                        kind: DeviceKind::Frostsnap,
+                    }],
+                },
+                vec![],
+                ts,
+            )
+        };
+        let presence = |ts| lobby_event_at(&joiner, KeygenLobbyMessage::Presence, vec![], ts);
+        let leave = |ts| lobby_event_at(&joiner, KeygenLobbyMessage::Leave, vec![], ts);
+        let r11 = register(11).await;
+        let r13 = register(13).await;
+        type Membership = Option<(ParticipantStatus, Option<EventId>)>;
+        let cases: Vec<(Vec<Event>, Membership)> = vec![
+            // A Leave after the Register removes the member.
+            (vec![presence(10).await, r11.clone(), leave(12).await], None),
+            // A Presence after the Leave brings the member back, without the old Register.
+            (
+                vec![
+                    presence(10).await,
+                    r11.clone(),
+                    leave(12).await,
+                    presence(13).await,
+                ],
+                Some((ParticipantStatus::Joining, None)),
+            ),
+            // A Register after the Leave brings the member back with that Register, and a
+            // Presence never downgrades the member.
+            (
+                vec![
+                    r11.clone(),
+                    leave(12).await,
+                    r13.clone(),
+                    presence(13).await,
+                ],
+                Some((ParticipantStatus::Ready, Some(r13.id.into()))),
+            ),
+            // A Leave in the same second as the Register wins.
+            (vec![register(12).await, leave(12).await], None),
+        ];
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x48; 16]));
+        for (events, expected) in cases {
+            for order in permutations(&events) {
+                let mut lobby = LobbyState {
+                    initiator: Some(host.public_key().into()),
+                    ..Default::default()
+                };
+                let mut runtime = LobbyRuntime::default();
+                for event in &order {
+                    process_event(
+                        event,
+                        &mut lobby,
+                        &[],
+                        &mut runtime,
+                        &(),
+                        &Client::default(),
+                        &channel_keys,
+                        &host,
+                    )
+                    .await;
+                }
+                let membership = lobby
+                    .participants
+                    .get(&joiner_pk)
+                    .map(|p| (p.status, p.register_event_id));
+                assert_eq!(membership, expected, "delivery order {order:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_pre_rejoin_leave_after_start_or_rejoin_is_ignored() {
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        let host_pk: PublicKey = host.public_key().into();
+        let joiner_pk: PublicKey = joiner.public_key().into();
+
+        let make_reg = |k: &Keys, dev_i: u32, ts: u64| {
+            let k = k.clone();
+            async move {
+                lobby_event_at(
+                    &k,
+                    KeygenLobbyMessage::Register {
+                        devices: vec![DeviceRegistration {
+                            device_id: valid_device_id(dev_i),
+                            name: format!("d-{dev_i}"),
+                            kind: DeviceKind::Frostsnap,
+                        }],
+                    },
+                    vec![],
+                    ts,
+                )
+                .await
+            }
+        };
+
+        let host_reg = make_reg(&host, 50, 100).await;
+        let joiner_reg1 = make_reg(&joiner, 51, 100).await;
+        let stale_leave = lobby_event_at(&joiner, KeygenLobbyMessage::Leave, vec![], 105).await;
+        let joiner_reg2 = make_reg(&joiner, 52, 110).await;
+
+        let selected = vec![
+            SelectedCoordinator {
+                register_event_id: host_reg.id.into(),
+                pubkey: host_pk,
+            },
+            SelectedCoordinator {
+                register_event_id: joiner_reg2.id.into(),
+                pubkey: joiner_pk,
+            },
+        ];
+        let start = lobby_event_at(
+            &host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&host, &selected).unwrap(),
+                threshold: 2,
+            },
+            selected.iter().map(|s| s.register_event_id).collect(),
+            112,
+        )
+        .await;
+
+        let channel_keys =
+            ChannelKeys::from_access_structure_id(&frostsnap_core::AccessStructureId([0; 32]));
+
+        // Case 1: Stale Leave(105) arrives AFTER StartKeygen(112, R2(110)) -> must NOT cancel.
+        let mut lobby = LobbyState {
+            initiator: Some(host_pk),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let mut runtime = LobbyRuntime::default();
+        for ev in [&host_reg, &joiner_reg1, &joiner_reg2, &start, &stale_leave] {
+            process_event(
+                ev,
+                &mut lobby,
+                &[],
+                &mut runtime,
+                &(),
+                &Client::default(),
+                &channel_keys,
+                &joiner,
+            )
+            .await;
+        }
+        assert!(
+            !lobby.cancelled,
+            "stale pre-rejoin Leave(105) delivered after StartKeygen(R2@110) must not cancel"
+        );
+        assert!(lobby.participants.contains_key(&joiner_pk));
+
+        // Case 2: Before StartKeygen, stale Leave(105) arriving AFTER Register2(110) must not remove joiner.
+        let mut lobby_pre = LobbyState {
+            initiator: Some(host_pk),
+            ..Default::default()
+        };
+        let mut runtime_pre = LobbyRuntime::default();
+        for ev in [&joiner_reg2, &stale_leave] {
+            process_event(
+                ev,
+                &mut lobby_pre,
+                &[],
+                &mut runtime_pre,
+                &(),
+                &Client::default(),
+                &channel_keys,
+                &host,
+            )
+            .await;
+        }
+        assert!(
+            lobby_pre.participants.contains_key(&joiner_pk),
+            "stale Leave(105) must not evict newer Register2(110) from participants"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_keygen_fetched_register_prevents_older_register_overwrite() {
+        use crate::channel_runner::send_prepared_message;
+        use nostr_relay_builder::MockRelay;
+
+        let relay = MockRelay::run().await.unwrap();
+        let url = relay.url().await;
+        let client = Client::builder().build();
+        client.add_relay(&url).await.unwrap();
+        client.connect().await;
+
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        let host_pk: PublicKey = host.public_key().into();
+        let joiner_pk: PublicKey = joiner.public_key().into();
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x47; 16]));
+
+        let host_reg = lobby_event_at(
+            &host,
+            KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: valid_device_id(60),
+                    name: "host-dev".into(),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            },
+            vec![],
+            200,
+        )
+        .await;
+        let joiner_new_reg = lobby_event_at(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: valid_device_id(61),
+                    name: "new-dev".into(),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            },
+            vec![],
+            200,
+        )
+        .await;
+        let joiner_old_reg = lobby_event_at(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![DeviceRegistration {
+                    device_id: valid_device_id(62),
+                    name: "old-dev".into(),
+                    kind: DeviceKind::Frostsnap,
+                }],
+            },
+            vec![],
+            100,
+        )
+        .await;
+
+        // Publish only the newer registers to the relay; StartKeygen fetches them on demand.
+        send_prepared_message(&client, &channel_keys, host_reg.clone(), None)
+            .await
+            .unwrap();
+        send_prepared_message(&client, &channel_keys, joiner_new_reg.clone(), None)
+            .await
+            .unwrap();
+
+        let selected = vec![
+            SelectedCoordinator {
+                register_event_id: host_reg.id.into(),
+                pubkey: host_pk,
+            },
+            SelectedCoordinator {
+                register_event_id: joiner_new_reg.id.into(),
+                pubkey: joiner_pk,
+            },
+        ];
+        let start = lobby_event_at(
+            &host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&host, &selected).unwrap(),
+                threshold: 2,
+            },
+            selected.iter().map(|s| s.register_event_id).collect(),
+            205,
+        )
+        .await;
+
+        let mut lobby = LobbyState {
+            initiator: Some(host_pk),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let mut runtime = LobbyRuntime::default();
+        process_event(
+            &start,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &client,
+            &channel_keys,
+            &joiner,
+        )
+        .await;
+        assert!(lobby.keygen.is_some());
+
+        // Now an older Register(t=100) arrives late; it must NOT overwrite fetched Register(t=200).
+        process_event(
+            &joiner_old_reg,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &client,
+            &channel_keys,
+            &joiner,
+        )
+        .await;
+        let info = &lobby.participants[&joiner_pk];
+        assert_eq!(
+            info.register_event_id,
+            Some(joiner_new_reg.id.into()),
+            "older Register arriving after StartKeygen fetched a newer one must not overwrite ParticipantInfo"
+        );
+        assert_eq!(info.devices[0].device_id, valid_device_id(61));
+    }
+
+    #[tokio::test]
+    async fn start_keygen_selecting_an_older_register_keeps_the_newer_one_in_participants() {
+        let host = Keys::generate();
+        let joiner = Keys::generate();
+        let host_pk: PublicKey = host.public_key().into();
+        let joiner_pk: PublicKey = joiner.public_key().into();
+        let register = |seed: u32| KeygenLobbyMessage::Register {
+            devices: vec![DeviceRegistration {
+                device_id: valid_device_id(seed),
+                name: format!("d-{seed}"),
+                kind: DeviceKind::Frostsnap,
+            }],
+        };
+        let host_reg = lobby_event_at(&host, register(70), vec![], 100).await;
+        let joiner_old = lobby_event_at(&joiner, register(71), vec![], 100).await;
+        let joiner_new = lobby_event_at(&joiner, register(72), vec![], 110).await;
+        let selected = vec![
+            SelectedCoordinator {
+                register_event_id: host_reg.id.into(),
+                pubkey: host_pk,
+            },
+            SelectedCoordinator {
+                register_event_id: joiner_old.id.into(),
+                pubkey: joiner_pk,
+            },
+        ];
+        let start = lobby_event_at(
+            &host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: build_subchannel_invites(&host, &selected).unwrap(),
+                threshold: 2,
+            },
+            selected.iter().map(|s| s.register_event_id).collect(),
+            120,
+        )
+        .await;
+
+        let mut lobby = LobbyState {
+            initiator: Some(host_pk),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let mut runtime = LobbyRuntime::default();
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x49; 16]));
+        for event in [&host_reg, &joiner_old, &joiner_new, &start] {
+            process_event(
+                event,
+                &mut lobby,
+                &[],
+                &mut runtime,
+                &(),
+                &Client::default(),
+                &channel_keys,
+                &joiner,
+            )
+            .await;
+        }
+        let resolved = lobby.keygen.as_ref().expect("the start resolves");
+        assert_eq!(
+            resolved.participants[1].devices[0].device_id,
+            valid_device_id(71)
+        );
+        let info = &lobby.participants[&joiner_pk];
+        assert_eq!(info.register_event_id, Some(joiner_new.id.into()));
+        assert_eq!(info.devices[0].device_id, valid_device_id(72));
+    }
+
+    #[tokio::test]
+    async fn host_messages_from_before_this_lobby_are_ignored() {
+        let members = TwoMembers::new().await;
+        let selected = vec![
+            SelectedCoordinator {
+                register_event_id: members.host_register.id.into(),
+                pubkey: members.host.public_key().into(),
+            },
+            SelectedCoordinator {
+                register_event_id: members.joiner_register.id.into(),
+                pubkey: members.joiner.public_key().into(),
+            },
+        ];
+        let e_tags: Vec<EventId> = selected.iter().map(|s| s.register_event_id).collect();
+        let start_at = |at: u64| {
+            let (host, selected, e_tags) = (members.host.clone(), selected.clone(), e_tags.clone());
+            async move {
+                lobby_event_at(
+                    &host,
+                    KeygenLobbyMessage::StartKeygen {
+                        invites: build_subchannel_invites(&host, &selected).unwrap(),
+                        threshold: 2,
+                    },
+                    e_tags,
+                    at,
+                )
+                .await
+            }
+        };
+        // Someone invited to an earlier lobby of the same host copies its start and its cancel
+        // into this lobby, which the host created at 200.
+        let old_start = start_at(100).await;
+        let old_cancel =
+            lobby_event_at(&members.host, KeygenLobbyMessage::CancelLobby, vec![], 101).await;
+        let start = start_at(300).await;
+
+        let mut lobby = LobbyState {
+            initiator: Some(members.host.public_key().into()),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let mut runtime = LobbyRuntime {
+            created_at: Some(Timestamp::from_secs(200)),
+            ..Default::default()
+        };
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x4e; 16]));
+        for event in [
+            &members.host_register,
+            &members.joiner_register,
+            &old_start,
+            &old_cancel,
+            &start,
+        ] {
+            process_event(
+                event,
+                &mut lobby,
+                &[],
+                &mut runtime,
+                &(),
+                &Client::default(),
+                &channel_keys,
+                &members.joiner,
+            )
+            .await;
+        }
+        assert!(!lobby.cancelled);
+        assert_eq!(
+            lobby.keygen.map(|keygen| keygen.keygen_event_id),
+            Some(EventId::from(start.id))
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_register_lookups_stop_after_a_bound() {
+        let members = TwoMembers::new().await;
+        let start = lobby_event(
+            &members.host,
+            KeygenLobbyMessage::StartKeygen {
+                invites: vec![],
+                threshold: 1,
+            },
+            vec![members.host_register.id.into()],
+        )
+        .await;
+        let mut lobby = LobbyState {
+            initiator: Some(members.host.public_key().into()),
+            key_name: Some("wallet".into()),
+            purpose: Some(KeyPurpose::Test),
+            ..Default::default()
+        };
+        let mut runtime = LobbyRuntime::default();
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x48; 16]));
+        // A client without relays never finishes a lookup.
+        process_event(
+            &start,
+            &mut lobby,
+            &[],
+            &mut runtime,
+            &(),
+            &Client::default(),
+            &channel_keys,
+            &members.host,
+        )
+        .await;
+        let mut waits = Vec::new();
+        while let Some(at) = runtime.lookup_retry_at.take() {
+            waits.push(at.saturating_duration_since(tokio::time::Instant::now()));
+            process_held_starts(
+                &mut lobby,
+                &[],
+                &mut runtime,
+                &(),
+                &Client::default(),
+                &channel_keys,
+                &members.host,
+            )
+            .await;
+            assert!(waits.len() <= REGISTER_LOOKUP_RETRIES as usize);
+        }
+        assert_eq!(waits.len(), REGISTER_LOOKUP_RETRIES as usize);
+        assert!(waits.windows(2).all(|pair| pair[1] > pair[0]), "{waits:?}");
     }
 }

@@ -2176,6 +2176,7 @@ dependencies = [
  "base64",
  "bincode",
  "bitcoin",
+ "frost_backup",
  "frostsnap_coordinator",
  "frostsnap_core",
  "hex",

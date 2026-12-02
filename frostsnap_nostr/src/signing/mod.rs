@@ -337,6 +337,7 @@ impl ChannelClient {
                                 // state unperturbed on every change.
                                 sink.send(ChannelEvent::GroupMetadata { members });
                             }
+                            Some(ChannelRunnerEvent::ReplayComplete) => {}
                             Some(ChannelRunnerEvent::CreationEventReceived) => {
                                 // The runner only accepts a creation event that passes
                                 // `init_participants`, so this lookup finds participants.

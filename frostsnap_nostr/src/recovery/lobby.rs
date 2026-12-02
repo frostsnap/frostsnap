@@ -4,10 +4,12 @@ use crate::channel_runner::{
     ChannelRunnerHandle, GroupMember, SendOutcome, BINCODE_CONFIG,
 };
 use crate::keygen::DeviceKind;
+use crate::send_clock::SendClock;
 use crate::signing::ChannelParticipant;
 use crate::{EventId, PublicKey};
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use frost_backup::recovery::SearchTooLarge;
 use frostsnap_coordinator::Sink;
 use frostsnap_core::{
     coordinator::restoration::{RecoverShare, RecoveringAccessStructure},
@@ -18,10 +20,29 @@ use frostsnap_core::{
 };
 use nostr_sdk::{Client, Event, EventBuilder, Kind};
 use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::mpsc;
 
 /// NIP-based custom kind for recovery-lobby wire messages.
 /// (Keygen uses 9002; recovery follows in the same range.)
 pub const KIND_FROSTSNAP_RECOVERY_LOBBY: Kind = Kind::Custom(9003);
+
+/// Most shares one member keeps in the pool. A member posts one share per device, so this
+/// leaves room for any member's devices.
+const MAX_SHARES_PER_AUTHOR: usize = 32;
+
+/// Most shares in the pool. The pool takes shares generously, since the work cap below bounds
+/// the search, and this cap bounds only memory.
+const MAX_SHARES: usize = 64;
+
+/// Most work one fuzzy recovery search does, in the units of
+/// [`frost_backup::recovery::find_valid_subset_within`]. A search this long takes about two
+/// seconds on a laptop. A pool of honest shares takes one step whatever the threshold, so only
+/// junk makes a search this long.
+const MAX_SEARCH_WORK: usize = 60_000;
+
+/// Most lobby events held before the creation event arrives.
+const MAX_PRE_GATE_EVENTS: usize = 256;
 
 // =============================================================================
 // Wire types
@@ -134,6 +155,9 @@ pub struct RecoveryLobbyState {
     pub current_recovery: Option<RecoveredKey>,
     pub finished: Option<FinishedRecovery>,
     pub cancelled: bool,
+    /// The pool turned a share away, or the last search ran out of work, so the lobby can't
+    /// find the key by itself. The leader can still finish with shares it names.
+    pub too_many_shares: bool,
 }
 
 impl RecoveryLobbyState {
@@ -221,7 +245,19 @@ pub enum RecoveryLobbyEvent {
         KeyPurpose,
     ),
     FinishVerificationFailed,
-    Cancelled,
+    /// The lobby ended. A cancelled lobby never finishes.
+    Cancelled {
+        reason: RecoveryCancelReason,
+    },
+}
+
+/// Why a recovery lobby ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryCancelReason {
+    /// The leader sent `CancelLobby`.
+    LeaderCancelled,
+    /// The leader's creation event carries metadata the lobby can't read.
+    MalformedMetadata,
 }
 
 // =============================================================================
@@ -296,6 +332,7 @@ impl RecoveryLobbyClient {
         init_event: Option<Event>,
         sink: impl Sink<RecoveryLobbyEvent> + Clone + Sync,
     ) -> Result<RecoveryLobbyHandle> {
+        let local_pubkey = identity.public_key()?;
         let mut runner = ChannelRunner::new(self.channel_keys.clone())
             .with_message_expiration(super::RECOVERY_MESSAGE_TTL)
             .with_identity(identity)?;
@@ -309,6 +346,8 @@ impl RecoveryLobbyClient {
         // would defeat the drop-of-last-handle-clone teardown chain.
         let state_for_task = runner_handle.state_arc();
         let fingerprint = self.fingerprint;
+        let clock = Arc::new(SendClock::default());
+        let event_loop_clock = clock.clone();
         tokio::spawn(async move {
             // Wrapper state — see plan §"Emission gate". Everything
             // held here is pre-gate scratch: we can't build a
@@ -321,8 +360,48 @@ impl RecoveryLobbyClient {
             // snapshot instead of being dropped.
             let mut members: Vec<GroupMember> = Vec::new();
             let mut fold: Option<RecoveryLobbyState> = None;
+            let mut runtime = RecoveryRuntime::default();
+            // Fuzzy recovery runs on a blocking thread, one search at a time.
+            let (recovered_tx, mut recovered_rx) = mpsc::channel::<SearchResult>(1);
 
-            while let Some(event) = events.recv().await {
+            loop {
+                let event = tokio::select! {
+                    event = events.recv() => match event {
+                        Some(event) => event,
+                        None => {
+                            event_loop_clock.caught_up();
+                            break;
+                        }
+                    },
+                    Some(searched) = recovered_rx.recv() => {
+                        runtime.recovery_in_flight = false;
+                        runtime.search_too_large = searched.is_err();
+                        let recovered = searched.unwrap_or(None);
+                        if let Some(state) = &mut fold {
+                            state.too_many_shares = runtime.too_many_shares();
+                            // A Share that came in during the search may have replaced one the
+                            // result names, and then the next search gives the answer. A share
+                            // added meanwhile leaves the result usable, so a member who keeps
+                            // posting can't hold every result back.
+                            let still_pooled = recovered.as_ref().is_none_or(|recovered| {
+                                recovered.winning_share_refs.iter().all(|id| {
+                                    state.shares.iter().any(|share| share.event_id == *id)
+                                })
+                            });
+                            if still_pooled && !state.cancelled && state.finished.is_none() {
+                                state.current_recovery = recovered;
+                                sink.send(snapshot(state, &members));
+                                if let Some(recovered) = &state.current_recovery {
+                                    sink.send(RecoveryLobbyEvent::RecoveryAvailable(
+                                        recovered.clone(),
+                                    ));
+                                }
+                            }
+                            start_recovery_search(state, &mut runtime, fingerprint, &recovered_tx);
+                        }
+                        continue;
+                    }
+                };
                 match event {
                     ChannelRunnerEvent::CreationEventReceived => {
                         // Metadata decoded here → fold created →
@@ -338,6 +417,9 @@ impl RecoveryLobbyClient {
                         match RecoveryChannelMetadata::decode_content(&creation.content) {
                             Ok(metadata) => {
                                 let leader: PublicKey = creation.pubkey.into();
+                                if leader == local_pubkey {
+                                    event_loop_clock.observe(creation.created_at);
+                                }
                                 let mut state = RecoveryLobbyState {
                                     metadata,
                                     leader,
@@ -346,10 +428,13 @@ impl RecoveryLobbyClient {
                                     current_recovery: None,
                                     finished: None,
                                     cancelled: false,
+                                    too_many_shares: false,
                                 };
                                 // Leader is a participant from t=0.
+                                runtime.note_active(leader, creation.created_at);
                                 upsert_participant(
                                     &mut state,
+                                    &runtime,
                                     leader,
                                     creation.created_at.as_secs(),
                                 );
@@ -359,6 +444,7 @@ impl RecoveryLobbyClient {
                                 drain_pre_gate_buffer(
                                     &mut pre_gate_buffer,
                                     &mut state,
+                                    &mut runtime,
                                     &members,
                                     &sink,
                                     fingerprint,
@@ -371,25 +457,38 @@ impl RecoveryLobbyClient {
                                     error = %e,
                                     "malformed RecoveryChannelMetadata; emitting Cancelled",
                                 );
-                                sink.send(RecoveryLobbyEvent::Cancelled);
+                                sink.send(RecoveryLobbyEvent::Cancelled {
+                                    reason: RecoveryCancelReason::MalformedMetadata,
+                                });
+                                event_loop_clock.caught_up();
                                 return;
                             }
                         }
                     }
                     ChannelRunnerEvent::AppEvent { inner_event, ack } => {
                         if inner_event.kind == KIND_FROSTSNAP_RECOVERY_LOBBY {
+                            if PublicKey::from(inner_event.pubkey) == local_pubkey {
+                                event_loop_clock.observe(inner_event.created_at);
+                            }
                             match &mut fold {
                                 Some(state) => {
                                     process_event(
                                         &inner_event,
                                         state,
+                                        &mut runtime,
                                         &members,
                                         &sink,
                                         fingerprint,
                                     );
                                 }
-                                None => {
+                                None if pre_gate_buffer.len() < MAX_PRE_GATE_EVENTS => {
                                     pre_gate_buffer.push(inner_event);
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        event_id = %inner_event.id,
+                                        "recovery lobby buffer is full before the creation event"
+                                    );
                                 }
                             }
                         }
@@ -412,11 +511,18 @@ impl RecoveryLobbyClient {
                         }
                     }
                     ChannelRunnerEvent::ChatMessage { .. } => {}
+                    ChannelRunnerEvent::ReplayComplete => event_loop_clock.caught_up(),
+                }
+                if let Some(state) = &fold {
+                    start_recovery_search(state, &mut runtime, fingerprint, &recovered_tx);
                 }
             }
         });
 
-        Ok(RecoveryLobbyHandle { runner_handle })
+        Ok(RecoveryLobbyHandle {
+            runner_handle,
+            clock,
+        })
     }
 }
 
@@ -427,6 +533,7 @@ impl RecoveryLobbyClient {
 #[derive(Clone)]
 pub struct RecoveryLobbyHandle {
     runner_handle: ChannelRunnerHandle,
+    clock: Arc<SendClock>,
 }
 
 impl RecoveryLobbyHandle {
@@ -458,7 +565,8 @@ impl RecoveryLobbyHandle {
     }
 
     async fn send(&self, msg: &RecoveryLobbyMessage, e_tags: &[EventId]) -> Result<SendOutcome> {
-        let draft = ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, msg, e_tags.to_vec())?;
+        let draft = ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, msg, e_tags.to_vec())?
+            .created_at(self.clock.next().await);
         self.runner_handle.dispatch_signed(draft).await
     }
 }
@@ -499,7 +607,58 @@ pub fn my_local_devices(
 // Fold helpers
 // =============================================================================
 
-fn upsert_participant(state: &mut RecoveryLobbyState, pubkey: PublicKey, joined_at_secs: u64) {
+/// Event-loop state kept outside [`RecoveryLobbyState`] so its FFI mirror stays the same.
+#[derive(Default)]
+struct RecoveryRuntime {
+    /// Each author's latest Presence or Share by `created_at`.
+    active_at: HashMap<PublicKey, nostr_sdk::Timestamp>,
+    /// Each author's latest Leave by `created_at`.
+    leave_at: HashMap<PublicKey, nostr_sdk::Timestamp>,
+    /// `(created_at, event id)` of the share in the pool for each author and device.
+    share_order: HashMap<(PublicKey, DeviceId), (nostr_sdk::Timestamp, nostr_sdk::EventId)>,
+    /// The pool changed since the last fuzzy recovery search started.
+    recovery_dirty: bool,
+    /// A fuzzy recovery search is running.
+    recovery_in_flight: bool,
+    /// The pool turned a share away because it was full.
+    pool_refused: bool,
+    /// The last search ran out of work.
+    search_too_large: bool,
+}
+
+impl RecoveryRuntime {
+    fn too_many_shares(&self) -> bool {
+        self.pool_refused || self.search_too_large
+    }
+
+    fn note_active(&mut self, author: PublicKey, at: nostr_sdk::Timestamp) {
+        let latest = self.active_at.entry(author).or_insert(at);
+        *latest = (*latest).max(at);
+    }
+
+    fn note_leave(&mut self, author: PublicKey, at: nostr_sdk::Timestamp) {
+        let latest = self.leave_at.entry(author).or_insert(at);
+        *latest = (*latest).max(at);
+    }
+
+    /// Whether `author`'s latest Leave is at least as new as their latest Presence or Share,
+    /// so `left` comes out the same in any delivery order. A Leave in the same second wins,
+    /// as in the keygen lobby.
+    fn has_left(&self, author: &PublicKey) -> bool {
+        self.leave_at.get(author).is_some_and(|left_at| {
+            self.active_at
+                .get(author)
+                .is_none_or(|active_at| left_at >= active_at)
+        })
+    }
+}
+
+fn upsert_participant(
+    state: &mut RecoveryLobbyState,
+    runtime: &RecoveryRuntime,
+    pubkey: PublicKey,
+    joined_at_secs: u64,
+) {
     let entry = state
         .participants
         .entry(pubkey)
@@ -509,8 +668,7 @@ fn upsert_participant(state: &mut RecoveryLobbyState, pubkey: PublicKey, joined_
             posted_shares: Vec::new(),
             left: false,
         });
-    // Posting again after a Leave means the member came back.
-    entry.left = false;
+    entry.left = runtime.has_left(&pubkey);
 }
 
 fn snapshot(state: &RecoveryLobbyState, members: &[GroupMember]) -> RecoveryLobbyEvent {
@@ -523,13 +681,35 @@ fn snapshot(state: &RecoveryLobbyState, members: &[GroupMember]) -> RecoveryLobb
 fn drain_pre_gate_buffer(
     pre_gate_buffer: &mut Vec<Event>,
     state: &mut RecoveryLobbyState,
+    runtime: &mut RecoveryRuntime,
     members: &[GroupMember],
     sink: &impl Sink<RecoveryLobbyEvent>,
     fingerprint: Fingerprint,
 ) {
-    pre_gate_buffer.sort_by_key(|ev| (ev.created_at, ev.id));
+    let buffered_timestamps: HashMap<EventId, nostr_sdk::Timestamp> = pre_gate_buffer
+        .iter()
+        .map(|ev| (EventId::from(ev.id), ev.created_at))
+        .collect();
+
+    // Sort oldest-first while ensuring every buffered `Finish` sorts after all
+    // buffered events referenced in its `share_refs` even on same-second ties or
+    // minor clock skew, while preserving timestamp ordering against `CancelLobby`.
+    // The key decodes each event, so compute it once per event.
+    pre_gate_buffer.sort_by_cached_key(|ev| {
+        if let Ok(RecoveryLobbyMessage::Finish { share_refs }) = decode_bincode(ev) {
+            let max_ref_ts = share_refs
+                .iter()
+                .filter_map(|id| buffered_timestamps.get(id).copied())
+                .max()
+                .unwrap_or(ev.created_at);
+            (ev.created_at.max(max_ref_ts), true, ev.id)
+        } else {
+            (ev.created_at, false, ev.id)
+        }
+    });
+
     for ev in pre_gate_buffer.drain(..) {
-        process_event(&ev, state, members, sink, fingerprint);
+        process_event(&ev, state, runtime, members, sink, fingerprint);
     }
     if !state.cancelled && state.finished.is_none() {
         sink.send(snapshot(state, members));
@@ -539,6 +719,7 @@ fn drain_pre_gate_buffer(
 fn process_event(
     inner_event: &Event,
     state: &mut RecoveryLobbyState,
+    runtime: &mut RecoveryRuntime,
     members: &[GroupMember],
     sink: &impl Sink<RecoveryLobbyEvent>,
     fingerprint: Fingerprint,
@@ -560,7 +741,8 @@ fn process_event(
 
     match msg {
         RecoveryLobbyMessage::Presence => {
-            upsert_participant(state, author, inner_event.created_at.as_secs());
+            runtime.note_active(author, inner_event.created_at);
+            upsert_participant(state, runtime, author, inner_event.created_at.as_secs());
             sink.send(snapshot(state, members));
         }
         RecoveryLobbyMessage::Share(post) => {
@@ -568,21 +750,12 @@ fn process_event(
                 tracing::warn!(%event_id, %author, "Share has index outside u32 range; ignoring");
                 return;
             }
-            upsert_participant(state, author, inner_event.created_at.as_secs());
-            let observed = ObservedShare {
-                event_id,
-                author,
-                post,
-            };
-            state.shares.push(observed);
-            if let Some(entry) = state.participants.get_mut(&author) {
-                entry.posted_shares.push(event_id);
+            runtime.note_active(author, inner_event.created_at);
+            upsert_participant(state, runtime, author, inner_event.created_at.as_secs());
+            if add_share(state, runtime, inner_event, post) {
+                runtime.recovery_dirty = true;
             }
-            recompute_current_recovery(state, fingerprint);
             sink.send(snapshot(state, members));
-            if let Some(recovered) = &state.current_recovery {
-                sink.send(RecoveryLobbyEvent::RecoveryAvailable(recovered.clone()));
-            }
         }
         RecoveryLobbyMessage::Finish { share_refs } => {
             if author != state.leader {
@@ -624,8 +797,9 @@ fn process_event(
             }
         }
         RecoveryLobbyMessage::Leave => {
+            runtime.note_leave(author, inner_event.created_at);
             if let Some(entry) = state.participants.get_mut(&author) {
-                entry.left = true;
+                entry.left = runtime.has_left(&author);
             }
             sink.send(snapshot(state, members));
         }
@@ -636,44 +810,142 @@ fn process_event(
             }
             state.cancelled = true;
             sink.send(snapshot(state, members));
-            sink.send(RecoveryLobbyEvent::Cancelled);
+            sink.send(RecoveryLobbyEvent::Cancelled {
+                reason: RecoveryCancelReason::LeaderCancelled,
+            });
         }
     }
 }
 
-/// Recompute the fuzzy-recovery snapshot over the full bundle of
-/// observed shares. Called after every `Share` fold.
-fn recompute_current_recovery(state: &mut RecoveryLobbyState, fingerprint: Fingerprint) {
-    let shares: Vec<RecoverShare> = state
-        .shares
-        .iter()
-        .map(|obs| obs.post.to_recover_share())
-        .collect();
-    let ras = RecoveringAccessStructure::new(&shares, state.metadata.threshold_hint, fingerprint);
-    state.current_recovery = match ras.shared_key {
-        Some(shared_key) => {
-            let asr = AccessStructureRef::from_root_shared_key(&shared_key);
-            let expected_images: Vec<_> = shares
-                .iter()
-                .filter(|s| {
-                    shared_key.share_image(s.held_share.share_image.index)
-                        == s.held_share.share_image
-                })
-                .map(|s| s.held_share.share_image)
-                .collect();
-            let winning_share_refs = state
+/// Puts a Share in the pool and returns whether the pool changed. Each author and device
+/// keeps only its newest share, and the pool stays within `MAX_SHARES_PER_AUTHOR` per member
+/// and `MAX_SHARES` in total. A refused share sets `too_many_shares`, so the lobby says why it
+/// can't find the key.
+fn add_share(
+    state: &mut RecoveryLobbyState,
+    runtime: &mut RecoveryRuntime,
+    inner_event: &Event,
+    post: SharePost,
+) -> bool {
+    let author: PublicKey = inner_event.pubkey.into();
+    let event_id: EventId = inner_event.id.into();
+    let slot = (author, post.device_id);
+    let order = (inner_event.created_at, inner_event.id);
+    match runtime.share_order.get(&slot) {
+        Some(existing) if order <= *existing => return false,
+        Some(&(_, replaced)) => {
+            let replaced = EventId::from(replaced);
+            state
                 .shares
-                .iter()
-                .filter(|obs| expected_images.contains(&obs.post.share_image))
-                .map(|obs| obs.event_id)
-                .collect();
-            Some(RecoveredKey {
-                access_structure_ref: asr,
-                winning_share_refs,
-            })
+                .retain(|observed| observed.event_id != replaced);
+            if let Some(entry) = state.participants.get_mut(&author) {
+                entry.posted_shares.retain(|id| *id != replaced);
+            }
         }
-        None => None,
+        None => {
+            let from_author = state.shares.iter().filter(|o| o.author == author).count();
+            if from_author >= MAX_SHARES_PER_AUTHOR || state.shares.len() >= MAX_SHARES {
+                tracing::warn!(%event_id, %author, "recovery share pool is full; ignoring Share");
+                runtime.pool_refused = true;
+                state.too_many_shares = true;
+                return false;
+            }
+        }
+    }
+    runtime.share_order.insert(slot, order);
+    state.shares.push(ObservedShare {
+        event_id,
+        author,
+        post,
+    });
+    if let Some(entry) = state.participants.get_mut(&author) {
+        entry.posted_shares.push(event_id);
+    }
+    true
+}
+
+/// Starts a fuzzy recovery search on a blocking thread when the pool changed and no search
+/// is running. The result comes back on `recovered_tx`.
+fn start_recovery_search(
+    state: &RecoveryLobbyState,
+    runtime: &mut RecoveryRuntime,
+    fingerprint: Fingerprint,
+    recovered_tx: &mpsc::Sender<SearchResult>,
+) {
+    if !runtime.recovery_dirty
+        || runtime.recovery_in_flight
+        || state.cancelled
+        || state.finished.is_some()
+    {
+        return;
+    }
+    runtime.recovery_dirty = false;
+    runtime.recovery_in_flight = true;
+    let shares = state.shares.clone();
+    let threshold_hint = state.metadata.threshold_hint;
+    let recovered_tx = recovered_tx.clone();
+    tokio::spawn(async move {
+        let recovered = tokio::task::spawn_blocking(move || {
+            find_recovery(&shares, threshold_hint, fingerprint, MAX_SEARCH_WORK)
+        })
+        .await
+        .unwrap_or(Ok(None));
+        let _ = recovered_tx.send(recovered).await;
+    });
+}
+
+/// What one fuzzy recovery search found, or that it ran out of work.
+type SearchResult = std::result::Result<Option<RecoveredKey>, SearchTooLarge>;
+
+/// Recompute the fuzzy-recovery snapshot over the full bundle of
+/// observed shares.
+#[cfg(test)]
+fn recompute_current_recovery(state: &mut RecoveryLobbyState, fingerprint: Fingerprint) {
+    let searched = find_recovery(
+        &state.shares,
+        state.metadata.threshold_hint,
+        fingerprint,
+        MAX_SEARCH_WORK,
+    );
+    state.too_many_shares = searched.is_err();
+    state.current_recovery = searched.unwrap_or(None);
+}
+
+/// Runs fuzzy recovery once over the whole pool, within `max_work`. It can take long,
+/// so the lobby runs it on a blocking thread. A single search over every share keeps a junk
+/// share that arrived first from fixing the threshold, which adding shares one at a time to a
+/// `RecoveringAccessStructure` would do.
+fn find_recovery(
+    observed: &[ObservedShare],
+    threshold_hint: Option<u16>,
+    fingerprint: Fingerprint,
+    max_work: usize,
+) -> SearchResult {
+    let images: Vec<_> = observed
+        .iter()
+        .map(|obs| obs.post.share_image.into())
+        .collect();
+    let Some(subset) = frost_backup::recovery::find_valid_subset_within(
+        &images,
+        fingerprint,
+        threshold_hint.map(usize::from),
+        max_work,
+    )?
+    else {
+        return Ok(None);
     };
+    let Some(shared_key) = subset.shared_key.non_zero() else {
+        return Ok(None);
+    };
+    let winning_share_refs = observed
+        .iter()
+        .filter(|obs| shared_key.share_image(obs.post.share_image.index) == obs.post.share_image)
+        .map(|obs| obs.event_id)
+        .collect();
+    Ok(Some(RecoveredKey {
+        access_structure_ref: AccessStructureRef::from_root_shared_key(&shared_key),
+        winning_share_refs,
+    }))
 }
 
 #[cfg(test)]
@@ -704,6 +976,7 @@ mod tests {
             current_recovery: None,
             finished: None,
             cancelled: false,
+            too_many_shares: false,
         }
     }
 
@@ -879,13 +1152,195 @@ mod tests {
         assert_eq!(winning, expected);
     }
 
-    #[test]
-    fn member_who_posts_after_leaving_is_back() {
+    #[tokio::test]
+    async fn share_pool_keeps_every_device_of_a_member_and_says_when_full() {
+        let share_at = |keys: &nostr_sdk::Keys, device: u8, index: u32, ts: u64| {
+            let msg = RecoveryLobbyMessage::Share(SharePost {
+                device_id: did(device),
+                device_name: format!("d-{device}"),
+                device_kind: DeviceKind::Frostsnap,
+                share_image: poly_share_image(index),
+                needs_consolidation: false,
+            });
+            let encoded = bincode::encode_to_vec(&msg, BINCODE_CONFIG).unwrap();
+            EventBuilder::new(KIND_FROSTSNAP_RECOVERY_LOBBY, BASE64.encode(encoded))
+                .custom_created_at(nostr_sdk::Timestamp::from_secs(ts))
+                .sign_with_keys(keys)
+                .unwrap()
+        };
         let mut state = base_state();
-        add_participant(&mut state, pk(1), vec![]);
-        state.participants.get_mut(&pk(1)).unwrap().left = true;
-        upsert_participant(&mut state, pk(1), 0);
-        assert!(!state.participants[&pk(1)].left);
+        let mut runtime = RecoveryRuntime::default();
+        let mut feed = |state: &mut RecoveryLobbyState, event: &Event| {
+            process_event(event, state, &mut runtime, &[], &(), zero_fingerprint())
+        };
+        let member = nostr_sdk::Keys::generate();
+        let member_pk = PublicKey::from(member.public_key());
+        let from_member = |state: &RecoveryLobbyState| {
+            state
+                .shares
+                .iter()
+                .filter(|o| o.author == member_pk)
+                .count()
+        };
+
+        // One member with five devices keeps all five, as a 5-of-5 needs.
+        for device in 0..5 {
+            feed(
+                &mut state,
+                &share_at(&member, device, 100 + u32::from(device), 10),
+            );
+        }
+        assert_eq!(from_member(&state), 5);
+
+        // A newer share for a device replaces the older one, and an older one changes nothing.
+        let newer = share_at(&member, 0, 200, 20);
+        feed(&mut state, &newer);
+        feed(&mut state, &share_at(&member, 0, 300, 15));
+        assert_eq!(from_member(&state), 5);
+        let device0: Vec<_> = state
+            .shares
+            .iter()
+            .filter(|o| o.post.device_id == did(0))
+            .map(|o| o.event_id)
+            .collect();
+        assert_eq!(device0, [EventId::from(newer.id)]);
+        assert_eq!(state.participants[&member_pk].posted_shares.len(), 5);
+        assert!(!state.too_many_shares);
+
+        // A member keeps at most MAX_SHARES_PER_AUTHOR shares, and the lobby says so.
+        for device in 5..40 {
+            feed(
+                &mut state,
+                &share_at(&member, device, 100 + u32::from(device), 10),
+            );
+        }
+        assert_eq!(from_member(&state), MAX_SHARES_PER_AUTHOR);
+        assert!(state.too_many_shares);
+
+        // The pool as a whole keeps at most MAX_SHARES shares.
+        for member in 0..40u8 {
+            let keys = nostr_sdk::Keys::generate();
+            feed(
+                &mut state,
+                &share_at(&keys, 50 + member, 400 + u32::from(member), 10),
+            );
+        }
+        assert_eq!(state.shares.len(), MAX_SHARES);
+    }
+
+    /// Share images of a `threshold`-of-`n` key, and the fingerprint it was ground for.
+    fn real_shares(threshold: usize, n: usize, seed: u64) -> (Vec<ShareImage>, Fingerprint) {
+        use rand_core::SeedableRng;
+        let fingerprint = Fingerprint {
+            bits_per_coeff: 10,
+            max_bits_total: 20,
+            tag: "test",
+        };
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed);
+        let secret = frostsnap_core::schnorr_fun::fun::Scalar::random(&mut rng);
+        let (shares, _) =
+            frost_backup::ShareBackup::generate_shares(secret, threshold, n, fingerprint, &mut rng);
+        let images = shares
+            .iter()
+            .map(|share| share.share_image().non_zero().unwrap())
+            .collect();
+        (images, fingerprint)
+    }
+
+    fn observed(author: PublicKey, images: &[ShareImage]) -> Vec<ObservedShare> {
+        images
+            .iter()
+            .enumerate()
+            .map(|(i, image)| ObservedShare {
+                event_id: eid(0x80 + i as u8),
+                author,
+                post: SharePost {
+                    device_id: did(0x80 + i as u8),
+                    device_name: format!("d-{i}"),
+                    device_kind: DeviceKind::Frostsnap,
+                    share_image: *image,
+                    needs_consolidation: false,
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn honest_shares_recover_at_any_threshold_in_one_step() {
+        // One member's five devices of a 5-of-5, and twelve devices of a 12-of-12.
+        for (threshold, n) in [(5, 5), (12, 12)] {
+            let (images, fingerprint) = real_shares(threshold, n, threshold as u64);
+            let pool = observed(pk(1), &images);
+            let recovered = find_recovery(&pool, None, fingerprint, 1)
+                .expect("one step finds a pool of honest shares")
+                .expect("the shares recover the key");
+            assert_eq!(recovered.winning_share_refs.len(), n);
+        }
+    }
+
+    #[test]
+    fn a_search_past_its_work_says_so() {
+        let (images, fingerprint) = real_shares(2, 2, 9);
+        // Junk at the honest indices, ahead of the honest shares.
+        let mut pool: Vec<ShareImage> = (0..20)
+            .map(|i| ShareImage {
+                index: images[i % 2].index,
+                ..poly_share_image(100 + i as u32)
+            })
+            .collect();
+        pool.extend(images);
+        let pool = observed(pk(2), &pool);
+        assert_eq!(
+            find_recovery(&pool, Some(2), fingerprint, 100).unwrap_err(),
+            SearchTooLarge
+        );
+        assert!(find_recovery(&pool, Some(2), fingerprint, MAX_SEARCH_WORK)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn left_is_the_same_in_every_delivery_order() {
+        let joiner = nostr_sdk::Keys::generate();
+        let joiner_pk = PublicKey::from(joiner.public_key());
+        let at = |msg: RecoveryLobbyMessage, ts: u64| {
+            let encoded =
+                bincode::encode_to_vec(&msg, crate::channel_runner::BINCODE_CONFIG).unwrap();
+            nostr_sdk::EventBuilder::new(
+                KIND_FROSTSNAP_RECOVERY_LOBBY,
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, encoded),
+            )
+            .custom_created_at(nostr_sdk::Timestamp::from_secs(ts))
+            .sign_with_keys(&joiner)
+            .unwrap()
+        };
+        let presence = |ts| at(RecoveryLobbyMessage::Presence, ts);
+        let leave = |ts| at(RecoveryLobbyMessage::Leave, ts);
+        let cases = [
+            // A Leave after the Presence means the member left.
+            (vec![presence(10), leave(11)], true),
+            // Coming back after the Leave clears it.
+            (vec![presence(10), leave(11), presence(12)], false),
+            // A Leave in the same second wins.
+            (vec![presence(11), leave(11)], true),
+        ];
+        for (events, left) in cases {
+            for order in [events.clone(), events.iter().rev().cloned().collect()] {
+                let mut state = base_state();
+                let mut runtime = RecoveryRuntime::default();
+                for event in &order {
+                    process_event(
+                        event,
+                        &mut state,
+                        &mut runtime,
+                        &[],
+                        &(),
+                        zero_fingerprint(),
+                    );
+                }
+                assert_eq!(state.participants[&joiner_pk].left, left, "{order:?}");
+            }
+        }
     }
 
     /// Ghost posted_shares (event_id present on the participant but
@@ -1002,13 +1457,14 @@ mod tests {
         .await;
 
         let fp = zero_fingerprint();
-        process_event(&share1, &mut state, &[], &sink, fp);
-        process_event(&share2, &mut state, &[], &sink, fp);
-        process_event(&cancel, &mut state, &[], &sink, fp);
+        let mut runtime = RecoveryRuntime::default();
+        process_event(&share1, &mut state, &mut runtime, &[], &sink, fp);
+        process_event(&share2, &mut state, &mut runtime, &[], &sink, fp);
+        process_event(&cancel, &mut state, &mut runtime, &[], &sink, fp);
         emitted.lock().unwrap().clear();
 
-        process_event(&finish, &mut state, &[], &sink, fp);
-        process_event(&late_share, &mut state, &[], &sink, fp);
+        process_event(&finish, &mut state, &mut runtime, &[], &sink, fp);
+        process_event(&late_share, &mut state, &mut runtime, &[], &sink, fp);
 
         assert!(state.cancelled);
         assert!(
@@ -1073,13 +1529,14 @@ mod tests {
         let cancel = recovery_event(&leader, RecoveryLobbyMessage::CancelLobby).await;
 
         let fp = zero_fingerprint();
-        process_event(&share1, &mut state, &[], &sink, fp);
-        process_event(&share2, &mut state, &[], &sink, fp);
-        process_event(&finish, &mut state, &[], &sink, fp);
+        let mut runtime = RecoveryRuntime::default();
+        process_event(&share1, &mut state, &mut runtime, &[], &sink, fp);
+        process_event(&share2, &mut state, &mut runtime, &[], &sink, fp);
+        process_event(&finish, &mut state, &mut runtime, &[], &sink, fp);
         assert!(state.finished.is_some());
         emitted.lock().unwrap().clear();
 
-        process_event(&cancel, &mut state, &[], &sink, fp);
+        process_event(&cancel, &mut state, &mut runtime, &[], &sink, fp);
         assert!(!state.cancelled, "CancelLobby after Finish must be ignored");
         assert!(
             emitted.lock().unwrap().is_empty(),
@@ -1107,7 +1564,14 @@ mod tests {
         // Wire path: process_event must drop Share posts whose index >= 2^32.
         let mut state = base_state();
         let bad_ev = recovery_event(&attacker, RecoveryLobbyMessage::Share(bad_post.clone())).await;
-        process_event(&bad_ev, &mut state, &[], &(), zero_fingerprint());
+        process_event(
+            &bad_ev,
+            &mut state,
+            &mut RecoveryRuntime::default(),
+            &[],
+            &(),
+            zero_fingerprint(),
+        );
         assert!(
             state.shares.is_empty(),
             "Share with index >= 2^32 must be rejected on arrival"
@@ -1194,7 +1658,14 @@ mod tests {
             ().inspect(move |ev: &RecoveryLobbyEvent| emitted.lock().unwrap().push(ev.clone()))
         };
 
-        drain_pre_gate_buffer(&mut buffer, &mut state, &[], &sink, zero_fingerprint());
+        drain_pre_gate_buffer(
+            &mut buffer,
+            &mut state,
+            &mut RecoveryRuntime::default(),
+            &[],
+            &sink,
+            zero_fingerprint(),
+        );
 
         assert!(
             state.finished.is_some(),
@@ -1211,5 +1682,106 @@ mod tests {
             matches!(events.last(), Some(RecoveryLobbyEvent::Finished(..))),
             "Finished must be the terminal event with no trailing StateChanged snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn pre_gate_buffer_orders_shares_before_same_second_finish() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+        let make_at = |keys: &nostr_sdk::Keys, msg: RecoveryLobbyMessage, ts: u64| {
+            let encoded =
+                bincode::encode_to_vec(&msg, crate::channel_runner::BINCODE_CONFIG).unwrap();
+            nostr_sdk::EventBuilder::new(KIND_FROSTSNAP_RECOVERY_LOBBY, BASE64.encode(encoded))
+                .custom_created_at(nostr_sdk::Timestamp::from_secs(ts))
+                .build(keys.public_key())
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+
+        // Loop until we hit a case where `finish.id < share1.id` OR `finish.id < share2.id`
+        // at the exact same timestamp, directly exercising the same-second tie-breaker.
+        let (leader, share1, share2, finish) = loop {
+            let leader = nostr_sdk::Keys::generate();
+            let joiner = nostr_sdk::Keys::generate();
+            let s1 = make_at(
+                &leader,
+                RecoveryLobbyMessage::Share(SharePost {
+                    device_id: did(1),
+                    device_name: "d-1".into(),
+                    device_kind: DeviceKind::Frostsnap,
+                    share_image: poly_share_image(1),
+                    needs_consolidation: true,
+                }),
+                500,
+            );
+            let s2 = make_at(
+                &joiner,
+                RecoveryLobbyMessage::Share(SharePost {
+                    device_id: did(2),
+                    device_name: "d-2".into(),
+                    device_kind: DeviceKind::Frostsnap,
+                    share_image: poly_share_image(2),
+                    needs_consolidation: true,
+                }),
+                500,
+            );
+            let fin = make_at(
+                &leader,
+                RecoveryLobbyMessage::Finish {
+                    share_refs: vec![s1.id.into(), s2.id.into()],
+                },
+                500,
+            );
+            if fin.id < s1.id || fin.id < s2.id {
+                break (leader, s1, s2, fin);
+            }
+        };
+
+        let mut buffer = vec![finish, share2, share1];
+        let mut state = base_state();
+        state.leader = leader.public_key().into();
+        let emitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = {
+            let emitted = emitted.clone();
+            ().inspect(move |ev: &RecoveryLobbyEvent| emitted.lock().unwrap().push(ev.clone()))
+        };
+
+        drain_pre_gate_buffer(
+            &mut buffer,
+            &mut state,
+            &mut RecoveryRuntime::default(),
+            &[],
+            &sink,
+            zero_fingerprint(),
+        );
+
+        assert!(
+            state.finished.is_some(),
+            "same-second Share events must be replayed before Finish even when Finish.id < Share.id"
+        );
+        assert!(
+            !emitted
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, RecoveryLobbyEvent::FinishVerificationFailed)),
+            "same-second Finish must not fail verification"
+        );
+    }
+
+    /// A pool of honest shares as large as the pool gets recovers at any threshold, with the
+    /// hint or without it.
+    #[test]
+    fn honest_full_pools_recover_at_every_threshold() {
+        for threshold in [2, 3, 32, MAX_SHARES] {
+            let (images, fingerprint) = real_shares(threshold, MAX_SHARES, threshold as u64);
+            let pool = observed(pk(3), &images);
+            for hint in [None, Some(threshold as u16)] {
+                let recovered = find_recovery(&pool, hint, fingerprint, MAX_SEARCH_WORK)
+                    .expect("an honest pool fits the work")
+                    .expect("the shares recover the key");
+                assert_eq!(recovered.winning_share_refs.len(), MAX_SHARES);
+            }
+        }
     }
 }
