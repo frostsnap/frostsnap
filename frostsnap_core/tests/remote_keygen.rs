@@ -448,3 +448,237 @@ fn duplicate_device_ack_dedupes() {
         "duplicate ack must not enqueue another ToUser message"
     );
 }
+
+#[test]
+fn begin_remote_keygen_rejects_invalid_device_id() {
+    use frostsnap_core::coordinator::FrostCoordinator;
+    use frostsnap_core::ActionError;
+    use schnorr_fun::fun::{KeyPair, Scalar};
+    use std::collections::BTreeSet;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(101);
+    let my_keypair = KeyPair::new(Scalar::random(&mut rng));
+    let my_coord_id = DeviceId::new(my_keypair.public_key());
+    let valid_dev = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
+    let invalid_dev = DeviceId([0u8; 33]);
+
+    let begin = BeginKeygen::new(
+        vec![valid_dev, invalid_dev],
+        2,
+        "bad dev".into(),
+        KeyPurpose::Test,
+        &mut rng,
+    );
+    let mut coord = FrostCoordinator::new();
+    let res = coord.begin_remote_keygen(
+        begin,
+        &[my_coord_id],
+        &BTreeSet::from([valid_dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+}
+
+#[test]
+fn begin_remote_keygen_rejects_invalid_coordinator_id() {
+    use frostsnap_core::coordinator::FrostCoordinator;
+    use frostsnap_core::ActionError;
+    use schnorr_fun::fun::{KeyPair, Scalar};
+    use std::collections::BTreeSet;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(102);
+    let my_keypair = KeyPair::new(Scalar::random(&mut rng));
+    let my_coord_id = DeviceId::new(my_keypair.public_key());
+    let invalid_coord = DeviceId([0x04; 33]);
+    let dev = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
+
+    let begin = BeginKeygen::new(vec![dev], 1, "bad coord".into(), KeyPurpose::Test, &mut rng);
+    let mut coord = FrostCoordinator::new();
+    let res = coord.begin_remote_keygen(
+        begin,
+        &[my_coord_id, invalid_coord],
+        &BTreeSet::from([dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+}
+
+#[test]
+fn begin_remote_keygen_rejects_duplicate_and_colliding_ids() {
+    use frostsnap_core::coordinator::FrostCoordinator;
+    use frostsnap_core::ActionError;
+    use schnorr_fun::fun::{KeyPair, Scalar};
+    use std::collections::BTreeSet;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(103);
+    let my_keypair = KeyPair::new(Scalar::random(&mut rng));
+    let my_coord_id = DeviceId::new(my_keypair.public_key());
+    let peer_coord_id = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
+    let dev = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
+
+    // Duplicate device id.
+    let mut coord = FrostCoordinator::new();
+    let res = coord.begin_remote_keygen(
+        BeginKeygen::new(
+            vec![dev, dev],
+            2,
+            "dup dev".into(),
+            KeyPurpose::Test,
+            &mut rng,
+        ),
+        &[my_coord_id],
+        &BTreeSet::from([dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+
+    // Duplicate coordinator id.
+    let res = coord.begin_remote_keygen(
+        BeginKeygen::new(vec![dev], 1, "dup coord".into(), KeyPurpose::Test, &mut rng),
+        &[my_coord_id, my_coord_id],
+        &BTreeSet::from([dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+
+    // Device id colliding with a coordinator id.
+    let res = coord.begin_remote_keygen(
+        BeginKeygen::new(
+            vec![dev, peer_coord_id],
+            2,
+            "collision".into(),
+            KeyPurpose::Test,
+            &mut rng,
+        ),
+        &[my_coord_id, peer_coord_id],
+        &BTreeSet::from([dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+}
+
+#[test]
+fn begin_remote_keygen_rejects_missing_self_and_invalid_threshold() {
+    use frostsnap_core::coordinator::FrostCoordinator;
+    use frostsnap_core::ActionError;
+    use schnorr_fun::fun::{KeyPair, Scalar};
+    use std::collections::BTreeSet;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(104);
+    let my_keypair = KeyPair::new(Scalar::random(&mut rng));
+    let my_coord_id = DeviceId::new(my_keypair.public_key());
+    let other_coord_id = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
+    let dev = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
+    let mut coord = FrostCoordinator::new();
+
+    // my_keypair not in coordinator_ids.
+    let res = coord.begin_remote_keygen(
+        BeginKeygen::new(
+            vec![dev],
+            1,
+            "missing self".into(),
+            KeyPurpose::Test,
+            &mut rng,
+        ),
+        &[other_coord_id],
+        &BTreeSet::from([dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+
+    // threshold == 0.
+    let res = coord.begin_remote_keygen(
+        BeginKeygen::new(
+            vec![dev],
+            0,
+            "zero thresh".into(),
+            KeyPurpose::Test,
+            &mut rng,
+        ),
+        &[my_coord_id],
+        &BTreeSet::from([dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+
+    // threshold > devices.len().
+    let res = coord.begin_remote_keygen(
+        BeginKeygen::new(
+            vec![dev],
+            2,
+            "high thresh".into(),
+            KeyPurpose::Test,
+            &mut rng,
+        ),
+        &[my_coord_id],
+        &BTreeSet::from([dev]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+
+    // A local device that isn't one of the keygen's devices.
+    let stranger = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
+    let res = coord.begin_remote_keygen(
+        BeginKeygen::new(vec![dev], 1, "stranger".into(), KeyPurpose::Test, &mut rng),
+        &[my_coord_id],
+        &BTreeSet::from([dev, stranger]),
+        my_keypair,
+        &mut rng,
+    );
+    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+}
+
+#[test]
+fn certification_from_invalid_device_id_returns_error() {
+    let mut rng = ChaCha20Rng::seed_from_u64(105);
+    let mut run = Run::generate_remote(&[1, 1], &mut rng);
+    let begin = BeginKeygen::new(
+        run.all_device_ids(),
+        2,
+        "bad cert sender".into(),
+        KeyPurpose::Test,
+        &mut rng,
+    );
+    let keygen_id = begin.keygen_id;
+    run.start_remote_keygen(begin, &mut rng);
+
+    // Run until we observe a Certification broadcast in flight (so coord 0 is in
+    // WaitingForCertificates), grab a real CertVrfProof, and replay it from an invalid DeviceId.
+    let mut stolen_proof = None;
+    run.run_until(&mut DefaultEnv, &mut rng, |run| {
+        for msg in &run.message_queue {
+            if let Send::Broadcast {
+                payload: BroadcastPayload::RemoteKeygen(RemoteKeygenPayload::Certification(proof)),
+                ..
+            } = msg
+            {
+                stolen_proof = Some(proof.clone());
+                return true;
+            }
+        }
+        false
+    })
+    .unwrap();
+    let proof = stolen_proof.expect("should reach WaitingForCertificates");
+
+    let res = run.inject_keygen_message(
+        0,
+        keygen_id,
+        RemoteKeygenMessage {
+            from: DeviceId([0u8; 33]),
+            payload: RemoteKeygenPayload::Certification(proof),
+        },
+    );
+    assert!(
+        res.is_err(),
+        "certification with invalid DeviceId must return Err instead of panicking"
+    );
+}

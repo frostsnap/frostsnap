@@ -26,7 +26,7 @@ use schnorr_fun::{
         },
         SharedKey,
     },
-    fun::{prelude::*, KeyPair},
+    fun::KeyPair,
 };
 use sha2::Sha256;
 
@@ -238,8 +238,11 @@ fn process_remote_keygen_msg(
                 return Ok(vec![]);
             };
 
+            let from_pk = from
+                .try_pubkey()
+                .ok_or_else(|| err("invalid sender device id"))?;
             certifier
-                .receive_certificate(from.pubkey(), vrf_cert)
+                .receive_certificate(from_pk, vrf_cert)
                 .map_err(|_| err("invalid VRF proof received"))?;
 
             let mut outgoing = vec![];
@@ -412,24 +415,55 @@ impl super::FrostCoordinator {
             devices_in_order,
         } = begin_keygen;
 
+        let n_devices = devices_in_order.len();
+        if threshold == 0 || n_devices < threshold as usize {
+            return Err(ActionError::StateInconsistent(format!(
+                "invalid threshold {threshold} for {n_devices} devices",
+            )));
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        let mut coordinator_public_keys = Vec::with_capacity(coordinator_ids.len());
+        for id in coordinator_ids {
+            let pk = id.try_pubkey().ok_or_else(|| {
+                ActionError::StateInconsistent("invalid coordinator device id".into())
+            })?;
+            if !seen_ids.insert(*id) {
+                return Err(ActionError::StateInconsistent(
+                    "duplicate coordinator device id".into(),
+                ));
+            }
+            coordinator_public_keys.push(pk);
+        }
+
+        let mut receiver_keys = Vec::with_capacity(n_devices);
+        for id in &devices_in_order {
+            let pk = id.try_pubkey().ok_or_else(|| {
+                ActionError::StateInconsistent("invalid receiver device id".into())
+            })?;
+            if !seen_ids.insert(*id) {
+                return Err(ActionError::StateInconsistent(
+                    "duplicate or colliding device id".into(),
+                ));
+            }
+            receiver_keys.push(pk);
+        }
+
+        if !local_devices.iter().all(|d| devices_in_order.contains(d)) {
+            return Err(ActionError::StateInconsistent(
+                "local device not part of the keygen".into(),
+            ));
+        }
+
         let my_device_id = DeviceId(my_keypair.public_key().to_bytes());
         let my_coordinator_index = coordinator_ids
             .iter()
             .position(|id| *id == my_device_id)
-            .expect("my_keypair must correspond to an id in coordinator_ids")
-            as u32;
-
-        let n_devices = devices_in_order.len();
-
-        if n_devices < threshold as usize {
-            panic!(
-                "caller needs to ensure that threshold <= devices.len(). Tried {threshold}-of-{n_devices}",
-            );
-        }
-
-        let coordinator_public_keys: Vec<Point> =
-            coordinator_ids.iter().map(|id| id.pubkey()).collect();
-        let receiver_keys: Vec<Point> = devices_in_order.iter().map(|d| d.pubkey()).collect();
+            .ok_or_else(|| {
+                ActionError::StateInconsistent(
+                    "my_keypair must correspond to an id in coordinator_ids".into(),
+                )
+            })? as u32;
         let schnorr = schnorr_fun::new_with_deterministic_nonces::<Sha256>();
         let mut input_aggregator = certpedpop::Coordinator::new(
             threshold.into(),
