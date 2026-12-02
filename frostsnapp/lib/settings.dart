@@ -380,6 +380,24 @@ class SettingsPage extends StatelessWidget {
   }
 }
 
+/// Opens Settings, with the wallet section when [context] is in a wallet.
+Future<void> openSettings(BuildContext context) {
+  final walletCtx = WalletContext.of(context);
+  return Navigator.push(
+    context,
+    MaterialPageRoute(
+      builder: (context) {
+        Widget page = SettingsPage();
+        page = walletCtx?.wrap(page) ?? page;
+        return page;
+      },
+    ),
+  );
+}
+
+Future<void> toggleHideBalance(Settings settings) =>
+    settings.setHideBalance(value: !settings.hideBalance());
+
 class FsAppBar extends StatelessWidget implements PreferredSizeWidget {
   final Widget title;
   final List<Widget> actions;
@@ -422,18 +440,7 @@ class FsAppBar extends StatelessWidget implements PreferredSizeWidget {
           ),
         IconButton(
           icon: Icon(Icons.settings),
-          onPressed: () {
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (context) {
-                  Widget page = SettingsPage();
-                  page = walletCtx?.wrap(page) ?? page;
-                  return page;
-                },
-              ),
-            );
-          },
+          onPressed: () => openSettings(context),
         ),
       ],
     );
