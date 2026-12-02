@@ -111,16 +111,31 @@ pub struct ChannelParticipant {
     pub share_indices: Vec<u32>,
 }
 
-impl From<&ParticipantShares> for ChannelParticipant {
-    fn from(p: &ParticipantShares) -> Self {
-        Self {
+/// Returned by [`ChannelParticipant::try_from`] when a share index exceeds `u32::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareIndexOutOfRange;
+
+impl std::fmt::Display for ShareIndexOutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("share index does not fit in u32")
+    }
+}
+
+impl std::error::Error for ShareIndexOutOfRange {}
+
+impl TryFrom<&ParticipantShares> for ChannelParticipant {
+    type Error = ShareIndexOutOfRange;
+
+    fn try_from(p: &ParticipantShares) -> Result<Self, Self::Error> {
+        let share_indices = p
+            .share_indices
+            .iter()
+            .map(|si| u32::try_from(*si).map_err(|_| ShareIndexOutOfRange))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             pubkey: p.pubkey,
-            share_indices: p
-                .share_indices
-                .iter()
-                .map(|si| u32::try_from(*si).expect("share index fits u32"))
-                .collect(),
-        }
+            share_indices,
+        })
     }
 }
 

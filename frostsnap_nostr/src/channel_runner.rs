@@ -266,8 +266,25 @@ pub struct ChannelRunner {
     /// subchannels). [`ChannelRunner::run`] panics if neither was
     /// called — caller-bug guard, not a user-reachable path.
     signing: Option<SigningConfig>,
+    creation: CreationRules,
+}
+
+/// Decides whether an inner `ChannelCreation` event is the channel's real one.
+type CreationCheck = Arc<dyn Fn(&Event) -> bool + Send + Sync>;
+
+/// How the runner treats `ChannelCreation` events.
+#[derive(Clone, Default)]
+struct CreationRules {
     /// Set by [`ChannelRunner::signing_channel`].
-    signing_channel: bool,
+    throwaway_author: bool,
+    /// Set by [`ChannelRunner::with_creation_check`].
+    check: Option<CreationCheck>,
+}
+
+impl CreationRules {
+    fn accepts(&self, inner: &Event) -> bool {
+        inner.kind == Kind::ChannelCreation && self.check.as_ref().is_none_or(|check| check(inner))
+    }
 }
 
 pub(crate) struct SigningConfig {
@@ -288,7 +305,7 @@ impl ChannelRunner {
             init_event: None,
             message_expiration: None,
             signing: None,
-            signing_channel: false,
+            creation: CreationRules::default(),
         }
     }
 
@@ -296,7 +313,19 @@ impl ChannelRunner {
     /// doesn't count that key as a member. A lobby's creation event is signed by the host, who
     /// is a member.
     pub fn signing_channel(mut self) -> Self {
-        self.signing_channel = true;
+        self.creation.throwaway_author = true;
+        self
+    }
+
+    /// Accepts only the creation events that pass `check`. Anyone who can derive a channel's
+    /// keys can post a creation event, and the runner keeps the oldest one it accepts, so a
+    /// channel whose creation content can be checked should check it here. A forged one could
+    /// otherwise shadow the real one for good.
+    pub fn with_creation_check(
+        mut self,
+        check: impl Fn(&Event) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.creation.check = Some(Arc::new(check));
         self
     }
 
@@ -355,7 +384,7 @@ impl ChannelRunner {
     pub async fn fetch_init_event(&self, client: &Client) -> Result<Option<Event>> {
         let channel_id_hex = self.channel_keys.channel_id_hex();
         let conversation_key = ConversationKey::new(self.channel_keys.shared_secret);
-        fetch_init_event_with_key(client, &channel_id_hex, &conversation_key).await
+        fetch_init_event_with_key(client, &channel_id_hex, &conversation_key, &self.creation).await
     }
 
     /// The consumer of the returned receiver must not await the runner
@@ -380,7 +409,7 @@ impl ChannelRunner {
             .kind(Kind::Custom(4));
 
         let message_expiration = self.message_expiration;
-        let signing_channel = self.signing_channel;
+        let creation = self.creation.clone();
 
         let (event_tx, event_rx) = mpsc::channel::<ChannelRunnerEvent>(64);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<RunnerCmd>(32);
@@ -412,14 +441,16 @@ impl ChannelRunner {
         // events to be silently dropped by the subscription.
         let mut published_init_event = None;
         if let Some(init_event) = &self.init_event {
-            let has_cached_init = find_creation_event(&initial_events, &conversation_key).is_some();
+            let has_cached_init =
+                find_creation_event(&initial_events, &conversation_key, &creation).is_some();
             if !has_cached_init {
                 let has_relay_init = match client
                     .fetch_events(filter.clone(), Duration::from_secs(10))
                     .await
                 {
                     Ok(fetched) => {
-                        let found = find_creation_event(&fetched, &conversation_key).is_some();
+                        let found =
+                            find_creation_event(&fetched, &conversation_key, &creation).is_some();
                         initial_events = initial_events.merge(fetched);
                         found
                     }
@@ -513,7 +544,7 @@ impl ChannelRunner {
                     &profile_tx,
                     &event_tx,
                     None,
-                    signing_channel,
+                    &creation,
                 )
                 .await;
             }
@@ -531,7 +562,7 @@ impl ChannelRunner {
                         &profile_tx,
                         &event_tx,
                         None,
-                        signing_channel,
+                        &creation,
                     )
                     .await;
                 }
@@ -626,7 +657,7 @@ impl ChannelRunner {
                                             &profile_tx,
                                             &event_tx,
                                             Some(apply_tx),
-                                            signing_channel,
+                                            &creation,
                                         )
                                         .await;
                                         // `apply_rx` resolves when the
@@ -711,7 +742,7 @@ impl ChannelRunner {
                                         &profile_tx,
                                         &event_tx,
                                         None,
-                                        signing_channel,
+                                        &creation,
                                     )
                                     .await;
                                 }
@@ -751,7 +782,7 @@ impl ChannelRunner {
                                     &profile_tx,
                                     &event_tx,
                                     None,
-                                    signing_channel,
+                                    &creation,
                                 )
                                 .await;
                             }
@@ -1082,7 +1113,7 @@ async fn process_inner_event_once(
     profile_tx: &mpsc::Sender<(PublicKey, NostrProfile)>,
     event_tx: &mpsc::Sender<ChannelRunnerEvent>,
     ack: Option<oneshot::Sender<()>>,
-    signing_channel: bool,
+    creation: &CreationRules,
 ) {
     if !seen_inner_ids.insert(inner.id) {
         // Duplicate — signal the ack anyway so a racing dispatch
@@ -1093,16 +1124,7 @@ async fn process_inner_event_once(
         }
         return;
     }
-    process_inner_event(
-        inner,
-        state,
-        client,
-        profile_tx,
-        event_tx,
-        ack,
-        signing_channel,
-    )
-    .await;
+    process_inner_event(inner, state, client, profile_tx, event_tx, ack, creation).await;
 }
 
 async fn process_inner_event(
@@ -1112,10 +1134,17 @@ async fn process_inner_event(
     profile_tx: &mpsc::Sender<(PublicKey, NostrProfile)>,
     event_tx: &mpsc::Sender<ChannelRunnerEvent>,
     ack: Option<oneshot::Sender<()>>,
-    signing_channel: bool,
+    creation: &CreationRules,
 ) {
+    if inner.kind == Kind::ChannelCreation && !creation.accepts(inner) {
+        tracing::warn!(event_id = %inner.id, "ignoring a creation event the channel's check refused");
+        if let Some(ack) = ack {
+            let _ = ack.send(());
+        }
+        return;
+    }
     let author: PublicKey = inner.pubkey.into();
-    let throwaway_author = signing_channel && inner.kind == Kind::ChannelCreation;
+    let throwaway_author = creation.throwaway_author && inner.kind == Kind::ChannelCreation;
     let is_new_member = !throwaway_author && {
         let mut s = state.lock().unwrap();
         if let std::collections::hash_map::Entry::Vacant(e) = s.members.entry(author) {
@@ -1334,13 +1363,14 @@ fn matches_channel(event: &Event, channel_id_hex: &str) -> bool {
 fn find_creation_event(
     events: &nostr_sdk::prelude::Events,
     conversation_key: &ConversationKey,
+    creation: &CreationRules,
 ) -> Option<Event> {
     // `nostr_sdk::prelude::Events` iterates newest-first; reverse so we match oldest-first replay.
     let ordered: Vec<&Event> = events.iter().collect();
     ordered.into_iter().rev().find_map(|event| {
         decrypt_inner_event(event, conversation_key)
             .ok()
-            .filter(|inner| inner.kind == Kind::ChannelCreation)
+            .filter(|inner| creation.accepts(inner))
     })
 }
 
@@ -1348,6 +1378,7 @@ async fn fetch_init_event_with_key(
     client: &Client,
     channel_id_hex: &str,
     conversation_key: &ConversationKey,
+    creation: &CreationRules,
 ) -> Result<Option<Event>> {
     let filter = Filter::new()
         .custom_tag(
@@ -1357,7 +1388,7 @@ async fn fetch_init_event_with_key(
         .kind(Kind::Custom(4));
 
     let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
-    Ok(find_creation_event(&events, conversation_key))
+    Ok(find_creation_event(&events, conversation_key, creation))
 }
 
 fn spawn_profile_fetch(
