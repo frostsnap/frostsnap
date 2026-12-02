@@ -22,6 +22,7 @@
 //! and replayed when the request lands.
 
 use super::events::{ConfirmedSubsetEntry, SigningEvent};
+use crate::channel::ParticipantShares;
 use crate::channel_runner::EventMeta;
 use crate::{EventId, PublicKey};
 use frostsnap_core::{
@@ -32,7 +33,7 @@ use frostsnap_core::{
     schnorr_fun::frost::ShareIndex,
     WireSignTask,
 };
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 pub(crate) struct SigningEventTree {
     requests: HashMap<EventId, RequestState>,
@@ -42,6 +43,9 @@ pub(crate) struct SigningEventTree {
     pending: HashMap<EventId, Vec<(EventMeta, WireEvent)>>,
     key_context: KeyContext,
     settling_window: std::time::Duration,
+    /// Which member owns each share, when the app knows. An offer naming a share that belongs to
+    /// someone else is refused. Shares missing from the map can be offered by anyone.
+    share_owners: BTreeMap<ShareIndex, PublicKey>,
 }
 
 struct RequestState {
@@ -115,6 +119,20 @@ impl SigningEventTree {
             pending: HashMap::new(),
             key_context,
             settling_window,
+            share_owners: BTreeMap::new(),
+        }
+    }
+
+    /// Records who owns which share. A share that already has an owner keeps that owner, so the
+    /// list the app trusts most goes in first and later lists only fill gaps. Offers that arrive
+    /// afterwards may only name their author's own shares.
+    pub(crate) fn add_share_owners(&mut self, owners: &[ParticipantShares]) {
+        for participant in owners {
+            for index in &participant.share_indices {
+                self.share_owners
+                    .entry(*index)
+                    .or_insert(participant.pubkey);
+            }
         }
     }
 
@@ -243,6 +261,22 @@ impl SigningEventTree {
                         });
                         continue;
                     }
+                    // Without this a member could take another member's share for the round,
+                    // by copying their offer or by naming the index first, and then be
+                    // credited for the other member's signature.
+                    if new_share_indices.iter().any(|index| {
+                        self.share_owners
+                            .get(index)
+                            .is_some_and(|owner| *owner != meta.author)
+                    }) {
+                        events.push(SigningEvent::Rejected {
+                            event_id: meta.event_id,
+                            author: meta.author,
+                            timestamp: meta.timestamp,
+                            reason: "offer names a share owned by another member".into(),
+                        });
+                        continue;
+                    }
                     let collision = !state.seen_share_indices.is_disjoint(&new_share_indices);
                     if collision {
                         events.push(SigningEvent::Rejected {
@@ -339,6 +373,24 @@ impl SigningEventTree {
                                 signature_shares,
                             },
                         ));
+                        continue;
+                    }
+                    let author_owns_share_in_subset = offer_subset.iter().any(|oid| {
+                        let offer = &state.offers[oid];
+                        offer.author == meta.author
+                            && offer
+                                .binonces
+                                .iter()
+                                .any(|b| b.share_index == signature_shares.share_index)
+                    });
+                    if !author_owns_share_in_subset {
+                        events.push(SigningEvent::Rejected {
+                            event_id: meta.event_id,
+                            author: meta.author,
+                            timestamp: meta.timestamp,
+                            reason: "partial author does not own share_index in offer_subset"
+                                .into(),
+                        });
                         continue;
                     }
                     let resolved_binonces: Vec<ParticipantBinonces> = offer_subset
@@ -926,11 +978,12 @@ mod tests {
         let o1 = eid(2);
         let o2 = eid(3);
         let p = eid(9);
+        let p1 = pk();
         let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
-        let _ = ingest_tuple(&mut tree, offer_with(o1, r, pk(), 200, 1));
+        let _ = ingest_tuple(&mut tree, offer_with(o1, r, p1, 200, 1));
 
         // Partial references both offers but o2 hasn't landed yet — stashed.
-        let out1 = ingest_tuple(&mut tree, partial_for(p, r, pk(), 300, vec![o1, o2]));
+        let out1 = ingest_tuple(&mut tree, partial_for(p, r, p1, 300, vec![o1, o2]));
         assert!(
             event_ids(&out1.0).is_empty(),
             "partial must not emit until all referenced offers land",
@@ -949,18 +1002,55 @@ mod tests {
         let o1 = eid(2);
         let o2 = eid(3);
         let p = eid(9);
+        let p1 = pk();
         // Partial arrives first — no request yet.
-        let out0 = ingest_tuple(&mut tree, partial_for(p, r, pk(), 50, vec![o1, o2]));
+        let out0 = ingest_tuple(&mut tree, partial_for(p, r, p1, 50, vec![o1, o2]));
         assert!(out0.0.is_empty());
         // Request lands: partial re-enqueued but offers still missing.
         let out1 = ingest_tuple(&mut tree, req(r, pk(), 100));
         assert_eq!(event_ids(&out1.0), vec![(r, "Request")]);
         // o1 lands: partial re-examined, still pending on o2.
-        let out2 = ingest_tuple(&mut tree, offer_with(o1, r, pk(), 110, 1));
+        let out2 = ingest_tuple(&mut tree, offer_with(o1, r, p1, 110, 1));
         assert_eq!(event_ids(&out2.0), vec![(o1, "Offer")]);
         // o2 lands: partial fires.
         let out3 = ingest_tuple(&mut tree, offer_with(o2, r, pk(), 120, 2));
         assert_eq!(event_ids(&out3.0), vec![(o2, "Offer"), (p, "Partial")]);
+    }
+
+    #[test]
+    fn partial_from_non_offer_author_is_rejected() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let r = eid(1);
+        let o1 = eid(2);
+        let o2 = eid(3);
+        let p = eid(9);
+        let p1 = pk();
+        let p2 = pk();
+        let imposter = pk();
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+        let _ = ingest_tuple(&mut tree, offer_with(o1, r, p1, 200, 1));
+        let _ = ingest_tuple(&mut tree, offer_with(o2, r, p2, 210, 2));
+
+        let out = ingest_tuple(&mut tree, partial_for(p, r, imposter, 300, vec![o1, o2]));
+        assert_eq!(event_ids(&out.0), vec![(p, "Rejected")]);
+    }
+
+    #[test]
+    fn partial_naming_other_peers_share_index_is_rejected() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let r = eid(1);
+        let o1 = eid(2);
+        let o2 = eid(3);
+        let p = eid(9);
+        let p1 = pk();
+        let p2 = pk();
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+        // p1 owns share #2, p2 owns share #1; `partial_for` produces share #1.
+        let _ = ingest_tuple(&mut tree, offer_with(o1, r, p1, 200, 2));
+        let _ = ingest_tuple(&mut tree, offer_with(o2, r, p2, 210, 1));
+
+        let out = ingest_tuple(&mut tree, partial_for(p, r, p1, 300, vec![o1, o2]));
+        assert_eq!(event_ids(&out.0), vec![(p, "Rejected")]);
     }
 
     #[test]
@@ -1018,5 +1108,68 @@ mod tests {
         let _ = ingest_tuple(&mut tree, offer_with(eid(3), r, pk(), 210, 2));
         let _ = tree.timer_expired(r);
         assert!(tree.timer_expired(r).is_none());
+    }
+
+    fn owners(entries: &[(PublicKey, u32)]) -> Vec<ParticipantShares> {
+        entries
+            .iter()
+            .map(|(pubkey, index)| ParticipantShares {
+                pubkey: *pubkey,
+                share_indices: vec![share_index(*index)],
+            })
+            .collect()
+    }
+
+    /// A member who copies another member's offer, or names their share first, is refused, so
+    /// the owner's own offer still counts and the owner gets the credit.
+    #[test]
+    fn offer_naming_another_members_share_is_rejected() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let alice = pk();
+        let mallory = pk();
+        tree.add_share_owners(&owners(&[(alice, 1), (mallory, 2)]));
+        let r = eid(1);
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+
+        let out = ingest_tuple(&mut tree, offer_with(eid(2), r, mallory, 150, 1));
+        assert_eq!(event_ids(&out.0), vec![(eid(2), "Rejected")]);
+
+        let out = ingest_tuple(&mut tree, offer_with(eid(3), r, alice, 200, 1));
+        assert_eq!(event_ids(&out.0), vec![(eid(3), "Offer")]);
+        let out = ingest_tuple(&mut tree, offer_with(eid(4), r, mallory, 210, 2));
+        assert_eq!(event_ids(&out.0), vec![(eid(4), "Offer")]);
+    }
+
+    /// Shares the map doesn't list stay open to anyone, as they were before the map existed.
+    #[test]
+    fn offer_for_an_unlisted_share_is_accepted() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let alice = pk();
+        tree.add_share_owners(&owners(&[(alice, 1)]));
+        let r = eid(1);
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+
+        let out = ingest_tuple(&mut tree, offer_with(eid(2), r, pk(), 150, 2));
+        assert_eq!(event_ids(&out.0), vec![(eid(2), "Offer")]);
+    }
+
+    /// The app's own list wins, and a later list only fills in shares the first one left out.
+    #[test]
+    fn later_owner_lists_only_fill_gaps() {
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let alice = pk();
+        let bob = pk();
+        let mallory = pk();
+        tree.add_share_owners(&owners(&[(alice, 1)]));
+        tree.add_share_owners(&owners(&[(mallory, 1), (bob, 2)]));
+        let r = eid(1);
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+
+        let out = ingest_tuple(&mut tree, offer_with(eid(2), r, mallory, 150, 1));
+        assert_eq!(event_ids(&out.0), vec![(eid(2), "Rejected")]);
+        let out = ingest_tuple(&mut tree, offer_with(eid(3), r, mallory, 160, 2));
+        assert_eq!(event_ids(&out.0), vec![(eid(3), "Rejected")]);
+        let out = ingest_tuple(&mut tree, offer_with(eid(4), r, bob, 170, 2));
+        assert_eq!(event_ids(&out.0), vec![(eid(4), "Offer")]);
     }
 }

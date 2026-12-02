@@ -81,6 +81,7 @@ pub struct ChannelClient {
     key_context: KeyContext,
     init_data: Option<crate::ChannelInitData>,
     settling_window: Duration,
+    share_owners: Vec<crate::channel::ParticipantShares>,
 }
 
 impl ChannelClient {
@@ -92,7 +93,17 @@ impl ChannelClient {
             key_context,
             init_data,
             settling_window: DEFAULT_SETTLING_WINDOW,
+            share_owners: Vec::new(),
         }
+    }
+
+    /// Who owns which share, from a source the app trusts more than the channel's creation
+    /// event, such as the keygen or recovery this app took part in. Offers naming a share owned
+    /// by someone else are refused. The creation event's list only fills in shares this list
+    /// leaves out.
+    pub fn with_share_owners(mut self, owners: Vec<crate::channel::ParticipantShares>) -> Self {
+        self.share_owners = owners;
+        self
     }
 
     /// Override the settling window (how long to wait for more offers before
@@ -203,8 +214,10 @@ impl ChannelClient {
         let key_context = self.key_context.clone();
         let creation_key_context = self.key_context.clone();
         let settling_window = self.settling_window;
+        let share_owners = self.share_owners;
         tokio::spawn(async move {
             let mut tree = SigningEventTree::new(key_context, settling_window);
+            tree.add_share_owners(&share_owners);
             let mut timers: HashMap<EventId, Instant> = HashMap::new();
             let mut activity = ActivityState::default();
             let mut publish_done_closed = false;
@@ -341,10 +354,16 @@ impl ChannelClient {
                             Some(ChannelRunnerEvent::CreationEventReceived) => {
                                 // The runner only accepts a creation event that passes
                                 // `init_participants`, so this lookup finds participants.
-                                if let Some(participants) = runner_handle_for_task
-                                    .creation_event()
-                                    .and_then(|event| init_participants(&event, &creation_key_context))
-                                {
+                                let event = runner_handle_for_task.creation_event();
+                                let participants = event
+                                    .as_ref()
+                                    .and_then(|event| init_participants(event, &creation_key_context));
+                                if let (Some(event), Some(participants)) = (event, participants) {
+                                    // The app's own list of share owners goes in first, so this
+                                    // only fills in shares that list leaves out.
+                                    if let Ok(init_data) = decode_bincode::<crate::ChannelInitData>(&event) {
+                                        tree.add_share_owners(&init_data.participants);
+                                    }
                                     sink.send(ChannelEvent::ChannelState { participants });
                                 }
                             }
