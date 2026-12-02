@@ -9,6 +9,7 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/backup_run.dart';
+import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
@@ -35,6 +36,32 @@ class FakeHomeWallet {
   /// Signed but not broadcast, shown above the history.
   final List<Transaction> unbroadcasted;
 
+  final List<Coin> coins;
+
+  /// Coins whose freeze the wallet refuses, by `txid:vout`.
+  final Set<String> refuseFreezing;
+
+  /// Every freeze the app asked for, as `txid:vout frozen: bool`.
+  final frozenCalls = <String>[];
+
+  /// Receive indices the app marked as handed out.
+  final shared = <int>[];
+
+  /// Wallet updates after the first, which the wallet pushes when something
+  /// it lists changes without a transaction.
+  final _updates = StreamController<TxState>.broadcast();
+
+  /// Signing sessions starting or ending, as the coordinator signals them.
+  final signingSignals = StreamController<void>.broadcast();
+
+  /// How often the address list was read.
+  var addressReads = 0;
+
+  /// Receive indices the app asked a device to show.
+  final verified = <int>[];
+  final List<AddressRow> receiveRows;
+  final List<AddressRow> changeRows;
+
   late final masterAppkey = MasterAppkey(
     field0: U8Array65(Uint8List(65)..[1] = name.hashCode & 0xff),
   );
@@ -48,6 +75,10 @@ class FakeHomeWallet {
     this.backupsUnfinished = false,
     this.strandedCoins = 0,
     this.unbroadcasted = const [],
+    this.coins = const [],
+    this.refuseFreezing = const {},
+    this.receiveRows = const [],
+    this.changeRows = const [],
   });
 
   BackupRun get backupRun => BackupRun(
@@ -79,6 +110,9 @@ class _FakeFrostKey implements FrostKey {
   BitcoinNetwork? bitcoinNetwork() => BitcoinNetwork.bitcoin;
 
   @override
+  List<AccessStructure> accessStructures() => [_FakeAccessStructure()];
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -91,11 +125,94 @@ class _FakeSuperWallet implements SuperWallet {
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
 
   @override
-  Stream<TxState> subTxState({required MasterAppkey masterAppkey}) =>
-      Stream.value(wallet.txState);
+  Stream<TxState> subTxState({required MasterAppkey masterAppkey}) async* {
+    yield wallet.txState;
+    yield* wallet._updates.stream;
+  }
 
   @override
   int height() => 285123;
+
+  @override
+  List<Coin> listCoins({required MasterAppkey masterAppkey}) => wallet.coins;
+
+  @override
+  List<AddressRow> addressRows({
+    required Coordinator coord,
+    required MasterAppkey masterAppkey,
+    required bool change,
+  }) {
+    wallet.addressReads++;
+    if (change) return wallet.changeRows;
+    final rows = wallet.receiveRows;
+    final next = rows.lastOrNull;
+    if (next == null || !wallet.shared.contains(next.index)) return rows;
+    // Handing out the next address reveals the one after it, as the wallet does.
+    AddressRow at(AddressRow row, int index, bool isNext) => AddressRow(
+      index: index,
+      address: row.address,
+      isChange: row.isChange,
+      used: index == row.index && row.used,
+      txCount: index == row.index ? row.txCount : 0,
+      balance: index == row.index ? row.balance : 0,
+      isNext: isNext,
+    );
+    return [
+      for (final row in rows.take(rows.length - 1)) row,
+      at(next, next.index, false),
+      at(next, next.index + 1, true),
+    ];
+  }
+
+  @override
+  Future<bool> markAddressShared({
+    required MasterAppkey masterAppkey,
+    required int derivationIndex,
+  }) async {
+    // As the wallet does, a newly shared address pushes a wallet update.
+    final alreadyShared = wallet.shared.contains(derivationIndex);
+    wallet.shared.add(derivationIndex);
+    if (!alreadyShared) wallet._updates.add(wallet.txState);
+    return alreadyShared;
+  }
+
+  @override
+  int addressScanAhead() => 50;
+
+  /// Always the bridge's test address, #24: Dart cannot make another.
+  @override
+  AddressInfo? getAddressInfo({
+    required MasterAppkey masterAppkey,
+    required int index,
+  }) => index == 24 ? SuperWallet.testAddressInfo() : null;
+
+  @override
+  void setCoinFrozen({
+    required MasterAppkey masterAppkey,
+    required OutPoint outpoint,
+    required bool frozen,
+  }) {
+    if (wallet.refuseFreezing.contains('$outpoint')) {
+      throw StateError('that coin was just spent');
+    }
+    wallet.frozenCalls.add('$outpoint frozen: $frozen');
+    // As the wallet does, the coin list changes and an update says so.
+    final coins = wallet.coins;
+    final at = coins.indexWhere((coin) => '${coin.outpoint}' == '$outpoint');
+    if (at < 0) return;
+    final coin = coins[at];
+    coins[at] = Coin(
+      outpoint: coin.outpoint,
+      value: coin.value,
+      address: coin.address,
+      isChange: coin.isChange,
+      derivationIndex: coin.derivationIndex,
+      confirmationHeight: coin.confirmationHeight,
+      confirmationTime: coin.confirmationTime,
+      frozen: frozen,
+    );
+    wallet._updates.add(wallet.txState);
+  }
 
   @override
   Future<(int, int)> gapStrandedValue({
@@ -126,8 +243,22 @@ class _FakeCoordinator implements Coordinator {
   BackupRun getBackupRun({required KeyId keyId}) => _wallet(keyId)!.backupRun;
 
   @override
-  Stream<void> subSigningSessionSignals({required KeyId keyId}) =>
-      Stream.value(null);
+  Stream<void> subSigningSessionSignals({required KeyId keyId}) async* {
+    yield null;
+    yield* _wallet(keyId)!.signingSignals.stream;
+  }
+
+  @override
+  Stream<VerifyAddressProtocolState> verifyAddress({
+    required KeyId keyId,
+    required int addressIndex,
+  }) {
+    _wallet(keyId)!.verified.add(addressIndex);
+    return const Stream.empty();
+  }
+
+  @override
+  Future<void> cancelProtocol() async {}
 
   @override
   List<UnbroadcastedTx> unbroadcastedTxs({
@@ -150,6 +281,15 @@ class _FakeCoordinator implements Coordinator {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// Held by the one device plugged in.
+class _FakeAccessStructure implements AccessStructure {
+  @override
+  List<DeviceId> devices() => [plugged.id];
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 /// The one device plugged in.
 final plugged = ConnectedDevice(
   name: 'Frosty',
@@ -160,6 +300,19 @@ final plugged = ConnectedDevice(
   recoveryMode: const RecoveryMode.off(),
   genuine: const GenuineStatus.unverified(firmwareSupportsCheck: true),
 );
+
+/// An outpoint the app keys by its `txid:vout` text, which is all it reads.
+class FakeOutPoint implements OutPoint {
+  final String key;
+
+  FakeOutPoint(this.key);
+
+  @override
+  String toString() => key;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _FakeUnbroadcastedTx implements UnbroadcastedTx {
   @override
@@ -225,6 +378,7 @@ Widget fakeHome(
       child: SuperWalletContext(
         appCtx: appCtx,
         child: MaterialApp(
+          navigatorKey: rootNavKey,
           theme: theme,
           home: HomeContext(
             scaffoldKey: GlobalKey(),

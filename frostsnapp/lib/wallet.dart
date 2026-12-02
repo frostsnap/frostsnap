@@ -809,16 +809,27 @@ class WalletBottomBar extends StatelessWidget {
 }
 
 /// Opens Receive, first offering to finish the wallet's backups.
-Future<void> showReceive(BuildContext context, WalletContext walletCtx) async {
+/// Before an address is handed out, offers to finish an unfinished backup.
+/// `false` when the user went to finish it or backed out, and then nothing
+/// should be handed out yet.
+Future<bool> readyToReceive(
+  BuildContext context,
+  WalletContext walletCtx,
+) async {
   final backupRun = coord.getBackupRun(keyId: walletCtx.wallet.keyId());
   if (!backupRun.isComplete) {
     final frostKey = walletCtx.wallet.frostKey();
     if (frostKey != null) {
       final accessStructure = frostKey.accessStructures()[0];
       final choice = await showSecureWalletDialog(context, accessStructure);
-      if (choice != SecureWalletChoice.later) return;
+      if (choice != SecureWalletChoice.later) return false;
     }
   }
+  return context.mounted;
+}
+
+Future<void> showReceive(BuildContext context, WalletContext walletCtx) async {
+  if (!await readyToReceive(context, walletCtx)) return;
   if (!context.mounted) return;
   showBottomSheetOrDialog(
     context,
@@ -906,10 +917,13 @@ Future<void> showUnbroadcastedTxDetails(
 
 /// Opens Send, or the outgoing transaction(s) still waiting to be signed or
 /// broadcast, so a second send cannot start over an unfinished one.
+///
+/// [coins], when given, are the coins the new send spends.
 Future<void> showPickOutgoingTxDialog(
   BuildContext context,
-  WalletContext walletCtx,
-) async {
+  WalletContext walletCtx, {
+  List<OutPoint>? coins,
+}) async {
   final unbroadcastedTxs = coord.unbroadcastedTxs(
     sWallet: walletCtx.wallet.superWallet,
     masterAppkey: walletCtx.masterAppkey,
@@ -925,11 +939,18 @@ Future<void> showPickOutgoingTxDialog(
           superWallet: walletCtx.superWallet,
           masterAppkey: walletCtx.masterAppkey,
           txStream: walletCtx.txStream,
+          initialCoins: coins,
         ),
       ),
     );
     return;
   }
+
+  // A send started earlier has to be finished or cancelled before another
+  // starts, so chosen coins can't go anywhere yet. Say so rather than drop
+  // them unseen.
+  if (coins != null && !await _confirmUnfinishedSend(context)) return;
+  if (!context.mounted) return;
 
   if (unbroadcastedTxs.length == 1) {
     await showUnbroadcastedTxDetails(
@@ -977,6 +998,31 @@ Future<void> showPickOutgoingTxDialog(
       );
     },
   );
+}
+
+/// Whether to show the unfinished send in place of spending chosen coins.
+Future<bool> _confirmUnfinishedSend(BuildContext context) async {
+  final show = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Finish the send you started'),
+      content: const Text(
+        'A transaction you started is still waiting to be signed or '
+        'broadcast. Finish or cancel it, and then spend these coins.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Not now'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Show transaction'),
+        ),
+      ],
+    ),
+  );
+  return show == true;
 }
 
 class UpdatingBalance extends StatefulWidget {

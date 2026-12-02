@@ -9,6 +9,7 @@ import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/nonce_limit_warning.dart';
 import 'package:frostsnap/snackbar.dart';
+import 'package:frostsnap/src/rust/api/bitcoin.dart' show OutPoint;
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/coins.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
@@ -139,6 +140,10 @@ class WalletSendPage extends StatefulWidget {
   final Stream<TxState> txStream;
   final double initialFeerate;
   final ScrollController? scrollController;
+
+  /// The coins to spend, chosen before Send opened; the wallet chooses when null.
+  final List<OutPoint>? initialCoins;
+
   const WalletSendPage({
     super.key,
     required this.superWallet,
@@ -146,6 +151,7 @@ class WalletSendPage extends StatefulWidget {
     required this.txStream,
     this.initialFeerate = 3.0,
     this.scrollController,
+    this.initialCoins,
   });
 
   BuildTxState buildTx() {
@@ -194,6 +200,9 @@ class _WalletSendPageState extends State<WalletSendPage> {
     scrollController = widget.scrollController ?? ScrollController();
 
     state = widget.buildTx();
+    if (widget.initialCoins case final coins? when coins.isNotEmpty) {
+      state.setSelectedCoins(outpoints: coins);
+    }
 
     // We only support one access structure for now.
     final accessStructure = state.accessStructures().first;

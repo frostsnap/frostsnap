@@ -13,7 +13,7 @@ class MainFlutterWindow: NSWindow {
     // lib/desktop/desktop_layout.dart: below the minimum, parts of the
     // desktop layout would be cut off.
     self.setContentSize(NSSize(width: 1280, height: 800))
-    self.contentMinSize = NSSize(width: 1030, height: 500)
+    self.contentMinSize = NSSize(width: 1030, height: 600)
     self.center()
 
     RegisterGeneratedPlugins(registry: flutterViewController)

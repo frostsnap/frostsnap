@@ -31,6 +31,9 @@ class FakeSettings implements Settings {
   bool hideBalance() => false;
 
   @override
+  bool isInDeveloperMode() => false;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -73,6 +76,13 @@ class FakeTx implements Transaction {
 
   @override
   int? timestamp() => seconds;
+
+  /// Pays no one address the tests look at.
+  @override
+  int? sumInputsSpendingSpk({required ScriptBuf spk}) => null;
+
+  @override
+  int sumOutputsToSpk({required ScriptBuf spk}) => 0;
 
   @override
   List<TxOutInfo> recipients() => [

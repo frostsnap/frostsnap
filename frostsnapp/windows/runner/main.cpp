@@ -33,7 +33,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (!window.Create(L"Frostsnap", origin, size)) {
     return EXIT_FAILURE;
   }
-  window.SetMinimumSize(Win32Window::Size(1030, 500));
+  window.SetMinimumSize(Win32Window::Size(1030, 600));
   window.SetQuitOnClose(true);
 
   ::MSG msg;
