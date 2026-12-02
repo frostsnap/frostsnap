@@ -43,7 +43,6 @@ Future<T?> showDeviceActionDialog<T>({
     }
   });
 
-  final theme = Theme.of(context);
   final result = await showAppBottomSheet<T>(
     context,
     isDismissible: false,
@@ -64,7 +63,8 @@ Future<T?> showDeviceActionDialog<T>({
             Container(
               padding: EdgeInsets.only(right: 24, left: 24, top: 3),
               decoration: BoxDecoration(
-                color: theme.colorScheme.surfaceContainer,
+                // Read here, so the sheet follows a theme change while open.
+                color: Theme.of(dialogContext_).colorScheme.surfaceContainer,
                 borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
                 boxShadow: const [
                   BoxShadow(blurRadius: 10, offset: Offset(0, -2)),
@@ -129,11 +129,13 @@ class DialogHeader extends StatelessWidget {
         left: 25.0,
         right: 25.0,
       ),
-      child: DefaultTextStyle(
+      // Merged, so the text keeps the theme's colour: a bare TextStyle would
+      // draw white, which vanishes on the light theme's surface.
+      child: DefaultTextStyle.merge(
         style: TextStyle(
           fontSize: 18.0,
           fontWeight: FontWeight.normal,
-          //color: textPrimaryColor,
+          color: theme.colorScheme.onSurface,
         ),
         child: Align(alignment: Alignment.topCenter, child: child),
       ),
@@ -168,10 +170,11 @@ class DialogFooter extends StatelessWidget {
         left: 25.0,
         right: 25.0,
       ), // Padding for the header
-      child: DefaultTextStyle(
+      child: DefaultTextStyle.merge(
         style: TextStyle(
           fontSize: 18.0, // Default text size
           fontWeight: FontWeight.normal, // Default text weight
+          color: theme.colorScheme.onSurface,
         ), // The content passed to the header
         child: Align(alignment: Alignment.topCenter, child: child),
       ),

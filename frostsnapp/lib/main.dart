@@ -13,6 +13,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/serialport.dart';
 import 'package:frostsnap/settings.dart';
@@ -25,6 +26,7 @@ import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/init.dart';
 import 'package:frostsnap/src/rust/api/log.dart';
+import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/frb_generated.dart';
 
 Future<void> main(List<String> args) async {
@@ -192,12 +194,13 @@ class MyApp extends StatefulWidget {
 
 class _MyAppState extends State<MyApp> {
   late final Future<List<void>> googleFontsPending;
-  late ColorScheme colorScheme;
+  late ColorScheme lightScheme;
+  late ColorScheme darkScheme;
 
-  void _setColorTheme() => colorScheme = ColorScheme.fromSeed(
-    brightness: Brightness.dark,
-    seedColor: seedColor,
-  );
+  void _setColorTheme() {
+    lightScheme = lightColorScheme();
+    darkScheme = darkColorScheme();
+  }
 
   @override
   void initState() {
@@ -218,7 +221,9 @@ class _MyAppState extends State<MyApp> {
   // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
-    final baseTheme = ThemeData(useMaterial3: true, colorScheme: colorScheme);
+    final isDesktop = isDesktopPlatform(defaultTargetPlatform);
+    // Absent only when startup failed, and then there is no stored choice.
+    final settings = SettingsContext.of(context);
 
     return FutureBuilder(
       future: googleFontsPending,
@@ -226,20 +231,22 @@ class _MyAppState extends State<MyApp> {
         if (snapshot.connectionState != ConnectionState.done) {
           return Center(child: CircularProgressIndicator());
         }
-        final textTheme = GoogleFonts.notoSansTextTheme(baseTheme.textTheme);
 
-        return MaterialApp(
-          navigatorKey: rootNavKey,
-          scaffoldMessengerKey: rootScaffoldMessengerKey,
-          title: 'Frostsnap',
-          theme: baseTheme.copyWith(
-            colorScheme: colorScheme,
-            textTheme: textTheme,
+        return StreamBuilder<Appearance?>(
+          stream: settings?.appearance,
+          initialData: settings?.settings.appearance(),
+          builder: (context, appearance) => MaterialApp(
+            navigatorKey: rootNavKey,
+            scaffoldMessengerKey: rootScaffoldMessengerKey,
+            title: 'Frostsnap',
+            theme: appTheme(lightScheme),
+            darkTheme: appTheme(darkScheme),
+            themeMode: themeModeFor(appearance.data, isDesktop: isDesktop),
+            home: widget.startupError == null
+                ? const MyHomePage()
+                : StartupErrorWidget(error: widget.startupError!),
+            debugShowCheckedModeBanner: false,
           ),
-          home: widget.startupError == null
-              ? const MyHomePage()
-              : StartupErrorWidget(error: widget.startupError!),
-          debugShowCheckedModeBanner: false,
         );
       },
     );
