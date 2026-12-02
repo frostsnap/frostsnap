@@ -40,6 +40,7 @@ pub struct _RemoteSignSessionId(pub [u8; 32]);
 pub struct _RemoteSignRandomness(pub [u8; 32]);
 
 #[derive(Debug, Clone)]
+#[frb(non_opaque)]
 pub enum SigningDetails {
     Message {
         message: String,
