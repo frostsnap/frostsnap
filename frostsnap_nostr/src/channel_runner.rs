@@ -1341,6 +1341,29 @@ async fn process_inner_event(
     }
 }
 
+/// Looks up inner events by id across the channel's whole history on the relays. An inner
+/// event counts only when its signature checks out. A lookup that fails or runs out of time
+/// returns what it found.
+pub(crate) async fn lookup_inner_events(
+    client: &Client,
+    channel_keys: &ChannelKeys,
+    ids: &std::collections::BTreeSet<nostr_sdk::EventId>,
+    timeout: Duration,
+) -> Vec<Event> {
+    let conversation_key = ConversationKey::new(channel_keys.shared_secret);
+    let lookup = find_channel_events(
+        client,
+        &channel_keys.channel_id_hex(),
+        &conversation_key,
+        timeout,
+        |inner| ids.contains(&inner.id),
+        // The lookup keeps each inner event once.
+        |found| found.len() >= ids.len(),
+    )
+    .await;
+    lookup.found.into_iter().map(|(_, inner)| inner).collect()
+}
+
 pub(crate) fn decrypt_inner_event(
     outer_event: &Event,
     conversation_key: &ConversationKey,
