@@ -939,10 +939,10 @@ pub(crate) mod test {
         claimed: bool,
     }
 
-    struct Fixture {
-        wallet: CoordSuperWallet,
+    pub(crate) struct Fixture {
+        pub(crate) wallet: CoordSuperWallet,
         handler: ConnectionHandler,
-        master_appkey: MasterAppkey,
+        pub(crate) master_appkey: MasterAppkey,
         recipient: bitcoin::Address,
         blocks: Vec<BlockId>,
         /// Where an [`on_disk`](Self::on_disk) fixture keeps its database file.
@@ -952,7 +952,7 @@ pub(crate) mod test {
     impl Fixture {
         const DB_FILE: &str = "wallet.sql";
 
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self::with_db(rusqlite::Connection::open_in_memory().unwrap(), None)
         }
 
@@ -996,7 +996,7 @@ pub(crate) mod test {
 
         /// Deliver a confirmed payment to either keychain. Change lands on the internal one,
         /// which is where the burned indices are.
-        fn fund_keychain(
+        pub(crate) fn fund_keychain(
             &mut self,
             account_keychain: BitcoinAccountKeychain,
             index: u32,
@@ -1056,7 +1056,7 @@ pub(crate) mod test {
         /// server only reports activity on scripts it subscribes to, so change sent past that window
         /// arrives as an unattributed output of a transaction we hold only because we own a spent
         /// prevout. Nothing in the update points at it.
-        fn spend_paying_unannounced_change(
+        pub(crate) fn spend_paying_unannounced_change(
             &mut self,
             spend: OutPoint,
             change_index: u32,
