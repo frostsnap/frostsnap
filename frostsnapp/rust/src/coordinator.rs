@@ -20,6 +20,7 @@ use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
 use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
 use frostsnap_coordinator::persist::{Persist, Persisted, TakeStaged};
+use frostsnap_coordinator::remote_keygen::RemoteKeyGen;
 use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::verify_address::{VerifyAddressProtocol, VerifyAddressProtocolState};
 use frostsnap_coordinator::wait_for_single_device::{
@@ -29,12 +30,13 @@ use frostsnap_coordinator::{
     AppMessageBody, DeviceChange, DeviceMode, FirmwareVersion, Sink, UiProtocol, UiStack,
     UsbSender, UsbSerialManager, ValidatedFirmwareBin, WaitForToUserMessage,
 };
+use frostsnap_core::coordinator::remote_keygen::RemoteKeygenPayload;
 use frostsnap_core::coordinator::restoration::{
     PhysicalBackupPhase, RecoverShare, RestorationState, ToUserRestoration,
 };
 use frostsnap_core::coordinator::{
-    BeginKeygen, CoordAccessStructure, CoordFrostKey, CoordinatorSend, CoordinatorToUserMessage,
-    FrostCoordinator, NonceReplenishRequest,
+    BeginKeygen, BroadcastPayload, CoordAccessStructure, CoordFrostKey, CoordinatorSend,
+    CoordinatorToUserMessage, FrostCoordinator, NonceReplenishRequest, SendFinalizeKeygen,
 };
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
@@ -48,8 +50,21 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{event, Level};
 const N_NONCE_STREAMS: usize = 4;
+
+/// Outbound routing slot for the active remote keygen ceremony so `CoordinatorSend::Broadcast`
+/// outputs from the sync USB loop reach the async Nostr keygen task.
+pub(crate) struct RemoteBroadcastRegistration {
+    pub keygen_id: KeygenId,
+    pub tx: mpsc::UnboundedSender<(DeviceId, RemoteKeygenPayload)>,
+    pub cancel: CancellationToken,
+}
+
+/// What a step in progress shows when the coordinator couldn't save its changes.
+const SAVE_FAILED_MESSAGE: &str = "Saving failed, so this step stopped. Start it again.";
 
 /// Lock order: when holding more than one of these at once, take them in this order:
 ///
@@ -59,15 +74,13 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
-/// What a step in progress shows when the coordinator couldn't save its changes.
-const SAVE_FAILED_MESSAGE: &str = "Saving failed, so this step stopped. Start it again.";
-
+#[derive(Clone)]
 pub struct FfiCoordinator {
-    usb_manager: Mutex<Option<UsbSerialManager>>,
+    usb_manager: Arc<Mutex<Option<UsbSerialManager>>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
     signing_session_signals: Arc<Mutex<HashMap<KeyId, Signal>>>,
-    thread_handle: Mutex<Option<JoinHandle<()>>>,
-    ui_stack: Arc<Mutex<UiStack>>,
+    thread_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    pub(crate) ui_stack: Arc<Mutex<UiStack>>,
     pub(crate) usb_sender: UsbSender,
     firmware_bin: Option<ValidatedFirmwareBin>,
     firmware_upgrade_progress: Arc<Mutex<Option<Box<dyn Sink<f32>>>>>,
@@ -82,6 +95,7 @@ pub struct FfiCoordinator {
     // backup management
     pub(crate) backup_state: Arc<Mutex<Persisted<BackupState>>>,
     pub(crate) backup_run_streams: Arc<Mutex<BTreeMap<KeyId, StreamSink<BackupRun>>>>,
+    pub(crate) active_remote_broadcast: Arc<Mutex<Option<RemoteBroadcastRegistration>>>,
 }
 
 type Signal = Box<dyn Sink<()>>;
@@ -133,7 +147,7 @@ impl FfiCoordinator {
         let usb_sender = usb_manager.usb_sender();
         let firmware_bin = usb_manager.upgrade_bin();
 
-        let usb_manager = Mutex::new(Some(usb_manager));
+        let usb_manager = Arc::new(Mutex::new(Some(usb_manager)));
         drop(db_);
 
         Ok(Self {
@@ -153,6 +167,7 @@ impl FfiCoordinator {
             genuine_check,
             backup_state: Arc::new(Mutex::new(backup_state)),
             backup_run_streams: Default::default(),
+            active_remote_broadcast: Default::default(),
         })
     }
 
@@ -181,6 +196,7 @@ impl FfiCoordinator {
         let device_list = self.device_list.clone();
         let device_list_stream = self.device_list_stream.clone();
         let genuine_check = self.genuine_check.clone();
+        let active_remote_broadcast = self.active_remote_broadcast.clone();
 
         let handle = std::thread::spawn(move || {
             loop {
@@ -447,14 +463,29 @@ impl FfiCoordinator {
                         CoordinatorSend::ToUser(msg) => {
                             ui_stack.process_to_user_message(msg);
                         }
-                        CoordinatorSend::Broadcast { channel, .. } => {
-                            // Only remote (nostr) sessions emit these and the app has no
-                            // transport for them yet.
-                            event!(
-                                Level::WARN,
-                                keygen_id = channel.to_string(),
-                                "dropping broadcast with no remote transport"
-                            );
+                        CoordinatorSend::Broadcast {
+                            channel,
+                            from,
+                            payload: BroadcastPayload::RemoteKeygen(payload),
+                        } => {
+                            if let Some(reg) = &*active_remote_broadcast.lock().unwrap() {
+                                if reg.keygen_id == channel {
+                                    let _ = reg.tx.send((from, payload));
+                                } else {
+                                    event!(
+                                        Level::WARN,
+                                        keygen_id = channel.to_string(),
+                                        registered = reg.keygen_id.to_string(),
+                                        "remote broadcast for non-active keygen, dropping"
+                                    );
+                                }
+                            } else {
+                                event!(
+                                    Level::WARN,
+                                    keygen_id = channel.to_string(),
+                                    "remote broadcast with no active registration, dropping"
+                                );
+                            }
                         }
                     }
                 }
@@ -1500,6 +1531,104 @@ impl FfiCoordinator {
         BackupRun { devices }
     }
 
+    /// Persist a remotely recovered wallet atomically, drive consolidation on any
+    /// local devices that posted shares, and notify the UI.
+    pub(crate) fn finalize_remote_recovery_from_transport(
+        &self,
+        ras: &frostsnap_core::coordinator::restoration::RecoveringAccessStructure,
+        key_name: String,
+        purpose: frostsnap_core::device::KeyPurpose,
+        my_local_devices: &std::collections::BTreeSet<DeviceId>,
+        encryption_key: SymmetricKey,
+        rng: &mut impl frostsnap_core::schnorr_fun::fun::rand_core::RngCore,
+    ) -> Result<AccessStructureRef> {
+        let asr = {
+            let mut coord = self.coordinator.lock().unwrap();
+            let mut db = self.db.lock().unwrap();
+            coord.staged_mutate(&mut *db, |coord| {
+                Ok(coord.finalize_remote_recovery(
+                    ras,
+                    key_name.clone(),
+                    purpose,
+                    my_local_devices,
+                    encryption_key,
+                    rng,
+                )?)
+            })?
+        };
+
+        for device_id in my_local_devices.iter().copied() {
+            self.exit_recovery_mode(device_id, asr, encryption_key);
+        }
+
+        self.emit_key_state();
+        Ok(asr)
+    }
+
+    /// Finalize remote keygen, send USB finalize messages to local devices,
+    /// emit key state, and perform best-effort backup run initialization.
+    pub(crate) fn finalize_remote_keygen_with_side_effects(
+        &self,
+        keygen_id: KeygenId,
+        encryption_key: SymmetricKey,
+    ) -> Result<(AccessStructureRef, BTreeMap<DeviceId, ShareIndex>)> {
+        let (asr, device_to_share_index) = {
+            let mut coord = self.coordinator.lock().unwrap();
+            let mut db = self.db.lock().unwrap();
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            let kg = ui_stack
+                .get_mut::<RemoteKeyGen>()
+                .ok_or_else(|| anyhow!("RemoteKeyGen UiProtocol no longer on the stack"))?;
+
+            let finalized: SendFinalizeKeygen = coord.staged_mutate(&mut *db, |coord| {
+                Ok(coord.finalize_remote_keygen(
+                    keygen_id,
+                    encryption_key,
+                    &mut rand::thread_rng(),
+                )?)
+            })?;
+            let asr = finalized.access_structure_ref;
+            let d2si = finalized.device_to_share_index.clone();
+            self.usb_sender.send_from_core(finalized);
+            kg.keygen_finalized(asr);
+            (asr, d2si)
+        };
+
+        self.emit_key_state();
+
+        if let Err(e) = (|| -> Result<()> {
+            let share_indices: Vec<u32> = {
+                let coord = self.coordinator.lock().unwrap();
+                let access_structure = coord
+                    .get_access_structure(asr)
+                    .ok_or_else(|| anyhow!("access structure missing after finalize"))?;
+                access_structure
+                    .iter_shares()
+                    .map(|(_, si)| {
+                        u32::try_from(si).map_err(|_| anyhow!("share index out of u32 range"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+
+            let mut backup_state = self.backup_state.lock().unwrap();
+            let mut db = self.db.lock().unwrap();
+            backup_state.mutate2(&mut *db, |state, mutations| {
+                state.start_run(asr, share_indices, mutations);
+                Ok(())
+            })?;
+            Ok(())
+        })() {
+            tracing::warn!(error = %e, "best-effort backup setup failed after remote finalize");
+        }
+
+        let backup_run = self.build_backup_run(asr.key_id);
+        if let Some(stream) = self.backup_run_streams.lock().unwrap().get(&asr.key_id) {
+            let _ = stream.add(backup_run);
+        }
+
+        Ok((asr, device_to_share_index))
+    }
+
     pub(crate) fn backup_stream_emit(&self, key_id: KeyId) -> Result<()> {
         let backup_run = self.build_backup_run(key_id);
         self.backup_run_streams
@@ -1613,8 +1742,37 @@ mod test {
             session_id,
             Box::new(state.clone()),
         );
-        let mut handle =
-            crate::api::signing::SigningSessionHandle::install(&ffi, dispatcher, commands, state);
+        let mut handle = crate::api::signing::SigningSessionHandle::install(
+            &ffi, dispatcher, commands, state, None,
+        );
+
+        assert_takes_coordinator_first(&ffi, move |_| {
+            let _ = handle.request_device_sign(device_id, SymmetricKey([3; 32]));
+        });
+    }
+
+    #[test]
+    fn remote_request_device_sign_takes_coordinator_first() {
+        let ffi = ffi_coordinator();
+        let key_id = KeyId([1; 32]);
+        let session_id = SignSessionId([2; SignSessionId::LEN]);
+        let device_id = DeviceId([2; 33]);
+        let state = crate::api::broadcast::BehaviorBroadcast::empty();
+        let (dispatcher, commands) = frostsnap_coordinator::signing::SigningDispatcher::new_remote(
+            [device_id].into(),
+            key_id,
+            session_id,
+            Default::default(),
+            Box::new(state.clone()),
+        );
+        let mut handle = crate::api::signing::SigningSessionHandle::install_remote_for_test(
+            &ffi,
+            dispatcher,
+            commands,
+            state,
+            frostsnap_core::coordinator::signing::RemoteSignSessionId([9; 32]),
+            frostsnap_core::coordinator::signing::RemoteSignRandomness([8; 32]),
+        );
 
         assert_takes_coordinator_first(&ffi, move |_| {
             let _ = handle.request_device_sign(device_id, SymmetricKey([3; 32]));
@@ -1624,7 +1782,13 @@ mod test {
     #[test]
     fn api_calls_take_coordinator_before_db() {
         let ssid = SignSessionId([2; SignSessionId::LEN]);
+        let remote_id = frostsnap_core::coordinator::signing::RemoteSignSessionId([7; 32]);
         let restoration_id = RestorationId([4; 16]);
+        let as_ref = AccessStructureRef {
+            key_id: KeyId([1; 32]),
+            access_structure_id: frostsnap_core::AccessStructureId([2; 32]),
+        };
+        let device_id = DeviceId([2; 33]);
         type ApiCall = Box<dyn FnOnce(&FfiCoordinator) + Send>;
         let calls: Vec<(&str, ApiCall)> = vec![
             (
@@ -1647,6 +1811,23 @@ mod test {
                 "start_restoring_wallet",
                 Box::new(|ffi| {
                     drop(ffi.start_restoring_wallet("w".into(), Some(2), KeyPurpose::Test))
+                }),
+            ),
+            (
+                "reserve_nonces",
+                Box::new(move |ffi| {
+                    let coord = crate::api::coordinator::Coordinator(ffi.clone());
+                    let task = WireSignTask::Test {
+                        message: "test".into(),
+                    };
+                    drop(coord.reserve_nonces(remote_id, as_ref, &task, device_id));
+                }),
+            ),
+            (
+                "cancel_remote_sign_session",
+                Box::new(move |ffi| {
+                    let coord = crate::api::coordinator::Coordinator(ffi.clone());
+                    drop(coord.cancel_remote_sign_session(remote_id));
                 }),
             ),
         ];

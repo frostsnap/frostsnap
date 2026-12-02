@@ -11,6 +11,7 @@ pub mod keygen;
 pub mod log;
 pub mod name;
 pub mod nonce_replenish;
+pub mod nostr;
 pub mod port;
 pub mod psbt_manager;
 pub mod qr;
@@ -92,4 +93,16 @@ use bitcoin::BitcoinNetwork;
 impl KeyPurpose {
     #[frb(sync)]
     pub fn bitcoin_network(&self) -> Option<BitcoinNetwork> {}
+}
+
+/// Build a `KeyPurpose::Test` from Dart (opaque enum variant).
+#[frb(sync)]
+pub fn key_purpose_test() -> KeyPurpose {
+    KeyPurpose::Test
+}
+
+/// Build a `KeyPurpose::Bitcoin(network)` from Dart.
+#[frb(sync)]
+pub fn key_purpose_bitcoin(network: BitcoinNetwork) -> KeyPurpose {
+    KeyPurpose::Bitcoin(network)
 }

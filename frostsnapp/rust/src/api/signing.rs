@@ -5,25 +5,105 @@ use super::{
     broadcast::BehaviorBroadcast,
     coordinator::{AccessStructure, Coordinator},
 };
-use crate::{coordinator::FfiCoordinator, frb_generated::StreamSink, sink_wrap::SinkWrap};
+use crate::{
+    coordinator::FfiCoordinator,
+    frb_generated::{RustAutoOpaque, StreamSink},
+    sink_wrap::SinkWrap,
+};
 use anyhow::{anyhow, Result};
+use bitcoin::hex::DisplayHex;
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::frostsnap_core::coordinator::FrostCoordinator;
 use frostsnap_coordinator::persist::Persisted;
 pub use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::signing::{DispatcherCommand, SigningDispatcher};
 pub use frostsnap_core::bitcoin_transaction::{ScopedTo, TransactionTemplate};
+pub use frostsnap_core::coordinator::signing::{RemoteSignRandomness, RemoteSignSessionId};
 pub use frostsnap_core::coordinator::ActiveSignSession;
-pub use frostsnap_core::coordinator::{SignSessionProgress, StartSign};
+pub use frostsnap_core::coordinator::{
+    ParticipantBinonces, ParticipantSignatureShares, SignSessionProgress, StartSign,
+};
 use frostsnap_core::MasterAppkey;
+pub use frostsnap_core::WireSignTask;
 use frostsnap_core::{
     message::EncodedSignature, AccessStructureRef, DeviceId, KeyId, SignSessionId, SymmetricKey,
-    WireSignTask,
 };
 use frostsnapp_macros::broadcast_handle;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{mpsc::Sender, Arc, Mutex};
 use tracing::{event, Level};
+
+#[frb(mirror(RemoteSignSessionId), non_opaque)]
+pub struct _RemoteSignSessionId(pub [u8; 32]);
+
+#[frb(mirror(RemoteSignRandomness), non_opaque)]
+pub struct _RemoteSignRandomness(pub [u8; 32]);
+
+#[derive(Debug, Clone)]
+pub enum SigningDetails {
+    Message {
+        message: String,
+    },
+    Nostr {
+        id: String,
+        content: String,
+        hash_bytes: String,
+    },
+    Transaction {
+        transaction: Transaction,
+    },
+}
+
+/// Build a `WireSignTask` for signing a bitcoin transaction without consuming the Dart `UnsignedTx`.
+#[frb(sync)]
+pub fn wire_sign_task_bitcoin_transaction(unsigned_tx: &UnsignedTx) -> WireSignTask {
+    WireSignTask::BitcoinTransaction(unsigned_tx.template_tx().clone())
+}
+
+/// Build a `WireSignTask` for signing a plain test message.
+#[frb(sync)]
+pub fn wire_sign_task_test(message: String) -> WireSignTask {
+    WireSignTask::Test { message }
+}
+
+pub(crate) fn signing_details_for_key(
+    sign_task: &WireSignTask,
+    master_appkey: MasterAppkey,
+) -> SigningDetails {
+    match sign_task {
+        WireSignTask::Test { message } => SigningDetails::Message {
+            message: message.clone(),
+        },
+        WireSignTask::Nostr { event } => SigningDetails::Nostr {
+            id: event.id.clone(),
+            content: event.content.clone(),
+            hash_bytes: event.hash_bytes.to_lower_hex_string(),
+        },
+        WireSignTask::BitcoinTransaction(tx_temp) => SigningDetails::Transaction {
+            transaction: Transaction::from_template(&tx_temp.as_seen_by(master_appkey)),
+        },
+    }
+}
+
+pub(crate) fn validate_binonces(all_binonces: &[ParticipantBinonces]) -> Result<()> {
+    let first = all_binonces
+        .first()
+        .ok_or_else(|| anyhow!("binonces cannot be empty"))?;
+    let n_sigs = first.binonces.len();
+    anyhow::ensure!(n_sigs > 0, "participant binonces cannot be empty");
+    let mut seen_indices = BTreeSet::new();
+    for entry in all_binonces {
+        anyhow::ensure!(
+            entry.binonces.len() == n_sigs,
+            "mismatched binonce vector lengths across participants"
+        );
+        anyhow::ensure!(
+            seen_indices.insert(entry.share_index),
+            "duplicate share index in participant binonces"
+        );
+    }
+    Ok(())
+}
 
 /// An outgoing Bitcoin transaction that has not been successfully broadcast.
 ///
@@ -150,6 +230,11 @@ impl UnsignedTx {
     #[frb(ignore)]
     fn scoped(&self) -> TransactionTemplate<ScopedTo> {
         self.template_tx.as_seen_by(self.master_appkey)
+    }
+
+    #[frb(ignore)]
+    pub(crate) fn template_tx(&self) -> &TransactionTemplate {
+        &self.template_tx
     }
 
     /// How many inputs this key signs, and so how many nonces each signer spends on it.
@@ -279,6 +364,12 @@ pub struct FinishedSigning {
 
 broadcast_handle! { pub struct SigningStateBcast(pub BehaviorBroadcast<SigningState>); }
 
+pub(crate) struct RemoteSigningContext {
+    remote_sign_session_id: RemoteSignSessionId,
+    all_binonces: Vec<ParticipantBinonces>,
+    randomness: RemoteSignRandomness,
+}
+
 /// One signing session in flight.
 ///
 /// Dropping this ends the session, so hold it for as long as you watch [`Self::sub_state`] and
@@ -294,6 +385,9 @@ pub struct SigningSessionHandle {
     state: BehaviorBroadcast<SigningState>,
     session_id: SignSessionId,
     key_id: KeyId,
+    /// `None` for local signing, `Some` for remote signing (carries round-scoped binonces and
+    /// blinding randomness so `request_device_sign` has a single uniform signature).
+    remote: Option<RemoteSigningContext>,
 }
 
 impl SigningSessionHandle {
@@ -322,28 +416,49 @@ impl SigningSessionHandle {
         let ended = || anyhow!("this signing session has ended");
         // The only ends from outside this handle are a global cancel and finishing, and both
         // happen under `coordinator`. Holding it until the request is queued keeps a request out
-        // of core once its session has ended.
+        // of core once its session has ended, and enforces the `coordinator -> db` lock order.
         let mut coordinator = self.coordinator.lock().unwrap();
         let commands = self.commands.as_ref().ok_or_else(ended)?;
-        if self
-            .state
-            .latest()
-            .is_some_and(|state| state.aborted.is_some() || state.finished_signatures.is_some())
-        {
+        if self.state.latest().is_some_and(|state| {
+            state.aborted.is_some()
+                || state.finished_signatures.is_some()
+                || (self.remote.is_some()
+                    && !state.needed_from.is_empty()
+                    && state
+                        .needed_from
+                        .iter()
+                        .all(|target| state.got_shares.contains(target)))
+        }) {
             return Err(ended());
         }
-        // A finished session leaves core before its dispatcher hears that it finished, and core
-        // panics on a session or device it doesn't have.
-        let session = coordinator
-            .active_signing_sessions_by_ssid()
-            .get(&self.session_id)
-            .ok_or_else(ended)?;
-        if !session.init.local_nonces.contains_key(&device_id) {
-            return Err(anyhow!("that device is not part of this signing session"));
-        }
-        let sign_req = coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
-            Ok(coordinator.request_device_sign(self.session_id, device_id, encryption_key))
-        })?;
+
+        let sign_req = match &self.remote {
+            None => {
+                // A finished session leaves core before its dispatcher hears that it finished,
+                // and core panics on a session or device it doesn't have.
+                let session = coordinator
+                    .active_signing_sessions_by_ssid()
+                    .get(&self.session_id)
+                    .ok_or_else(ended)?;
+                if !session.init.local_nonces.contains_key(&device_id) {
+                    return Err(anyhow!("that device is not part of this signing session"));
+                }
+                coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
+                    Ok(coordinator.request_device_sign(self.session_id, device_id, encryption_key))
+                })?
+            }
+            Some(ctx) => {
+                coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
+                    Ok(coordinator.sign_with_nonce_reservation(
+                        ctx.remote_sign_session_id,
+                        device_id,
+                        &ctx.all_binonces,
+                        &ctx.randomness,
+                        encryption_key,
+                    )?)
+                })?
+            }
+        };
         commands
             .send(DispatcherCommand::SendSignRequest(Box::new(sign_req)))
             .map_err(|_| ended())
@@ -367,6 +482,7 @@ impl SigningSessionHandle {
         mut dispatcher: SigningDispatcher,
         commands: Sender<DispatcherCommand>,
         state: BehaviorBroadcast<SigningState>,
+        remote: Option<RemoteSigningContext>,
     ) -> Self {
         let handle = Self {
             coordinator: ffi.coordinator.clone(),
@@ -375,10 +491,33 @@ impl SigningSessionHandle {
             state,
             session_id: dispatcher.session_id,
             key_id: dispatcher.key_id,
+            remote,
         };
         dispatcher.emit_state();
         ffi.start_protocol(dispatcher);
         handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_remote_for_test(
+        ffi: &FfiCoordinator,
+        dispatcher: SigningDispatcher,
+        commands: Sender<DispatcherCommand>,
+        state: BehaviorBroadcast<SigningState>,
+        remote_sign_session_id: RemoteSignSessionId,
+        randomness: RemoteSignRandomness,
+    ) -> Self {
+        Self::install(
+            ffi,
+            dispatcher,
+            commands,
+            state,
+            Some(RemoteSigningContext {
+                remote_sign_session_id,
+                all_binonces: vec![],
+                randomness,
+            }),
+        )
     }
 }
 
@@ -438,7 +577,7 @@ impl Coordinator {
         );
         drop(coordinator);
         Ok(SigningSessionHandle::install(
-            &self.0, dispatcher, commands, state,
+            &self.0, dispatcher, commands, state, None,
         ))
     }
 
@@ -463,7 +602,69 @@ impl Coordinator {
         );
         // Installed before releasing `coordinator`: a share or signature the worker takes in
         // after the snapshot above must reach this dispatcher, not an empty stack.
-        let handle = SigningSessionHandle::install(&self.0, dispatcher, commands, state);
+        let handle = SigningSessionHandle::install(&self.0, dispatcher, commands, state, None);
+        drop(coordinator);
+        Ok(handle)
+    }
+
+    /// Install a `SigningDispatcher` for a remote signing session and return a handle bound to it.
+    ///
+    /// Borrows `all_binonces` via `RustAutoOpaque` so Dart handles stay valid across retries.
+    pub fn sub_remote_sign_session(
+        &self,
+        remote_sign_session_id: RemoteSignSessionId,
+        all_binonces: Vec<RustAutoOpaque<ParticipantBinonces>>,
+        randomness: RemoteSignRandomness,
+        targets: Vec<DeviceId>,
+        got_signatures: Vec<DeviceId>,
+    ) -> Result<SigningSessionHandle> {
+        anyhow::ensure!(!targets.is_empty(), "targets cannot be empty");
+        let binonces: Vec<ParticipantBinonces> = all_binonces
+            .iter()
+            .map(|b| b.blocking_read().clone())
+            .collect();
+        validate_binonces(&binonces)?;
+
+        let coordinator = self.0.coordinator.lock().unwrap();
+        let (access_structure_ref, sign_task) = {
+            let mut iter = coordinator.remote_sign_sessions_by_id(remote_sign_session_id);
+            let (_, session) = iter
+                .next()
+                .ok_or_else(|| anyhow!("no reservation exists for this id"))?;
+            (session.access_structure_ref, session.sign_task.clone())
+        };
+
+        let session_id = frostsnap_core::message::GroupSignReq::from_binonces(
+            sign_task,
+            access_structure_ref.access_structure_id,
+            &binonces,
+            &randomness,
+        )?
+        .session_id();
+
+        let targets_set: BTreeSet<DeviceId> = targets.into_iter().collect();
+        let got_signatures_set: BTreeSet<DeviceId> = got_signatures.into_iter().collect();
+        let key_id = access_structure_ref.key_id;
+        let state = BehaviorBroadcast::empty();
+        let (dispatcher, commands) = SigningDispatcher::new_remote(
+            targets_set,
+            key_id,
+            session_id,
+            got_signatures_set,
+            Box::new(self.0.with_signing_signal(key_id, state.clone())),
+        );
+        // Installed while holding `coordinator` so no racing `GotShare` misses this dispatcher.
+        let handle = SigningSessionHandle::install(
+            &self.0,
+            dispatcher,
+            commands,
+            state,
+            Some(RemoteSigningContext {
+                remote_sign_session_id,
+                all_binonces: binonces,
+                randomness,
+            }),
+        );
         drop(coordinator);
         Ok(handle)
     }
@@ -648,6 +849,78 @@ impl Coordinator {
 
     pub fn sub_signing_session_signals(&self, key_id: KeyId, sink: StreamSink<()>) {
         self.0.sub_signing_session_signals(key_id, SinkWrap(sink))
+    }
+
+    /// Reserve nonces for a remote signing offer. Borrows `sign_task` so the Dart opaque handle
+    /// stays valid across multiple device reservations (#640), and locks `coordinator` before `db`
+    /// (#652).
+    pub fn reserve_nonces(
+        &self,
+        id: RemoteSignSessionId,
+        access_structure_ref: AccessStructureRef,
+        sign_task: &WireSignTask,
+        device_id: DeviceId,
+    ) -> Result<ParticipantBinonces> {
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let mut db = self.0.db.lock().unwrap();
+        coordinator.staged_mutate(&mut *db, |coordinator| {
+            let offer = coordinator.offer_to_sign(
+                id,
+                access_structure_ref,
+                sign_task.clone(),
+                device_id,
+            )?;
+            Ok(offer.participant_binonces)
+        })
+    }
+
+    pub fn cancel_remote_sign_session(&self, id: RemoteSignSessionId) -> Result<()> {
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let mut db = self.0.db.lock().unwrap();
+        coordinator.staged_mutate(&mut *db, |coordinator| {
+            coordinator.cancel_remote_sign_session(id);
+            Ok(())
+        })
+    }
+
+    /// Returns every completed signature share cached under this `RemoteSignSessionId`, paired with
+    /// the device that produced it.
+    #[frb(sync)]
+    pub fn get_completed_signature_shares(
+        &self,
+        id: RemoteSignSessionId,
+    ) -> Vec<(DeviceId, ParticipantSignatureShares)> {
+        self.0
+            .coordinator
+            .lock()
+            .unwrap()
+            .get_completed_signature_shares(id)
+            .into_iter()
+            .collect()
+    }
+
+    /// Borrows `all_binonces` so Dart handles stay alive across checks, validates binonce shape
+    /// before entering core, and threads `randomness` for blinded session matching.
+    #[frb(sync)]
+    pub fn can_sign_with_nonce_reservation(
+        &self,
+        all_binonces: Vec<RustAutoOpaque<ParticipantBinonces>>,
+        randomness: RemoteSignRandomness,
+        id: RemoteSignSessionId,
+        device_id: DeviceId,
+    ) -> bool {
+        let binonces: Vec<ParticipantBinonces> = all_binonces
+            .iter()
+            .map(|b| b.blocking_read().clone())
+            .collect();
+        if validate_binonces(&binonces).is_err() {
+            return false;
+        }
+        self.0
+            .coordinator
+            .lock()
+            .unwrap()
+            .can_sign_with_nonce_reservation(&binonces, &randomness, id, device_id)
     }
 }
 

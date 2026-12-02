@@ -1,17 +1,19 @@
+use crate::api::nostr::ChannelConnectionParams;
 pub use crate::api::KeyPurpose;
 use crate::sink_wrap::SinkWrap;
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use bitcoin::Network as BitcoinNetwork;
 use flutter_rust_bridge::frb;
 pub use frostsnap_coordinator::erase_device::EraseDeviceState;
 pub use frostsnap_core::coordinator::restoration::RestorationState;
 pub use frostsnap_core::coordinator::CoordAccessStructure as AccessStructure;
 use frostsnap_core::{
-    coordinator::CoordFrostKey,
+    coordinator::{CoordFrostKey, KeyContext},
     schnorr_fun::frost::{ShareIndex, SharedKey},
     tweak::Xpub,
     AccessStructureId, AccessStructureRef, DeviceId, KeyId, MasterAppkey, SymmetricKey,
 };
+use frostsnap_nostr::ChannelInitData;
 use std::collections::BTreeMap;
 use tracing::{event, Level};
 
@@ -134,6 +136,9 @@ pub trait AccessStructureExt {
 
     #[frb(sync)]
     fn get_device_short_share_index(&self, device_id: DeviceId) -> Option<u32>;
+
+    #[frb(sync)]
+    fn local_share_indices(&self) -> Vec<u32>;
 }
 
 impl AccessStructureExt for AccessStructure {
@@ -164,6 +169,14 @@ impl AccessStructureExt for AccessStructure {
             .get(&device_id)
             .and_then(|share_index| u32::try_from(*share_index).ok())
     }
+
+    #[frb(sync)]
+    fn local_share_indices(&self) -> Vec<u32> {
+        use core::convert::TryFrom;
+        self.iter_shares()
+            .filter_map(|(_, si)| u32::try_from(si).ok())
+            .collect()
+    }
 }
 
 pub struct Coordinator(pub(crate) FfiCoordinator);
@@ -190,6 +203,93 @@ impl Coordinator {
     #[frb(sync)]
     pub fn key_state(&self) -> KeyState {
         self.0.key_state()
+    }
+
+    /// Build channel params that will publish the creation event if it does not yet exist on
+    /// relays. Called after keygen/recovery with the full participant -> share-index map.
+    #[frb(sync)]
+    pub fn connect_maybe_create_channel(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        encryption_key: SymmetricKey,
+        participants: Vec<frostsnap_nostr::ChannelParticipant>,
+    ) -> Result<ChannelConnectionParams> {
+        let (key_context, root_shared_key, key_name, purpose) =
+            self.channel_key_data(access_structure_ref, encryption_key)?;
+        let participant_shares = participants
+            .into_iter()
+            .map(|p| {
+                let share_indices = p
+                    .share_indices
+                    .into_iter()
+                    .map(|i| {
+                        let nz = core::num::NonZeroU32::new(i)
+                            .ok_or_else(|| anyhow!("share index must be non-zero"))?;
+                        Ok(ShareIndex::from(nz))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(frostsnap_nostr::channel::ParticipantShares {
+                    pubkey: p.pubkey,
+                    share_indices,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let init_data = root_shared_key.map(|rsk| ChannelInitData {
+            key_name,
+            purpose,
+            root_shared_key: rsk,
+            participants: participant_shares,
+        });
+        Ok(ChannelConnectionParams {
+            key_context,
+            init_data,
+        })
+    }
+
+    /// Build channel params to join an existing signing channel without publishing a creation event.
+    #[frb(sync)]
+    pub fn connect_to_channel(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        encryption_key: SymmetricKey,
+    ) -> Result<ChannelConnectionParams> {
+        let (key_context, _, _, _) = self.channel_key_data(access_structure_ref, encryption_key)?;
+        Ok(ChannelConnectionParams {
+            key_context,
+            init_data: None,
+        })
+    }
+
+    fn channel_key_data(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        encryption_key: SymmetricKey,
+    ) -> Result<(
+        KeyContext,
+        Option<SharedKey>,
+        String,
+        frostsnap_core::device::KeyPurpose,
+    )> {
+        let inner = self.0.inner();
+        let key_data = inner
+            .get_frost_key(access_structure_ref.key_id)
+            .ok_or_else(|| anyhow!("key does not exist"))?;
+        let access_structure = key_data
+            .get_access_structure(access_structure_ref.access_structure_id)
+            .ok_or_else(|| anyhow!("access structure does not exist"))?;
+        let key_context = KeyContext {
+            app_shared_key: access_structure.app_shared_key(),
+            purpose: key_data.purpose,
+        };
+        let root_shared_key = key_data
+            .complete_key
+            .root_shared_key(access_structure_ref.access_structure_id, encryption_key);
+        Ok((
+            key_context,
+            root_shared_key,
+            key_data.key_name.clone(),
+            key_data.purpose,
+        ))
     }
 
     pub fn sub_key_events(&self, stream: StreamSink<KeyState>) -> Result<()> {
@@ -319,5 +419,25 @@ impl Coordinator {
     #[frb(sync)]
     pub fn genuine_check_enabled(&self) -> bool {
         self.0.genuine_check_enabled()
+    }
+
+    #[frb(ignore)]
+    pub(crate) fn call_finalize_remote_recovery(
+        &self,
+        ras: &frostsnap_core::coordinator::restoration::RecoveringAccessStructure,
+        key_name: String,
+        purpose: KeyPurpose,
+        my_local_devices: &std::collections::BTreeSet<DeviceId>,
+        encryption_key: SymmetricKey,
+        rng: &mut impl frostsnap_core::schnorr_fun::fun::rand_core::RngCore,
+    ) -> Result<AccessStructureRef> {
+        self.0.finalize_remote_recovery_from_transport(
+            ras,
+            key_name,
+            purpose,
+            my_local_devices,
+            encryption_key,
+            rng,
+        )
     }
 }
