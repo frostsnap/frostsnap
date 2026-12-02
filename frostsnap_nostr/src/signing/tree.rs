@@ -248,6 +248,19 @@ impl SigningEventTree {
                         continue;
                     }
 
+                    if binonces
+                        .iter()
+                        .any(|b| u32::try_from(b.share_index).is_err())
+                    {
+                        events.push(SigningEvent::Rejected {
+                            event_id: meta.event_id,
+                            author: meta.author,
+                            timestamp: meta.timestamp,
+                            reason: "offer share_index exceeds u32::MAX".into(),
+                        });
+                        continue;
+                    }
+
                     let new_share_indices: BTreeSet<ShareIndex> =
                         binonces.iter().map(|b| b.share_index).collect();
                     // A repeated share would enter the devices' aggregate nonce twice but the
@@ -333,6 +346,16 @@ impl SigningEventTree {
                         ));
                         continue;
                     };
+
+                    if u32::try_from(signature_shares.share_index).is_err() {
+                        events.push(SigningEvent::Rejected {
+                            event_id: meta.event_id,
+                            author: meta.author,
+                            timestamp: meta.timestamp,
+                            reason: "partial share_index exceeds u32::MAX".into(),
+                        });
+                        continue;
+                    }
 
                     if offer_subset.is_empty() {
                         events.push(SigningEvent::Rejected {
@@ -1171,5 +1194,30 @@ mod tests {
         assert_eq!(event_ids(&out.0), vec![(eid(3), "Rejected")]);
         let out = ingest_tuple(&mut tree, offer_with(eid(4), r, bob, 170, 2));
         assert_eq!(event_ids(&out.0), vec![(eid(4), "Offer")]);
+    }
+
+    #[test]
+    fn offer_with_share_index_over_u32_max_is_rejected() {
+        use frostsnap_core::schnorr_fun::fun::{marker::NonZero, Scalar};
+
+        let mut tree = SigningEventTree::new(test_key_context(2), TEST_SETTLING);
+        let r = eid(1);
+        let o_bad = eid(2);
+        let _ = ingest_tuple(&mut tree, req(r, pk(), 100));
+        let mut bytes = [0u8; 32];
+        bytes[27] = 1; // 2^32 > u32::MAX
+        let huge_index = Scalar::<_, NonZero>::from_bytes(bytes).unwrap();
+        assert!(u32::try_from(huge_index).is_err());
+
+        let nonce = binonce::Nonce([Point::generator(), Point::generator()]);
+        let wire = WireEvent::Offer {
+            request_id: r,
+            binonces: vec![ParticipantBinonces {
+                share_index: huge_index,
+                binonces: vec![nonce],
+            }],
+        };
+        let (out, _timers) = tree.ingest_wire(meta(o_bad, pk(), 200), wire);
+        assert_eq!(event_ids(&out), vec![(o_bad, "Rejected")]);
     }
 }

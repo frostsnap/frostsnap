@@ -47,6 +47,7 @@ impl ProtocolClient {
         let ephemeral = nostr_sdk::Keys::generate();
         let (runner_handle, mut events) = ChannelRunner::new(channel_keys)
             .with_message_expiration(crate::keygen::KEYGEN_MESSAGE_TTL)
+            .with_external_profile_fetch(false)
             .with_ephemeral_signing_keys(ephemeral)
             .run(client)
             .await?;

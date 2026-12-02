@@ -198,7 +198,9 @@ impl ChannelClient {
         sink.send(ChannelEvent::ConnectionState(ConnectionState::Connecting));
 
         // Build channel init inner event if we have init data to publish
-        let mut runner = ChannelRunner::new(self.channel_keys.clone()).signing_channel();
+        let mut runner = ChannelRunner::new(self.channel_keys.clone())
+            .signing_channel()
+            .with_external_profile_fetch(false);
         if let Some(init_data) = &self.init_data {
             let init_inner = init_data.to_channel_creation_event()?;
             // Every member refuses init data that names a share or a pubkey twice, so it would

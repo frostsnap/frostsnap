@@ -284,6 +284,10 @@ pub struct ChannelRunner {
     /// called — caller-bug guard, not a user-reachable path.
     signing: Option<SigningConfig>,
     creation: CreationRules,
+    /// Whether cache-miss member profile lookups may query public relays for kind-0 metadata.
+    /// Defaults to `true` on bare `ChannelRunner::new`. Higher-level Frostsnap protocol clients
+    /// turn it off so member pubkeys are never queried on public relays.
+    external_profile_fetch: bool,
 }
 
 /// Decides whether an inner `ChannelCreation` event is the channel's real one.
@@ -323,7 +327,16 @@ impl ChannelRunner {
             message_expiration: None,
             signing: None,
             creation: CreationRules::default(),
+            external_profile_fetch: true,
         }
+    }
+
+    /// Control whether cache-miss member profile lookups may query relays for
+    /// external kind-0 metadata. When `false`, only locally cached profiles and
+    /// in-channel kind-0 events are used.
+    pub fn with_external_profile_fetch(mut self, enabled: bool) -> Self {
+        self.external_profile_fetch = enabled;
+        self
     }
 
     /// Marks a signing channel. Its creation event is signed by a throwaway key, so the runner
@@ -427,6 +440,7 @@ impl ChannelRunner {
 
         let message_expiration = self.message_expiration;
         let creation = self.creation.clone();
+        let external_profile_fetch = self.external_profile_fetch;
 
         let (event_tx, event_rx) = mpsc::channel::<ChannelRunnerEvent>(64);
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<RunnerCmd>(32);
@@ -609,6 +623,7 @@ impl ChannelRunner {
                     &event_tx,
                     None,
                     &creation,
+                    external_profile_fetch,
                 )
                 .await;
             }
@@ -627,6 +642,7 @@ impl ChannelRunner {
                         &event_tx,
                         None,
                         &creation,
+                        external_profile_fetch,
                     )
                     .await;
                 }
@@ -724,6 +740,7 @@ impl ChannelRunner {
                                             &event_tx,
                                             Some(apply_tx),
                                             &creation,
+                                            external_profile_fetch,
                                         )
                                         .await;
                                         // `apply_rx` resolves when the
@@ -790,6 +807,7 @@ impl ChannelRunner {
                                 &event_tx,
                                 None,
                                 &creation,
+                                external_profile_fetch,
                             )
                             .await;
                         }
@@ -808,6 +826,7 @@ impl ChannelRunner {
                                     &event_tx,
                                     None,
                                     &creation,
+                                    external_profile_fetch,
                                 )
                                 .await;
                             }
@@ -851,6 +870,7 @@ impl ChannelRunner {
                                     &event_tx,
                                     None,
                                     &creation,
+                                    external_profile_fetch,
                                 )
                                 .await;
                             }
@@ -1199,6 +1219,7 @@ async fn process_inner_event_once(
     event_tx: &mpsc::Sender<ChannelRunnerEvent>,
     ack: Option<oneshot::Sender<()>>,
     creation: &CreationRules,
+    external_profile_fetch: bool,
 ) {
     if !seen_inner_ids.insert(inner.id) {
         // Duplicate — signal the ack anyway so a racing dispatch
@@ -1209,9 +1230,20 @@ async fn process_inner_event_once(
         }
         return;
     }
-    process_inner_event(inner, state, client, profile_tx, event_tx, ack, creation).await;
+    process_inner_event(
+        inner,
+        state,
+        client,
+        profile_tx,
+        event_tx,
+        ack,
+        creation,
+        external_profile_fetch,
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_inner_event(
     inner: &Event,
     state: &Arc<Mutex<ChannelState>>,
@@ -1220,6 +1252,7 @@ async fn process_inner_event(
     event_tx: &mpsc::Sender<ChannelRunnerEvent>,
     ack: Option<oneshot::Sender<()>>,
     creation: &CreationRules,
+    external_profile_fetch: bool,
 ) {
     if inner.kind == Kind::ChannelCreation && !creation.accepts(inner) {
         tracing::warn!(event_id = %inner.id, "ignoring a creation event the channel's check refused");
@@ -1240,7 +1273,12 @@ async fn process_inner_event(
         }
     };
     if is_new_member {
-        spawn_profile_fetch(author, client.clone(), profile_tx.clone());
+        spawn_profile_fetch(
+            author,
+            client.clone(),
+            profile_tx.clone(),
+            external_profile_fetch,
+        );
         let _ = event_tx
             .send(ChannelRunnerEvent::Channel(ChannelInfraEvent::Members {
                 members: members_snapshot(state),
@@ -1863,10 +1901,14 @@ fn spawn_profile_fetch(
     pubkey: PublicKey,
     client: Client,
     tx: mpsc::Sender<(PublicKey, NostrProfile)>,
+    external_profile_fetch: bool,
 ) {
     tokio::spawn(async move {
         if let Some(profile) = get_cached_profile(&client, pubkey).await {
             let _ = tx.send((pubkey, profile)).await;
+            return;
+        }
+        if !external_profile_fetch {
             return;
         }
         if let Some(profile) = fetch_profile_from_relays(&client, pubkey).await {
@@ -3025,6 +3067,93 @@ mod tests {
         assert!(
             !stored.contains(&rejected_id),
             "rejected outer event must be purged from local DB so restart/sync cannot replay it"
+        );
+    }
+
+    #[derive(Debug)]
+    struct CountingKindZeroPolicy {
+        kind_zero_queries: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl nostr_relay_builder::prelude::QueryPolicy for CountingKindZeroPolicy {
+        fn admit_query<'a>(
+            &'a self,
+            query: &'a Filter,
+            _addr: &'a std::net::SocketAddr,
+        ) -> BoxedFuture<'a, PolicyResult> {
+            if query
+                .kinds
+                .as_ref()
+                .is_some_and(|kinds| kinds.contains(&Kind::Metadata))
+            {
+                self.kind_zero_queries.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async { PolicyResult::Accept })
+        }
+    }
+
+    #[tokio::test]
+    async fn external_profile_fetch_disabled_never_queries_relay_for_kind_zero() {
+        let kind_zero_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let relay = LocalRelay::new(
+            RelayBuilder::default().query_policy(CountingKindZeroPolicy {
+                kind_zero_queries: kind_zero_queries.clone(),
+            }),
+        );
+        relay.run().await.unwrap();
+        let url = relay.url().await;
+
+        let channel_keys = ChannelKeys::from_channel_secret(&ChannelSecret([0x18; 16]));
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+
+        // Bob publishes a public kind-0 profile on the relay so an external fetch
+        // would succeed if attempted.
+        let bob_client = connected_client(&url).await;
+        let bob_meta = Metadata::new().name("bob-public");
+        let bob_kind0 = EventBuilder::metadata(&bob_meta)
+            .build(bob.public_key())
+            .sign(&bob)
+            .await
+            .unwrap();
+        bob_client.send_event(&bob_kind0).await.unwrap();
+
+        let alice_client = connected_client(&url).await;
+        let (_handle, mut rx) = ChannelRunner::new(channel_keys.clone())
+            .with_external_profile_fetch(false)
+            .with_identity(test_identity(&alice, "alice"))
+            .unwrap()
+            .run(alice_client)
+            .await
+            .unwrap();
+
+        // Bob posts an encrypted message in the channel (cache miss for Bob's profile).
+        let bob_msg = ChannelMessageDraft::text("hi from bob", vec![])
+            .prepare(&bob)
+            .await
+            .unwrap();
+        send_outer_with_created_at(&bob_client, &channel_keys, bob_msg, 1_700_000_010).await;
+
+        let saw_bob_msg = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(ev) = rx.recv().await {
+                if let ChannelRunnerEvent::ChatMessage { author, .. } = ev {
+                    if author == bob.public_key().into() {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_bob_msg, "expected bob's channel message");
+
+        // Give any spawned background profile task time to run.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            kind_zero_queries.load(Ordering::SeqCst),
+            0,
+            "with_external_profile_fetch(false) must never send kind-0 REQ queries to relays"
         );
     }
 }

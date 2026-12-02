@@ -459,6 +459,7 @@ impl RecoveryLobbyClient {
         let mut runner = ChannelRunner::new(self.channel_keys.clone())
             .with_message_expiration(super::RECOVERY_MESSAGE_TTL)
             .with_creation_check(move |event| PublicKey::from(event.pubkey) == leader)
+            .with_external_profile_fetch(false)
             .with_identity(identity)?;
         if let Some(init) = init_event {
             runner = runner.with_init_event(init);

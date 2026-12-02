@@ -20,8 +20,14 @@ fn prefix_hash(prefix: &'static str, data: &[u8]) -> [u8; 32] {
 /// it from the access structure id, and a lobby draws it at random. From it, and for a lobby
 /// also the host's pubkey, a member derives the channel id and the shared secret that find and
 /// decrypt the channel's messages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChannelSecret(pub [u8; 16]);
+
+impl std::fmt::Debug for ChannelSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChannelSecret([REDACTED])")
+    }
+}
 
 impl ChannelSecret {
     pub fn random(rng: &mut impl rand_core::RngCore) -> Self {
@@ -118,12 +124,21 @@ impl NostrChannelId {
 }
 
 /// Keys derived from a ChannelSecret for channel encryption and identification.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChannelKeys {
     /// Channel ID used for the `h` tag - relays index this for subscriptions
     pub channel_id: NostrChannelId,
     /// Shared secret for NIP44-style encryption
     pub shared_secret: [u8; 32],
+}
+
+impl std::fmt::Debug for ChannelKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelKeys")
+            .field("channel_id", &self.channel_id)
+            .field("shared_secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ChannelKeys {
@@ -466,5 +481,19 @@ mod tests {
             parse_keygen_link(&format!("frostsnap://keygen/{}/{HOST_1G}", "5c".repeat(15))),
             Err(InviteLinkError::BadLength)
         );
+    }
+
+    #[test]
+    fn channel_secret_and_keys_debug_redacts_secrets() {
+        let secret = ChannelSecret([0xAB; 16]);
+        let secret_dbg = format!("{secret:?}");
+        assert_eq!(secret_dbg, "ChannelSecret([REDACTED])");
+        assert!(!secret_dbg.contains("171")); // 0xAB decimal
+
+        let keys = ChannelKeys::from_channel_secret(&secret);
+        let keys_dbg = format!("{keys:?}");
+        assert!(keys_dbg.contains("channel_id"));
+        assert!(keys_dbg.contains("[REDACTED]"));
+        assert!(!keys_dbg.contains(&format!("{:?}", keys.shared_secret)));
     }
 }
