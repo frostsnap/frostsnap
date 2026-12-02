@@ -18,6 +18,7 @@ use std::thread;
 use crate::frb_generated::StreamSink;
 use crate::sink_wrap::SinkWrap;
 
+use super::coordinator::Coordinator;
 use super::super_wallet::SuperWallet;
 
 #[frb(opaque)]
@@ -150,6 +151,19 @@ impl Settings {
         sub_electrum_settings,
         ElectrumSettings
     );
+
+    /// Finish the wallet deletions the app stopped partway through, in every network's wallet.
+    /// A failure is logged, since a launch has to go on, and the next launch tries again.
+    pub(crate) fn finish_pending_deletions(&self, coord: &Coordinator) {
+        for wallet in self.loaded_wallets.values() {
+            if let Err(err) = wallet.finish_pending_deletions(coord) {
+                tracing::error!(
+                    err = err.to_string(),
+                    "failed to finish a pending wallet deletion"
+                );
+            }
+        }
+    }
 
     #[frb(sync)]
     pub fn get_super_wallet(&self, network: BitcoinNetwork) -> Result<SuperWallet> {

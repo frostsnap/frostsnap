@@ -68,7 +68,8 @@ impl From<anyhow::Error> for ConsolidatePlanError {
 
 impl SuperWallet {
     /// Plan merging every coin worth moving at `feerate` into one, the largest `max_inputs` of
-    /// them with a cap. Commit through [`Self::commit_send`] like any send plan.
+    /// them with a cap. Frozen coins are not the wallet's to move, so they are left out before the
+    /// cap applies. Commit through [`Self::commit_send`] like any send plan.
     #[frb(sync)]
     pub fn plan_consolidate_wallet(
         &self,
@@ -99,12 +100,6 @@ impl SuperWallet {
             .plan_consolidate_stranded(master_appkey, feerate, max_inputs.map(|n| n as usize))
             .map(SendPlan)
             .map_err(ConsolidatePlanError::from)
-    }
-
-    /// How many coins the wallet holds — the "Consolidate (n)" menu action's badge and gate.
-    #[frb(sync)]
-    pub fn utxo_count(&self, master_appkey: frostsnap_core::MasterAppkey) -> u32 {
-        self.inner.lock().unwrap().utxo_count(master_appkey) as u32
     }
 
     /// Turn a plan into a signable transaction — the single point that allocates the change

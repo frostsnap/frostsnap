@@ -1,10 +1,10 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 
-use bitcoin::Address;
+use bitcoin::{Address, OutPoint};
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::bitcoin::coin_select::SelectCoinsError;
-use frostsnap_coordinator::bitcoin::send::SendRequest;
+use frostsnap_coordinator::bitcoin::send::{CoinChoice, SendRequest, UnspendableCoin};
 use frostsnap_core::{AccessStructureId, MasterAppkey};
 
 use crate::api::bitcoin::BitcoinNetworkExt;
@@ -124,6 +124,8 @@ pub(crate) struct BuildTxInner {
     pub(crate) recipients: Vec<Recipient>,
     /// The selected access structure.
     pub(crate) access_id: Option<AccessStructureId>,
+    /// Which coins the send spends.
+    pub(crate) coins: CoinChoice,
 }
 
 impl BuildTxInner {
@@ -180,19 +182,49 @@ impl BuildTxInner {
         recipient: u32,
         max_inputs: Option<u32>,
     ) -> Option<u64> {
-        Some(
-            super_wallet.calculate_available(
+        let feerate = self.feerate()?;
+        let available = super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .calculate_avaliable_value(
                 master_appkey,
-                self.recipients
-                    .iter()
-                    .skip(recipient.saturating_sub(1) as usize)
-                    .filter_map(|r| r.address.clone())
-                    .map(RustAutoOpaque::new)
-                    .collect(),
-                self.feerate()?,
-                max_inputs,
-            ),
-        )
+                self.addresses_from(recipient),
+                feerate,
+                max_inputs.map(|n| n as usize),
+                &self.coins,
+            );
+        Some(available.max(0) as u64)
+    }
+
+    /// What automatic send max could pay `recipient` if no coin were frozen and nothing capped
+    /// the inputs.
+    fn available_amount_if_unfrozen(
+        &self,
+        super_wallet: &SuperWallet,
+        master_appkey: MasterAppkey,
+        recipient: u32,
+    ) -> Option<u64> {
+        let feerate = self.feerate()?;
+        let available = super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .calculate_avaliable_value_if_unfrozen(
+                master_appkey,
+                self.addresses_from(recipient),
+                feerate,
+            );
+        Some(available.max(0) as u64)
+    }
+
+    /// The addresses a send to `recipient` pays alongside it.
+    fn addresses_from(&self, recipient: u32) -> Vec<Address> {
+        self.recipients
+            .iter()
+            .skip(recipient.saturating_sub(1) as usize)
+            .filter_map(|r| r.address.clone())
+            .collect()
     }
 }
 
@@ -317,6 +349,18 @@ impl BuildTxState {
         )
     }
 
+    /// What [`Self::available_amount_ignoring_nonces`] would be for an automatic send if no coin
+    /// were frozen. The difference is what freezing holds back.
+    #[frb(sync)]
+    pub fn available_amount_if_unfrozen(&self, recipient: u32) -> Option<u64> {
+        let inner = self.inner.read().unwrap();
+        inner.available_amount_if_unfrozen(
+            &self.super_wallet,
+            self.frost_key.master_appkey(),
+            recipient,
+        )
+    }
+
     #[frb(sync)]
     pub fn access_structures(&self) -> Vec<AccessStructure> {
         self.frost_key.access_structures()
@@ -382,6 +426,70 @@ impl BuildTxState {
         }
     }
 
+    /// The coins this send is limited to, or `None` when the wallet chooses.
+    #[frb(sync)]
+    pub fn selected_coins(&self) -> Option<Vec<OutPoint>> {
+        match &self.inner.read().unwrap().coins {
+            CoinChoice::Automatic => None,
+            CoinChoice::Manual(outpoints) => Some(outpoints.iter().copied().collect()),
+        }
+    }
+
+    /// Spend exactly `outpoints` — every one of them, and no other coin. An empty list hands the
+    /// choice back to the wallet: spending nothing is not a send, and leaving the form holding a
+    /// choice it can never plan would only fail later and less clearly.
+    ///
+    /// Shared handles rather than owned outpoints, so the caller's coins survive the call: the
+    /// bridge moves an owned opaque argument out of Dart.
+    #[frb(sync)]
+    pub fn set_selected_coins(&self, outpoints: Vec<RustAutoOpaque<OutPoint>>) {
+        self.set_coins(if outpoints.is_empty() {
+            CoinChoice::Automatic
+        } else {
+            CoinChoice::Manual(
+                outpoints
+                    .iter()
+                    .map(|outpoint| *outpoint.blocking_read())
+                    .collect(),
+            )
+        });
+    }
+
+    /// Let the wallet choose which coins the send spends.
+    #[frb(sync)]
+    pub fn use_automatic_coins(&self) {
+        self.set_coins(CoinChoice::Automatic);
+    }
+
+    fn set_coins(&self, coins: CoinChoice) {
+        let mut inner = self.inner.write().unwrap();
+        if inner.coins != coins {
+            inner.coins = coins;
+            self._trigger_changed();
+        }
+    }
+
+    /// Whether a coin this send is limited to can no longer be spent: spent since it was chosen,
+    /// or frozen. Always false when the wallet chooses.
+    ///
+    /// Asked while the form is still open. The spendable figure quietly skips such a coin, so
+    /// without this the amount step would blame the amount — "exceeds the selected coins" — for
+    /// what is really a coin gone missing.
+    #[frb(sync)]
+    pub fn selected_coins_unavailable(&self) -> bool {
+        let coins = self.inner.read().unwrap().coins.clone();
+        // Nothing to check when the wallet chooses, and no reason to wait on its lock to say so.
+        if coins == CoinChoice::Automatic {
+            return false;
+        }
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .check_coin_choice(self.frost_key.master_appkey(), &coins)
+            .is_err()
+    }
+
     /// Coin-select the form into a [`SendPlan`] — the moment the amount is confirmed. The plan
     /// is a pure value the flow holds and interrogates; nothing about the wallet changes until
     /// it is passed back through `SuperWallet::commit_send`.
@@ -398,7 +506,10 @@ impl BuildTxState {
             if recipients.len() != inner.recipients.len() {
                 return Err(TryFinishTxError::IncompleteRecipientValues);
             }
-            let mut request = SendRequest::default();
+            let mut request = SendRequest {
+                coins: inner.coins.clone(),
+                ..Default::default()
+            };
             for (address, value) in recipients {
                 match value {
                     Some(value) => request.recipients.push((address, value)),
@@ -424,12 +535,7 @@ impl BuildTxState {
                 feerate,
                 Some(max_inputs as usize),
             )
-            .map_err(|e| match e.downcast_ref::<SelectCoinsError>() {
-                Some(SelectCoinsError::InputLimitExceeded { .. }) => {
-                    TryFinishTxError::NonceLimitExceeded
-                }
-                _ => TryFinishTxError::InsufficientBalance,
-            })?;
+            .map_err(|err| TryFinishTxError::from_plan_error(&err))?;
         Ok(SendPlan(plan))
     }
 
@@ -533,14 +639,36 @@ impl BuildTxState {
         let available = self
             .available_amount(recipient, max_inputs)
             .ok_or(AmountError::UnspecifiedFeerate)?;
+        // Named before the amount is measured: against a choice the devices can't sign, every amount
+        // would read as too large.
+        if let CoinChoice::Manual(chosen) = &self.inner.read().unwrap().coins {
+            if chosen.len() > max_inputs as usize {
+                return Err(AmountError::TooManyCoinsChosen {
+                    chosen: chosen.len() as u32,
+                    max_inputs,
+                });
+            }
+        }
+        let uncapped = self
+            .available_amount_ignoring_nonces(recipient)
+            .unwrap_or(0);
+        // Automatic selection never spends a frozen coin, so an amount only frozen coins could
+        // cover is named as such rather than as a short balance. A manual choice can't hold a
+        // frozen coin, so it has nothing to name.
+        let automatic = matches!(self.inner.read().unwrap().coins, CoinChoice::Automatic);
+        let if_unfrozen = || {
+            if automatic {
+                self.available_amount_if_unfrozen(recipient).unwrap_or(0)
+            } else {
+                0
+            }
+        };
         // A wallet whose devices can't sign anything still has a balance to measure a typed amount
         // against.
-        if available == 0
-            && self
-                .available_amount_ignoring_nonces(recipient)
-                .unwrap_or(0)
-                == 0
-        {
+        if available == 0 && uncapped == 0 {
+            if if_unfrozen() > 0 {
+                return Err(AmountError::OnlyFrozenCoins);
+            }
             // TODO: Have amount below dust error.
             return Err(AmountError::NoAmountAvailable);
         }
@@ -554,6 +682,9 @@ impl BuildTxState {
         {
             AmountType::SendMax => available,
             AmountType::Value(target) => {
+                if target > uncapped && target <= if_unfrozen() {
+                    return Err(AmountError::NeedsFrozenCoins);
+                }
                 if target > available {
                     return Err(AmountError::TargetExceedsAvailable { target, available });
                 }
@@ -609,8 +740,23 @@ pub enum AmountError {
     UnspecifiedAmount,
     UnspecifiedAddress,
     NoAmountAvailable,
-    AmountBelowDust { min_non_dust: u64 },
-    TargetExceedsAvailable { target: u64, available: u64 },
+    AmountBelowDust {
+        min_non_dust: u64,
+    },
+    TargetExceedsAvailable {
+        target: u64,
+        available: u64,
+    },
+    /// The user chose more coins than the devices can sign at once. A manual choice is spent
+    /// whole, so no amount fits until the choice changes.
+    TooManyCoinsChosen {
+        chosen: u32,
+        max_inputs: u32,
+    },
+    /// Every coin worth spending is frozen, and automatic selection never spends a frozen one.
+    OnlyFrozenCoins,
+    /// The unfrozen coins can't cover the amount, and the frozen ones would.
+    NeedsFrozenCoins,
 }
 
 #[derive(Debug)]
@@ -620,8 +766,36 @@ pub enum TryFinishTxError {
     IncompleteRecipientValues,
     InsufficientBalance,
     /// The balance covers the amount but no threshold of devices has the nonces to sign the
-    /// inputs it takes.
+    /// inputs it takes. Under a manual choice, the chosen coins are more than they can sign.
     NonceLimitExceeded,
+    /// A coin the user selected can no longer be spent: it was spent since they chose it, or it
+    /// has been frozen. The selection needs fixing, not the amount.
+    SelectedCoinsUnavailable,
+}
+
+impl TryFinishTxError {
+    /// What a refusal from planning means for the form. A coin choice that cannot be spent and an
+    /// input limit arrive typed; every other refusal is a balance the outputs and the fee outrun.
+    /// The whole chain is searched, so context or a wrapping error added later cannot hide the
+    /// type.
+    fn from_plan_error(err: &anyhow::Error) -> Self {
+        let input_limit = |cause: &(dyn std::error::Error + 'static)| {
+            matches!(
+                cause.downcast_ref::<SelectCoinsError>(),
+                Some(SelectCoinsError::InputLimitExceeded { .. })
+            )
+        };
+        if err
+            .chain()
+            .any(|cause| cause.downcast_ref::<UnspendableCoin>().is_some())
+        {
+            Self::SelectedCoinsUnavailable
+        } else if err.chain().any(input_limit) {
+            Self::NonceLimitExceeded
+        } else {
+            Self::InsufficientBalance
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -667,6 +841,7 @@ mod test {
             confirmation_target: ConfirmationTarget::default(),
             recipients: vec![Recipient::default(); recipients],
             access_id: None,
+            coins: CoinChoice::Automatic,
         }
     }
 
@@ -685,6 +860,233 @@ mod test {
 
     fn sat(text: &str) -> Result<u64, ParseAmountError> {
         parse_amount(text, AmountDenomination::Satoshi)
+    }
+
+    /// A chosen coin that went away sends the user back to choose coins; any other refusal from
+    /// planning is a balance that falls short. Telling them apart is the whole job of the typed
+    /// error, so a wrapped or stringified one must not slip through as a short balance.
+    #[test]
+    fn a_coin_problem_is_told_apart_from_a_short_balance() {
+        use bitcoin::hashes::Hash;
+        let coin = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+
+        for unspendable in [
+            UnspendableCoin::Frozen(coin),
+            UnspendableCoin::NotHeld(coin),
+        ] {
+            assert!(matches!(
+                TryFinishTxError::from_plan_error(&anyhow::Error::from(unspendable)),
+                TryFinishTxError::SelectedCoinsUnavailable
+            ));
+        }
+        assert!(matches!(
+            TryFinishTxError::from_plan_error(&anyhow::anyhow!(
+                "Insufficient balance: -100sats left for recipient 0"
+            )),
+            TryFinishTxError::InsufficientBalance
+        ));
+    }
+
+    /// The typed refusal is found wherever it sits in the error's chain: wrapped in context, or as
+    /// the source of another error, it is still a coin to choose again.
+    #[test]
+    fn a_coin_problem_is_found_under_context_and_as_a_source() {
+        use bitcoin::hashes::Hash;
+        #[derive(Debug)]
+        struct Wrapper(UnspendableCoin);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "planning failed")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let coin = OutPoint::new(bitcoin::Txid::from_byte_array([7; 32]), 0);
+
+        let in_context = anyhow::Error::from(UnspendableCoin::Frozen(coin)).context("planning");
+        let as_source = anyhow::Error::from(Wrapper(UnspendableCoin::Frozen(coin)));
+        for err in [in_context, as_source] {
+            assert!(
+                matches!(
+                    TryFinishTxError::from_plan_error(&err),
+                    TryFinishTxError::SelectedCoinsUnavailable
+                ),
+                "{err:#}"
+            );
+        }
+    }
+
+    /// The send form for `w`'s key, at 1 sat/vB, paying one recipient.
+    fn send_form(
+        signer: crate::test_signer::TestSigner,
+        w: &crate::test_wallet::TestWallet,
+    ) -> BuildTxState {
+        use crate::frb_generated::RustAutoOpaque;
+        use std::str::FromStr;
+        let state = w
+            .super_wallet
+            .build_tx(
+                RustAutoOpaque::new(signer.coordinator),
+                signer.master_appkey,
+            )
+            .expect("the coordinator holds the key");
+        state.set_confirmation_target(ConfirmationTarget::Custom(1.0));
+        let recipient = Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        state.set_address(0, &recipient);
+        state
+    }
+
+    /// Automatic selection never spends a frozen coin, so when the frozen coins are what an
+    /// amount needs the form says so, rather than calling the balance short. An amount the
+    /// unfrozen coins cover is unaffected, one beyond even the frozen coins is the usual
+    /// shortfall, and with every coin frozen there is nothing else to say.
+    #[test]
+    fn the_form_names_frozen_coins_when_only_they_could_pay() {
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        let unfrozen = w.fund(3, 100_000);
+        w.set_frozen(w.fund(5, 1_000_000), true);
+        let state = send_form(signer, &w);
+        assert!(state.available_amount_if_unfrozen(0).unwrap() > 1_000_000);
+
+        state.set_amount(0, 50_000);
+        assert!(matches!(state.amount(0, 100), Ok(50_000)));
+        state.set_amount(0, 500_000);
+        assert!(matches!(
+            state.amount(0, 100),
+            Err(AmountError::NeedsFrozenCoins)
+        ));
+        state.set_amount(0, 5_000_000);
+        assert!(matches!(
+            state.amount(0, 100),
+            Err(AmountError::TargetExceedsAvailable { .. })
+        ));
+
+        w.set_frozen(unfrozen, true);
+        assert!(matches!(
+            state.amount(0, 100),
+            Err(AmountError::OnlyFrozenCoins)
+        ));
+    }
+
+    /// The send form through its own entry points, as the amount step and ✓ call them. A manual
+    /// choice is spent whole, so more chosen coins than the devices can sign is named as such by
+    /// the amount check and refused as the input limit by `try_finish`, for a fixed amount and for
+    /// send max, and nothing is offered to send. At the cap the same choice plans, every coin of
+    /// it. A frozen coin is in neither figure, the capped one or the one ignoring nonces.
+    #[test]
+    fn a_manual_choice_over_the_cap_is_refused_by_the_form() {
+        use crate::frb_generated::RustAutoOpaque;
+        use crate::test_signer::TestSigner;
+        use crate::test_wallet::{TestWallet, NETWORK};
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        let chosen = [w.fund(3, 500_000), w.fund(5, 400_000), w.fund(6, 300_000)];
+        let frozen = w.fund(7, 2_000_000);
+        w.set_frozen(frozen, true);
+        let state = send_form(signer, &w);
+
+        let automatic = state.available_amount_ignoring_nonces(0).unwrap();
+        assert!(
+            automatic < 1_200_000,
+            "the frozen coin is left out: {automatic}"
+        );
+
+        state.set_selected_coins(chosen.map(RustAutoOpaque::new).to_vec());
+        for send_max in [false, true] {
+            if send_max {
+                state.set_send_max(0);
+            } else {
+                state.set_amount(0, 10_000);
+            }
+            assert!(
+                matches!(
+                    state.amount(0, 2),
+                    Err(AmountError::TooManyCoinsChosen {
+                        chosen: 3,
+                        max_inputs: 2
+                    })
+                ),
+                "send max {send_max}"
+            );
+            assert!(
+                matches!(
+                    state.try_finish(2),
+                    Err(TryFinishTxError::NonceLimitExceeded)
+                ),
+                "send max {send_max}"
+            );
+            assert_eq!(state.available_amount(0, 2), Some(0));
+            assert!(state.available_amount_ignoring_nonces(0).unwrap() > 1_000_000);
+            let plan = state.try_finish(3).expect("at the cap it plans");
+            assert_eq!(plan.input_count(), 3, "send max {send_max}");
+        }
+    }
+
+    /// The same classification from what `plan_send` actually returns, not from errors built to
+    /// look like it.
+    #[test]
+    fn planning_refusals_are_classified_as_the_wallet_gives_them() {
+        use crate::test_wallet::TestWallet;
+        use bitcoin::hashes::Hash;
+        use std::str::FromStr;
+        let w = TestWallet::new();
+        let kept = w.fund(3, 500_000);
+        let frozen = w.fund(4, 200_000);
+        let other = w.fund(5, 100_000);
+        w.set_frozen(frozen, true);
+        let stale = OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), 0);
+        let recipient = Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .assume_checked();
+        let refusal = |coins: CoinChoice, sats: u64, max_inputs: Option<usize>| {
+            let request = SendRequest {
+                recipients: vec![(recipient.clone(), sats)],
+                drain: None,
+                coins,
+            };
+            let err = w
+                .super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .plan_send(w.master_appkey, request, 1.0, max_inputs)
+                .expect_err("each case is refused");
+            TryFinishTxError::from_plan_error(&err)
+        };
+        let manual = |coins: &[OutPoint]| CoinChoice::Manual(coins.iter().copied().collect());
+
+        assert!(matches!(
+            refusal(manual(&[kept, frozen]), 10_000, None),
+            TryFinishTxError::SelectedCoinsUnavailable
+        ));
+        assert!(matches!(
+            refusal(manual(&[kept, stale]), 10_000, None),
+            TryFinishTxError::SelectedCoinsUnavailable
+        ));
+        assert!(matches!(
+            refusal(manual(&[kept]), 600_000, None),
+            TryFinishTxError::InsufficientBalance
+        ));
+        assert!(matches!(
+            refusal(CoinChoice::Automatic, 600_000, None),
+            TryFinishTxError::InsufficientBalance
+        ));
+        assert!(matches!(
+            refusal(manual(&[kept, other]), 10_000, Some(1)),
+            TryFinishTxError::NonceLimitExceeded
+        ));
+        assert!(matches!(
+            refusal(CoinChoice::Automatic, 550_000, Some(1)),
+            TryFinishTxError::NonceLimitExceeded
+        ));
     }
 
     #[test]

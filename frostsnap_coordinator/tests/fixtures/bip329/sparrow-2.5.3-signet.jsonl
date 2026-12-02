@@ -1,0 +1,75 @@
+{"type":"xpub","ref":"tpubD6NzVbkrYhZ4WZxjgfBdJd7BJhxhWwc4cDUT92uiC3UzKga5w11sJp8eqFzvypKKnrFSNt9sMcQ2m8dzjjXHRRiUg9UpAedHCdABWS1wG4K","label":"Keystore 1"}
+{"height":333202,"time":"2026-12-01T01:52:44Z","value":85740,"type":"tx","ref":"7f8ac4afb3b533c76d7a3dddc6b285def6814404bbfae71ed52f42748c0d39a7","label":"SP new tx label 85740","origin":"tr([bbca1d1c/0/0])"}
+{"height":333202,"time":"2026-12-01T01:52:44Z","value":10000,"type":"tx","ref":"59c14217e300d687ced7be37e08db57ddf8d8fd8e7dedf8e32de16d3a2e3053b","origin":"tr([bbca1d1c/0/0])"}
+{"height":333202,"time":"2026-12-01T01:52:44Z","value":10000,"type":"tx","ref":"96ab02a549a3655b3119e726719c4fe2a2214303181dd57ff7ba2a839df083a1","label":"SP edited faucet 10k","origin":"tr([bbca1d1c/0/0])"}
+{"height":333202,"time":"2026-12-01T01:52:44Z","fee":538,"value":-538,"type":"tx","ref":"849d5de75ceb4d013c25b41e090c8acfb49c25cea3a436b9851833ba3b3386b6","origin":"tr([bbca1d1c/0/0])"}
+{"height":333209,"time":"2026-12-01T02:45:04Z","fee":111,"value":-111,"type":"tx","ref":"3149047ac0ed8b6d0e8a940ffc1291ac01b0ec839eca92ca75a167277c1a0f5e","origin":"tr([bbca1d1c/0/0])"}
+{"height":333314,"time":"2026-12-01T20:46:51Z","fee":212,"value":-212,"type":"tx","ref":"a9e522760a17d81c9115244ea39d67ed298ed59643fd2295873a8293adb40030","origin":"tr([bbca1d1c/0/0])"}
+{"height":333415,"time":"2026-12-02T13:08:59Z","fee":111,"value":-111,"type":"tx","ref":"5a7403f9b4a4630bc8baef625ada7d7d77e485772de5d7a524b2678292d64a06","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/0","heights":[333202,333202],"type":"addr","ref":"tb1p8hn9jj9l58lpc3ar2x36p7yzxpw2aespn0vthj67xsf82qew4xxs5rcgnp","label":"SP new tx label 85740","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/1","heights":[333202,333202],"type":"addr","ref":"tb1pnq8vf59j2zmwk0uufj8cv3cgm7tqwp6yvz6djfkz0z69c67kjdwqvj2l0z","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/2","heights":[333202,333202],"type":"addr","ref":"tb1pafrk7vyuvqut60xqsgyw0chn9tfpa7s8kc6qz9cujjwrc79wfaaqlwqq6g","label":"SP edited faucet 10k","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/3","heights":[333202,333209],"type":"addr","ref":"tb1p2kzsuj02adjt92gwz8f26ujmurlnqlutchc34hm72298ylwcjvtqd2rn9v","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/4","heights":[333209,333314],"type":"addr","ref":"tb1prd265vyny7yvqqvcd4evynj60tc9nsyz24n5dallac8aa38lqknq7k69p7","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/5","heights":[],"type":"addr","ref":"tb1p2jta6npt9gasgy2hajm83gfkhwqc8hcudp36gggxe6fnmfdgfccs3fwsvn","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/6","heights":[],"type":"addr","ref":"tb1pvapht9arz7l488qspyks4syml4er5ng49kznw2g2e9dvv3qvzh5qwxx9r6","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/7","heights":[333314,333415],"type":"addr","ref":"tb1pyst6dvx7vz4f5xe5as3la2gvumsqez4r7vc5mmdtqfnskaej4y3qkvmq0v","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/8","heights":[333415],"type":"addr","ref":"tb1p90pavqcacd6xfc9xrfl5skugvsd0lkthwz2qkrzsd72kl4tlsxlsdgq6ey","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/9","heights":[],"type":"addr","ref":"tb1pmtfznq8sgrmz0u2pu3ch08tscy5wzxhsygvc9fcgj330v2lah3eslcv2fv","label":"FS addr9 from Alice","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/10","heights":[],"type":"addr","ref":"tb1pcq7d69ly9akqpxdhuf4lqj040kul47yspxq8xarhqudyjjhkgrlq6jlqde","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/11","heights":[],"type":"addr","ref":"tb1pvzw5pht9cp305me98uslee4kcx7vnuyvz8pnd484da7790axmwjqw2ud5w","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/12","heights":[],"type":"addr","ref":"tb1ph5uxvthnkzvfkctw3lkl0dt80z4cgkh7mgfsjuumjhn9wzg74q8sl7dg95","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/13","heights":[],"type":"addr","ref":"tb1p2mnaqza78c2g663c7w9cv8xymqf42gyrqc9n0vl2lueggqt7nzhs8lzwhl","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/14","heights":[],"type":"addr","ref":"tb1pwh3pg3e4d5gtzljy5txjh0627ud35x07r0ydlz42mqxgq4gw3qrs6wrraf","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/15","heights":[],"type":"addr","ref":"tb1p3udp6whtqsdds2yyct9578v26vrnfvm8qs6339q9rwt37643335s0dgkf6","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/16","heights":[],"type":"addr","ref":"tb1paxr0gl07pjfpstsy2zkcy7w8swdy6kg8jru849a9f0zgfpvcvc5q20xwl2","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/17","heights":[],"type":"addr","ref":"tb1pgauuzm9p5700luvndfxttrnpph3cq2mz203sgk7hg7lwkxf7aqfsmk4fu8","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/18","heights":[],"type":"addr","ref":"tb1pprvmn2k8q2p4jlunfylpr9t3jlpners46lcatxwv29ljga9k79vsvjh35m","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/19","heights":[],"type":"addr","ref":"tb1p4gx5d349pgsm4czdee04p4w8leysjlt6v9ux7m0v6wngj2mwr2qqla4300","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/20","heights":[],"type":"addr","ref":"tb1p3m8usm3knx9qphqxvcxfpv6swtmqgem2uj3fgye3zxjkjywhnpdqey7cet","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/21","heights":[],"type":"addr","ref":"tb1pv2gkt3uu5tk2xqmw76y6nswh7s5nl0ng67a9zxafuavrrcxkn5kqckyhxa","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/22","heights":[],"type":"addr","ref":"tb1pgx2g30glwhtgh6a6u8wy398p2vc428k27hujud8n0sfj2q966caq8c0qpu","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/23","heights":[],"type":"addr","ref":"tb1pnwrpaueenm0lv3cg5msyhrmjum5rfxdkn7xmnn74sn3eavsepsuqzhze8q","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/24","heights":[],"type":"addr","ref":"tb1p38lng6z5s9wryshu46ty7d8kxsfe6hdfh3hjv68tjwfklnzcel6qvcs37s","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/25","heights":[],"type":"addr","ref":"tb1pfq6jaurgsvj27t5ue2v27wqqra8chk54hmsm0ar8lx4403vcd46sv7fw6f","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/26","heights":[],"type":"addr","ref":"tb1p5w8gcmsufnq7x2kfaxj2w69vmv64wtace4hzrrdfefc2dsug9t6q44vw3c","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/27","heights":[],"type":"addr","ref":"tb1p5w8q2psvf08jrggapjyrd7sv275mvr82k45hhz6eh3msxts6hyes3jx0n8","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/28","heights":[],"type":"addr","ref":"tb1pqyzhz4mfdvtn3zpu970kmw9ufcnm0pzw7y33t70ehjcw96pf5z0qr8ds2n","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/0","heights":[333202,333314],"type":"addr","ref":"tb1pm8mz5mu863hmpt3hqgvj0f2gv8xxmdk99t4hhptwk6f8t0z7rxlqvfe58g","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/1","heights":[333314],"type":"addr","ref":"tb1psftxvv9al7ahgfq6vaf8u2n6es7lhfkg9lq2pr7e2c8hrgrpgzzq7rx8t5","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/2","heights":[],"type":"addr","ref":"tb1p5qu6yh609hvg3yse0p605czd3xuh8csvgfuklpgzlq5w5jjpdm3qcgrqfd","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/3","heights":[],"type":"addr","ref":"tb1p3rq3fht9jd7lwrm52gnzpdecvxg69m46h42ucvm88ynhnlrd5ygqmxtyyy","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/4","heights":[],"type":"addr","ref":"tb1pv3ctg8csrurv3qdfaha3j5zg3rccgdg0407v5rsae6zq03je5mzqse6sgk","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/5","heights":[],"type":"addr","ref":"tb1pvdv3rutl2w7mg4306fk3ehexe4x689ardvmzgj0pkc6zhn83x2sql228qk","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/6","heights":[],"type":"addr","ref":"tb1pqlmmanqnvw6sx2976xlmaxadutdmk86jazm8vllpe9d8e5qgcsuqpdqk30","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/7","heights":[],"type":"addr","ref":"tb1p33rdsw39zr8qvppwh4d4vutrln2gl7k0q3y57zuksf7ml8p72uwqjjy4rk","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/8","heights":[],"type":"addr","ref":"tb1pj3cw9zwuyf3p3y3jd0tpx830cfle7e6cducmktp2r500jmlg4pzs302zxx","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/9","heights":[],"type":"addr","ref":"tb1pkk579gdpmpnsse54jw7g0jg6xnnsrmuhzw056dyrwt8cuyejtn5s5q8su8","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/10","heights":[],"type":"addr","ref":"tb1ph6t8hr3p5hugj8w6sd64zpusgyv6977cw0npvagtgayw4n98496shsks47","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/11","heights":[],"type":"addr","ref":"tb1pmkxj0wu0c57qdfhpgf7jgvepk5k5n2wtjca6ylxakp29p7c423vqyazlvm","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/12","heights":[],"type":"addr","ref":"tb1pj6t7d830upkw97dxhq38edvxe3yume93c9g6m75hm7yzns3av6eq4qfxlv","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/13","heights":[],"type":"addr","ref":"tb1pcgjtqvj7kf7mdutauycegc0q309mvec3dqjpzykxtyufh7c35w9qz2trq9","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/14","heights":[],"type":"addr","ref":"tb1prjcmnh26299g46vffnkavjr3z8gj88afdmqx3xr9kczm4zmzz4es4644u6","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/15","heights":[],"type":"addr","ref":"tb1pzh5z2y9frxmc90twpqrvu964pa267jwqj2fkdjlelkrkhklqtgwqyxl95w","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/16","heights":[],"type":"addr","ref":"tb1pfhxgp4x0z24ude98s50qjgqnzus6vys6xjj7ntu62lvyd2ejaa5qdusvct","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/17","heights":[],"type":"addr","ref":"tb1pu9wf0748gcm6urrdr7325a9jghlhvjj3k3cnzhgm6c8mgukexfrsyr99f5","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/18","heights":[],"type":"addr","ref":"tb1p4v8es3eq2tgc3uwum0qjqtqedxsnm9k96dffw6amztchkdljfpdqeyszhu","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/19","heights":[],"type":"addr","ref":"tb1pv99gufpng3zdqavkgws0ujj2yh2zanqlp4vyljdc8slm202pv35sxy6sgg","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/20","heights":[],"type":"addr","ref":"tb1pgxzu7xee9jmcymdvqa2654g7hnzje6jglswds5ufe2hkm6lpzlyqap8744","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/21","heights":[],"type":"addr","ref":"tb1p5dzj5j0yftnl0e4lak40l9kjv9gjer7c0nluxwwrpqf4xj73gl0s5356h0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/1","value":10000,"height":333202,"time":"2026-12-01T01:52:44Z","type":"output","ref":"59c14217e300d687ced7be37e08db57ddf8d8fd8e7dedf8e32de16d3a2e3053b:0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/1","value":10000,"height":333202,"time":"2026-12-01T01:52:44Z","type":"input","ref":"849d5de75ceb4d013c25b41e090c8acfb49c25cea3a436b9851833ba3b3386b6:0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/2","value":10000,"height":333202,"time":"2026-12-01T01:52:44Z","type":"output","ref":"96ab02a549a3655b3119e726719c4fe2a2214303181dd57ff7ba2a839df083a1:0","label":"SP edited faucet 10k (received)","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/2","value":10000,"height":333202,"time":"2026-12-01T01:52:44Z","type":"input","ref":"849d5de75ceb4d013c25b41e090c8acfb49c25cea3a436b9851833ba3b3386b6:2","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/0","value":85740,"height":333202,"time":"2026-12-01T01:52:44Z","type":"output","ref":"7f8ac4afb3b533c76d7a3dddc6b285def6814404bbfae71ed52f42748c0d39a7:1","label":"SP new tx label 85740 (received)","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/0","value":85740,"height":333202,"time":"2026-12-01T01:52:44Z","type":"input","ref":"849d5de75ceb4d013c25b41e090c8acfb49c25cea3a436b9851833ba3b3386b6:1","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/3","value":5000,"height":333202,"time":"2026-12-01T01:52:44Z","type":"output","ref":"849d5de75ceb4d013c25b41e090c8acfb49c25cea3a436b9851833ba3b3386b6:0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/3","value":5000,"height":333209,"time":"2026-12-01T02:45:04Z","type":"input","ref":"3149047ac0ed8b6d0e8a940ffc1291ac01b0ec839eca92ca75a167277c1a0f5e:0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/0","value":100202,"height":333202,"time":"2026-12-01T01:52:44Z","type":"output","ref":"849d5de75ceb4d013c25b41e090c8acfb49c25cea3a436b9851833ba3b3386b6:1","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/0","value":100202,"height":333314,"time":"2026-12-01T20:46:51Z","type":"input","ref":"a9e522760a17d81c9115244ea39d67ed298ed59643fd2295873a8293adb40030:1","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/4","value":4889,"height":333209,"time":"2026-12-01T02:45:04Z","type":"output","ref":"3149047ac0ed8b6d0e8a940ffc1291ac01b0ec839eca92ca75a167277c1a0f5e:0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/4","value":4889,"height":333314,"time":"2026-12-01T20:46:51Z","type":"input","ref":"a9e522760a17d81c9115244ea39d67ed298ed59643fd2295873a8293adb40030:0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/1/1","value":99879,"height":333314,"time":"2026-12-01T20:46:51Z","type":"output","ref":"a9e522760a17d81c9115244ea39d67ed298ed59643fd2295873a8293adb40030:0","origin":"tr([bbca1d1c/0/0])","spendable":false}
+{"keypath":"/0/7","value":5000,"height":333314,"time":"2026-12-01T20:46:51Z","type":"output","ref":"a9e522760a17d81c9115244ea39d67ed298ed59643fd2295873a8293adb40030:1","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/7","value":5000,"height":333415,"time":"2026-12-02T13:08:59Z","type":"input","ref":"5a7403f9b4a4630bc8baef625ada7d7d77e485772de5d7a524b2678292d64a06:0","origin":"tr([bbca1d1c/0/0])"}
+{"keypath":"/0/8","value":4889,"height":333415,"time":"2026-12-02T13:08:59Z","type":"output","ref":"5a7403f9b4a4630bc8baef625ada7d7d77e485772de5d7a524b2678292d64a06:0","label":"FS coin small","origin":"tr([bbca1d1c/0/0])","spendable":false}

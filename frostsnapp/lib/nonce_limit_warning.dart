@@ -6,6 +6,16 @@ import 'package:frostsnap/wallet.dart';
 
 enum NonceLimitedAction { send, consolidate }
 
+String _coins(int n) => n == 1 ? '1 coin' : '$n coins';
+
+/// Why a manual choice of [chosen] coins can't be sent: it is spent whole, and the devices can
+/// sign at most [maxInputs] coins in one transaction right now.
+String tooManyCoinsChosen({required int chosen, required int maxInputs}) =>
+    maxInputs == 0
+    ? 'You chose ${_coins(chosen)}, and your devices can\'t sign any right now.'
+    : 'You chose ${_coins(chosen)}, and your devices can sign '
+          '${_coins(maxInputs)} at a time right now.';
+
 /// Shown where nonces rather than coins bound a figure. Opens its explanation only when tapped,
 /// so a limit nobody asked about never interrupts the flow.
 class NonceLimitWarning extends StatelessWidget {
@@ -13,6 +23,13 @@ class NonceLimitWarning extends StatelessWidget {
   final int maxInputs;
   final int spendable;
   final int? total;
+
+  /// How many coins a manual choice names, or null when the wallet chooses.
+  final int? chosenCoins;
+
+  /// What frozen coins hold back from an automatic send, on the same terms as [total], which
+  /// leaves them out. Null or zero when nothing is frozen.
+  final int? frozen;
 
   /// [total] is null when there is no plan to measure it against, such as a consolidation that
   /// cannot be planned at a cap of 0.
@@ -22,6 +39,8 @@ class NonceLimitWarning extends StatelessWidget {
     required this.maxInputs,
     required this.spendable,
     required this.total,
+    this.chosenCoins,
+    this.frozen,
   });
 
   Future<void> _explain(BuildContext context) {
@@ -30,11 +49,13 @@ class NonceLimitWarning extends StatelessWidget {
       context: context,
       builder: (dialogContext) => BackdropFilter(
         filter: blurFilter,
-        child: _NonceLimitExplanation(
+        child: NonceLimitExplanation(
           action: action,
           maxInputs: maxInputs,
           spendable: spendable,
           total: total,
+          chosenCoins: chosenCoins,
+          frozen: frozen,
           hasPendingSessions: coord
               .activeSigningSessions(keyId: keyId)
               .isNotEmpty,
@@ -57,30 +78,47 @@ class NonceLimitWarning extends StatelessWidget {
 
 const _warningIcon = Icon(Icons.warning_amber_rounded, color: cautionColor);
 
-class _NonceLimitExplanation extends StatelessWidget {
+/// What [NonceLimitWarning] opens: why a figure is limited, and the figures it is limited from.
+class NonceLimitExplanation extends StatelessWidget {
   final NonceLimitedAction action;
   final int maxInputs;
   final int spendable;
   final int? total;
+  final int? chosenCoins;
+  final int? frozen;
   final bool hasPendingSessions;
 
-  const _NonceLimitExplanation({
+  const NonceLimitExplanation({
+    super.key,
     required this.action,
     required this.maxInputs,
     required this.spendable,
     required this.total,
+    required this.chosenCoins,
     required this.hasPendingSessions,
+    this.frozen,
   });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // A manual choice is spent whole, so its coins, not the wallet's, are what the limit is
+    // measured against.
+    final chosen = chosenCoins;
+    final tooManyChosen = chosen != null && chosen > maxInputs && maxInputs > 0;
+    // Frozen coins are never spent automatically, so the total leaves them out. When some are
+    // frozen the total says so, and a line of its own shows what they hold.
+    final frozen = chosen == null ? (this.frozen ?? 0) : 0;
     final (title, verbed, nowLabel, totalLabel) = switch (action) {
       NonceLimitedAction.send => (
         'Send amount limited',
         'spent',
         'Spendable now',
-        'Owned',
+        chosen != null
+            ? 'Chosen'
+            : frozen > 0
+            ? 'Not frozen'
+            : 'Owned',
       ),
       NonceLimitedAction.consolidate => (
         'Consolidation limited',
@@ -89,17 +127,20 @@ class _NonceLimitExplanation extends StatelessWidget {
         'Selected',
       ),
     };
-    final coins = maxInputs == 1 ? '1 coin' : '$maxInputs coins';
     // At zero no threshold of distinct shares has nonces, which is not a rule about input counts;
     // devices sharing a share don't count twice, so "too few devices" can be false.
     final reason = maxInputs == 0
         ? 'Your devices can\'t reach the signing threshold with the nonces '
               'they have left, so nothing can be $verbed right now.'
-        : 'Your chosen devices only allow signing $coins at a time right now.';
+        : tooManyChosen
+        ? tooManyCoinsChosen(chosen: chosen, maxInputs: maxInputs)
+        : 'Your chosen devices only allow signing ${_coins(maxInputs)} at a '
+              'time right now.';
     // Consolidating can only raise the cap's reach when a round merges two or more coins; at a
-    // cap of 1 it would spend one coin back to the wallet for a fee.
+    // cap of 1 it would spend one coin back to the wallet for a fee. A manual choice is fixed by
+    // choosing fewer coins instead.
     final suggestConsolidating =
-        action == NonceLimitedAction.send && maxInputs >= 2;
+        action == NonceLimitedAction.send && maxInputs >= 2 && chosen == null;
     final hintStyle = theme.textTheme.bodyMedium?.copyWith(
       color: theme.colorScheme.onSurfaceVariant,
     );
@@ -143,9 +184,23 @@ class _NonceLimitExplanation extends StatelessWidget {
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
+                if (frozen > 0)
+                  amountRow(
+                    'Frozen',
+                    frozen,
+                    theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
               ],
             ),
           ),
+          if (tooManyChosen)
+            Text(
+              'Choose at most ${_coins(maxInputs)} to send.',
+              textAlign: TextAlign.center,
+              style: hintStyle,
+            ),
           if (suggestConsolidating)
             Text(
               'Consolidating your coins, from the wallet\'s More menu, lets you '
