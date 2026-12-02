@@ -9,6 +9,7 @@ pub mod device_list;
 pub mod firmware;
 pub mod init;
 pub mod keygen;
+pub mod labels;
 pub mod log;
 pub mod name;
 pub mod nonce_replenish;

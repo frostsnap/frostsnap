@@ -4,6 +4,7 @@ import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/labels_file.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/settings.dart';
@@ -249,6 +250,28 @@ class _WalletMoreState extends State<WalletMore> {
                 masterAppkey: walletCtx.wallet.masterAppkey,
               ),
             ),
+          ),
+          ListTile(
+            contentPadding: contentPadding,
+            tileColor: tileColor,
+            shape: tileShape,
+            title: Text('Export labels'),
+            subtitle: Text(
+              'Labels aren\'t in the device backup, so save them to a file',
+            ),
+            leading: Icon(Icons.upload_file),
+            onTap: () => exportLabels(context),
+          ),
+          ListTile(
+            contentPadding: contentPadding,
+            tileColor: tileColor,
+            shape: tileShape,
+            title: Text('Import labels'),
+            subtitle: Text(
+              'Load labels and freezes from Sparrow or another BIP-329 file',
+            ),
+            leading: Icon(Icons.file_open),
+            onTap: () => importLabels(context),
           ),
           ListTile(
             contentPadding: contentPadding,
