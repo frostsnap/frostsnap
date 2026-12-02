@@ -1,9 +1,9 @@
-use common::TEST_ENCRYPTION_KEY;
 use frostsnap_core::coordinator::restoration::{
     ConsolidateError, PendingConsolidation, RestorationMutation,
 };
 use frostsnap_core::coordinator::{BeginKeygen, Mutation};
 use frostsnap_core::device::KeyPurpose;
+use frostsnap_core::test::{RunSingleCoordinator as Run, TestEnv, TEST_ENCRYPTION_KEY};
 use frostsnap_core::{
     AccessStructureId, AccessStructureRef, EnterPhysicalId, KeyId, SymmetricKey, WireSignTask,
 };
@@ -12,11 +12,6 @@ use rand_chacha::ChaCha20Rng;
 use schnorr_fun::fun::prelude::*;
 use schnorr_fun::Schnorr;
 use std::collections::BTreeSet;
-
-mod common;
-mod env;
-use crate::common::Run;
-use crate::env::TestEnv;
 
 #[test]
 fn restore_2_of_3_with_physical_backups_propagates_threshold() {

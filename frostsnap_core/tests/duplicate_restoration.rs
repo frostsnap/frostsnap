@@ -1,4 +1,3 @@
-use common::{TEST_ENCRYPTION_KEY, TEST_FINGERPRINT};
 use frost_backup::ShareBackup;
 use frostsnap_core::coordinator::restoration::{
     RecoverShare, RestorationError, RestorationMutation, RestorePhysicalBackupError,
@@ -6,15 +5,13 @@ use frostsnap_core::coordinator::restoration::{
 use frostsnap_core::coordinator::{KeyLocationState, Mutation};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::message::HeldShare2;
+use frostsnap_core::test::{
+    RunSingleCoordinator as Run, TestEnv, TEST_ENCRYPTION_KEY, TEST_FINGERPRINT,
+};
 use frostsnap_core::{AccessStructureRef, DeviceId, EnterPhysicalId, RestorationId};
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use schnorr_fun::fun::Scalar;
-
-mod common;
-mod env;
-use crate::common::Run;
-use crate::env::TestEnv;
 
 fn held_share(
     backup: &ShareBackup,
