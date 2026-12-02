@@ -1,0 +1,177 @@
+//! A real [`SuperWallet`] for tests of the API's own entry points: its database in a temporary
+//! directory, and a chain client that is never connected, so nothing reaches the network.
+
+use crate::api::{signer_selection::SignerSelection, super_wallet::SuperWallet};
+use crate::coordinator::Signers;
+use bitcoin::{
+    bip32::{ChildNumber, DerivationPath},
+    hashes::Hash,
+    psbt, Amount, Network, OutPoint, Psbt, Transaction, TxIn, TxOut, Txid, XOnlyPublicKey,
+};
+use frostsnap_coordinator::{
+    bitcoin::{
+        chain_sync::{ChainClient, ConnectionHandler, ElectrumConfig},
+        tofu::trusted_certs::TrustedCertificates,
+    },
+    persist::Persisted,
+    settings::ElectrumEnabled,
+};
+use frostsnap_core::{
+    bitcoin_transaction::LocalSpk,
+    schnorr_fun::fun::Point,
+    tweak::{AppTweak, AppTweakKind, BitcoinBip32Path, NormalIndex},
+    MasterAppkey,
+};
+use std::sync::{Arc, Mutex};
+
+pub(crate) const NETWORK: Network = Network::Bitcoin;
+
+pub(crate) struct TestWallet {
+    pub(crate) super_wallet: SuperWallet,
+    pub(crate) master_appkey: MasterAppkey,
+    /// Receives what the chain client sends; dropping it would make those sends panic.
+    _handler: ConnectionHandler,
+    _dir: tempfile::TempDir,
+}
+
+impl TestWallet {
+    pub(crate) fn new() -> Self {
+        Self::with_key(MasterAppkey::derive_from_rootkey(Point::random(
+            &mut rand::thread_rng(),
+        )))
+    }
+
+    /// A wallet of `master_appkey`, for a test that also needs the key to sign.
+    pub(crate) fn with_key(master_appkey: MasterAppkey) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (super_wallet, handler) = Self::load(dir.path());
+        // Touching the key is what derives its scripts, so a payment to one is recognised.
+        super_wallet.next_address(master_appkey);
+        Self {
+            super_wallet,
+            master_appkey,
+            _handler: handler,
+            _dir: dir,
+        }
+    }
+
+    /// Load the wallet afresh from its database, as relaunching the app does. Nothing has read
+    /// the key yet, so the new wallet does not track it until something does.
+    pub(crate) fn reload(&mut self) {
+        let (super_wallet, handler) = Self::load(self._dir.path());
+        self.super_wallet = super_wallet;
+        self._handler = handler;
+    }
+
+    fn load(dir: &std::path::Path) -> (SuperWallet, ConnectionHandler) {
+        let app_db = rusqlite::Connection::open(dir.join("app.sql")).unwrap();
+        let app_db = Arc::new(Mutex::new(app_db));
+        let trusted: Persisted<TrustedCertificates> =
+            Persisted::new(&mut *app_db.lock().unwrap(), NETWORK).unwrap();
+        let (chain_client, handler) = ChainClient::new(
+            bitcoin::constants::genesis_block(NETWORK).block_hash(),
+            ElectrumConfig {
+                enabled: ElectrumEnabled::None,
+                primary: String::new(),
+                backup: String::new(),
+            },
+            trusted,
+            app_db,
+        );
+        let super_wallet = SuperWallet::load_or_new(dir, NETWORK, chain_client).unwrap();
+        (super_wallet, handler)
+    }
+
+    /// Pay `value` to receive address `index`, held by the wallet as broadcast and unconfirmed.
+    /// Each funding spends its own made-up prevout, so two of them never conflict.
+    pub(crate) fn fund(&self, index: u32, value: u64) -> OutPoint {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([index as u8 + 1; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: self.spk(index),
+            }],
+        };
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .broadcast_success(tx.clone());
+        OutPoint::new(tx.compute_txid(), 0)
+    }
+
+    pub(crate) fn set_frozen(&self, coin: OutPoint, frozen: bool) {
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .set_coin_frozen(self.master_appkey, coin, frozen)
+            .unwrap();
+    }
+
+    /// A signer selection with no devices in it, for reading a PSBT where who signs is beside the
+    /// point.
+    pub(crate) fn no_signers() -> SignerSelection {
+        SignerSelection::new(Signers {
+            threshold: 1,
+            devices: vec![],
+        })
+    }
+
+    /// A PSBT spending `(coin, receive index, value)` as a watch-only wallet of this key builds
+    /// one: the prevout and the key origin that lets the key claim it.
+    pub(crate) fn psbt_spending(&self, coin: OutPoint, index: u32, value: u64) -> Psbt {
+        let path = Self::path(index);
+        let internal_key: XOnlyPublicKey = AppTweak::Bitcoin(path)
+            .derive_xonly_key(&self.master_appkey.to_xpub())
+            .into();
+        let fingerprint = self
+            .master_appkey
+            .derive_appkey(AppTweakKind::Bitcoin)
+            .fingerprint();
+        let derivation: DerivationPath = path
+            .path_segments_from_bitcoin_appkey()
+            .map(|i| ChildNumber::from_normal_idx(i).expect("a wallet path is unhardened"))
+            .collect();
+        let mut psbt = Psbt::from_unsigned_tx(Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: coin,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(value - 1_000),
+                script_pubkey: self.spk(index + 1),
+            }],
+        })
+        .unwrap();
+        psbt.inputs[0] = psbt::Input {
+            witness_utxo: Some(TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: self.spk(index),
+            }),
+            tap_internal_key: Some(internal_key),
+            tap_key_origins: [(internal_key, (vec![], (fingerprint, derivation)))].into(),
+            ..Default::default()
+        };
+        psbt
+    }
+
+    fn path(index: u32) -> BitcoinBip32Path {
+        BitcoinBip32Path::external(NormalIndex::new(index).expect("test index is below 2^31"))
+    }
+
+    fn spk(&self, index: u32) -> bitcoin::ScriptBuf {
+        LocalSpk {
+            master_appkey: self.master_appkey,
+            bip32_path: Self::path(index),
+        }
+        .spk()
+    }
+}

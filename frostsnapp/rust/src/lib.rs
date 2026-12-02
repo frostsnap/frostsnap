@@ -5,6 +5,10 @@ mod device_list;
 mod frb_generated;
 pub mod logger;
 pub mod sink_wrap;
+#[cfg(test)]
+mod test_signer;
+#[cfg(test)]
+mod test_wallet;
 
 pub use bitcoin::Network;
 use frostsnap_coordinator::FirmwareBin;

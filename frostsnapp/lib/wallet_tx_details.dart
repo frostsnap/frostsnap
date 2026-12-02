@@ -57,16 +57,21 @@ sealed class TxNeedsSignatures extends TxSigningParams {
 
 /// Signing a transaction the caller has just built.
 class StartSigning extends TxNeedsSignatures {
+  /// The wallet whose coins it spends, asked at the start whether any has been frozen since.
+  final SuperWallet superWallet;
+
   const StartSigning({
     required super.accessStructureRef,
     required super.devices,
     required super.unsignedTx,
+    required this.superWallet,
   });
 
   @override
   Future<SigningSessionHandle> startSigning() => coord.startSigningTx(
     accessStructureRef: accessStructureRef,
     unsignedTx: unsignedTx,
+    superWallet: superWallet,
     devices: devices,
   );
 }
