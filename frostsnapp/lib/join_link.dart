@@ -69,5 +69,14 @@ JoinLink readJoinLink(String url) {
   return const JoinLink._(LinkKind.unknown);
 }
 
+/// The host or leader of a lobby didn't turn up on the relays in time, so the lobby can't be
+/// found. The join page offers Retry and Leave.
+class LobbyNotFound implements Exception {
+  const LobbyNotFound();
+
+  @override
+  String toString() => "Frostsnap can't find this lobby.";
+}
+
 /// The kind of `frostsnap://…` link [url] is, damaged or not.
 LinkKind classifyJoinLink(String url) => readJoinLink(url).kind;

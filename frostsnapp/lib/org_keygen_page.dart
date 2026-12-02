@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:frostsnap/async_action_button.dart';
 import 'package:frostsnap/choice_card.dart';
+import 'package:frostsnap/join_link.dart';
 import 'package:frostsnap/nostr_chat/channel_setup.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/invite_widgets.dart';
@@ -597,6 +598,7 @@ class OrgKeygenPage extends StatefulWidget {
       identity: identity,
       invite: parseKeygenLink(link: link),
     );
+    if (handle == null) throw const LobbyNotFound();
     if (!context.mounted) {
       handle.close();
       return null;

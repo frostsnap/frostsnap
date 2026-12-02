@@ -236,6 +236,28 @@ pub struct RemoteLobbyHandle {
     state_changed: Arc<Notify>,
 }
 
+async fn await_host(
+    broadcast: &BehaviorBroadcast<LobbySnapshot>,
+    state_changed: &Notify,
+    timeout: std::time::Duration,
+) -> bool {
+    let host_or_cancel = async {
+        loop {
+            let notified = state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if broadcast
+                .latest()
+                .is_some_and(|s| s.state.initiator.is_some() || s.state.cancelled)
+            {
+                return;
+            }
+            notified.await;
+        }
+    };
+    tokio::time::timeout(timeout, host_or_cancel).await.is_ok()
+}
+
 #[frb(ignore)]
 pub(crate) struct LobbyBridge {
     pub broadcast: BehaviorBroadcast<LobbySnapshot>,
@@ -285,6 +307,13 @@ impl RemoteLobbyHandle {
             },
             sink,
         )
+    }
+
+    /// Waits until the host's creation event names the lobby's host, or the lobby is cancelled.
+    /// Returns false when neither happened within `timeout`.
+    #[frb(ignore)]
+    pub(crate) async fn await_host(&self, timeout: std::time::Duration) -> bool {
+        await_host(&self.state_broadcast, &self.state_changed, timeout).await
     }
 
     #[frb(sync)]
@@ -404,5 +433,43 @@ impl RemoteLobbyHandle {
             }
             notified.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_joiner_waits_for_the_host_and_gives_up_without_one() {
+        let (bridge, sink) = RemoteLobbyHandle::build_bridge();
+        let wait = Duration::from_millis(50);
+        assert!(!runtime().block_on(await_host(&bridge.broadcast, &bridge.state_changed, wait)));
+
+        let mut snapshot = LobbySnapshot::default();
+        snapshot.state.initiator = Some(PublicKey([1; 32]));
+        sink.send(LobbyEvent::LobbyChanged(snapshot));
+        assert!(runtime().block_on(await_host(&bridge.broadcast, &bridge.state_changed, wait)));
+    }
+
+    #[test]
+    fn a_cancel_before_the_host_ends_the_wait() {
+        let (bridge, sink) = RemoteLobbyHandle::build_bridge();
+        sink.send(LobbyEvent::Cancelled {
+            reason: CancelReason::HostCancelled,
+        });
+        assert!(runtime().block_on(await_host(
+            &bridge.broadcast,
+            &bridge.state_changed,
+            Duration::from_millis(50)
+        )));
     }
 }

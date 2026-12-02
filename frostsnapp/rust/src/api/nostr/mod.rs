@@ -1194,11 +1194,13 @@ impl NostrClient {
         ))
     }
 
+    /// Joins a keygen lobby and waits for the host's creation event. `None` means the host's
+    /// lobby didn't turn up within [`LOBBY_FIND_TIMEOUT`].
     pub async fn join_remote_lobby(
         &self,
         identity: &NostrIdentity,
         invite: LobbyInvite,
-    ) -> Result<self::remote_keygen::RemoteLobbyHandle> {
+    ) -> Result<Option<self::remote_keygen::RemoteLobbyHandle>> {
         let keys = identity.keys()?;
         let invite_link = invite.keygen_link();
         let lobby_client = LobbyClient::new(invite);
@@ -1206,13 +1208,18 @@ impl NostrClient {
         let handle = lobby_client
             .run(self.client.clone(), identity.clone(), None, sink)
             .await?;
-        Ok(self::remote_keygen::RemoteLobbyHandle::new(
+        let handle = self::remote_keygen::RemoteLobbyHandle::new(
             handle,
             keys,
             invite_link,
             self.client.clone(),
             bridge,
-        ))
+        );
+        if !handle.await_host(LOBBY_FIND_TIMEOUT).await {
+            handle.close();
+            return Ok(None);
+        }
+        Ok(Some(handle))
     }
 
     /// Opens a recovery lobby led by `identity`. Its invite link names the leader.
@@ -1246,7 +1253,9 @@ impl NostrClient {
             )
             .await?;
 
-        let broadcast = await_first_state(&bridge).await?;
+        let broadcast = await_first_state(&bridge, LOBBY_FIND_TIMEOUT)
+            .await?
+            .ok_or_else(|| anyhow!("The new lobby didn't come back from the relays."))?;
         Ok(RemoteRecoveryLobbyHandle::from_bridge(
             inner,
             invite_link,
@@ -1256,11 +1265,13 @@ impl NostrClient {
         ))
     }
 
+    /// Joins a recovery lobby and waits for the leader's creation event. `None` means the
+    /// leader's lobby didn't turn up within [`LOBBY_FIND_TIMEOUT`].
     pub async fn join_remote_recovery_lobby(
         &self,
         identity: &NostrIdentity,
         invite: LobbyInvite,
-    ) -> Result<self::remote_recovery::RemoteRecoveryLobbyHandle> {
+    ) -> Result<Option<self::remote_recovery::RemoteRecoveryLobbyHandle>> {
         use self::remote_recovery::{RecoveryBridge, RemoteRecoveryLobbyHandle};
         use frostsnap_nostr::recovery::RecoveryLobbyClient;
 
@@ -1272,14 +1283,20 @@ impl NostrClient {
             .run(self.client.clone(), identity.clone(), None, sink)
             .await?;
 
-        let broadcast = await_first_state(&bridge).await?;
-        Ok(RemoteRecoveryLobbyHandle::from_bridge(
+        let broadcast = match await_first_state(&bridge, LOBBY_FIND_TIMEOUT).await {
+            Ok(Some(broadcast)) => broadcast,
+            other => {
+                inner.runner_handle().shutdown();
+                return other.map(|_| None);
+            }
+        };
+        Ok(Some(RemoteRecoveryLobbyHandle::from_bridge(
             inner,
             invite_link,
             self.client.clone(),
             broadcast,
             &bridge,
-        ))
+        )))
     }
 }
 
@@ -1431,10 +1448,17 @@ impl ChannelInvite {
     }
 }
 
+/// How long a joiner waits for the host's or leader's creation event before the app says the
+/// lobby can't be found.
+const LOBBY_FIND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Waits for a recovery lobby's first state, which arrives with the leader's creation event.
+/// `None` means nothing arrived within `timeout`.
 async fn await_first_state(
     bridge: &self::remote_recovery::RecoveryBridge,
-) -> Result<BehaviorBroadcast<frostsnap_nostr::recovery::RecoveryLobbySnapshot>> {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    timeout: Duration,
+) -> Result<Option<BehaviorBroadcast<frostsnap_nostr::recovery::RecoveryLobbySnapshot>>> {
+    let first_state = async {
         loop {
             let notified = bridge.ready.notified();
             tokio::pin!(notified);
@@ -1442,7 +1466,7 @@ async fn await_first_state(
 
             if *bridge.cancelled_pre_state.lock().unwrap() {
                 return Err(anyhow!(
-                    "recovery channel malformed — metadata decode failed"
+                    "The recovery lobby's details don't decode, so the lobby was cancelled."
                 ));
             }
             if let Some(bcast) = bridge.broadcast.lock().unwrap().as_ref().cloned() {
@@ -1450,9 +1474,11 @@ async fn await_first_state(
             }
             notified.await;
         }
-    })
-    .await
-    .map_err(|_| anyhow!("ChannelCreation didn't arrive within 30s"))?
+    };
+    match tokio::time::timeout(timeout, first_state).await {
+        Ok(result) => result.map(Some),
+        Err(_) => Ok(None),
+    }
 }
 
 // ============================================================================
@@ -1978,6 +2004,34 @@ mod tests {
             created_at: 1,
         };
         assert!(identity_pubkey(&bad).is_err());
+    }
+
+    /// A recovery joiner whose leader never shows up gets `None` so the app can say the lobby
+    /// wasn't found, and a lobby cancelled before its first state is an error.
+    #[test]
+    fn a_recovery_joiner_hears_when_the_lobby_is_missing_or_cancelled() {
+        use frostsnap_coordinator::Sink;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let wait = Duration::from_millis(50);
+
+        let missing = remote_recovery::RecoveryBridge::new();
+        assert!(matches!(
+            runtime.block_on(await_first_state(&missing, wait)),
+            Ok(None)
+        ));
+
+        let cancelled = remote_recovery::RecoveryBridge::new();
+        cancelled
+            .sink()
+            .send(frostsnap_nostr::recovery::RecoveryLobbyEvent::Cancelled {
+                reason: frostsnap_nostr::recovery::RecoveryCancelReason::MalformedMetadata,
+            });
+        assert!(runtime
+            .block_on(await_first_state(&cancelled, wait))
+            .is_err());
     }
 
     const KEY: SymmetricKey = SymmetricKey([3; 32]);

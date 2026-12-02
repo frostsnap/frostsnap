@@ -350,7 +350,7 @@ Function(AddType) makeOnPressed(BuildContext context) {
   };
 }
 
-enum _JoinState { input, confirm, loading, preview, success, error }
+enum _JoinState { input, confirm, loading, notFound, preview, success, error }
 
 /// The keygen host or the recovery leader that a link names. Joiners only trust this key's
 /// lobby, so the user sees it before joining.
@@ -440,12 +440,17 @@ class JoinLinkPage extends StatefulWidget {
   @visibleForTesting
   final bool Function(ChannelInvite invite)? alreadySaved;
 
+  /// Joins a keygen or recovery lobby. Tests replace it, since the real join reaches relays.
+  @visibleForTesting
+  final Future<KeyId?> Function(LinkKind kind, String link)? joinLobby;
+
   const JoinLinkPage({
     super.key,
     this.initialLink,
     this.remoteEnabled = true,
     this.lookUpChannel,
     this.alreadySaved,
+    this.joinLobby,
   });
 
   @override
@@ -523,9 +528,15 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
           });
         });
       case LinkKind.keygen:
-        await _run('Joining…', () => _finishWith(_joinKeygen(link)));
+        await _run(
+          'Waiting for the host',
+          () => _finishWith(_joinLobby(kind, link)),
+        );
       case LinkKind.recovery:
-        await _run('Joining…', () => _finishWith(_joinRecovery(link)));
+        await _run(
+          'Waiting for the leader',
+          () => _finishWith(_joinLobby(kind, link)),
+        );
       case LinkKind.unknown:
         throw StateError(
           'unreachable because unknown links are filtered above',
@@ -542,6 +553,8 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
     });
     try {
       await work();
+    } on LobbyNotFound {
+      if (mounted) setState(() => _state = _JoinState.notFound);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -549,6 +562,12 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
         _error = displayExceptionMessage(e);
       });
     }
+  }
+
+  Future<KeyId?> _joinLobby(LinkKind kind, String link) {
+    final join = widget.joinLobby;
+    if (join != null) return join(kind, link);
+    return kind == LinkKind.keygen ? _joinKeygen(link) : _joinRecovery(link);
   }
 
   Future<void> _finishWith(Future<KeyId?> joining) async {
@@ -625,6 +644,7 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
       _JoinState.input => _buildInputStep(context),
       _JoinState.confirm => _buildConfirmStep(context),
       _JoinState.loading => _buildLoadingStep(context),
+      _JoinState.notFound => _buildNotFoundStep(context),
       _JoinState.preview => _buildPreviewStep(context, _invite!),
       _JoinState.success => _buildSuccessStep(context),
       _JoinState.error => _buildErrorStep(context),
@@ -842,6 +862,53 @@ class _JoinLinkPageState extends State<JoinLinkPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  /// The host or leader didn't turn up within the wait. Nothing is left running, so Retry
+  /// joins again and Leave closes the page.
+  MultiStepDialogScaffold _buildNotFoundStep(BuildContext context) {
+    final theme = Theme.of(context);
+    final who = classifyJoinLink(_link) == LinkKind.recovery
+        ? 'leader'
+        : 'host';
+    return MultiStepDialogScaffold(
+      stepKey: _JoinState.notFound,
+      title: const Text('Lobby not found'),
+      showClose: true,
+      body: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.search_off_rounded,
+              size: 64,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            const SizedBox(height: 24),
+            Text(
+              "Frostsnap can't find this lobby. Check that the $who is online "
+              'and that you have the whole link.',
+              style: theme.textTheme.bodyLarge,
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+      ),
+      footer: Row(
+        children: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Leave'),
+          ),
+          const Spacer(),
+          FilledButton.icon(
+            onPressed: _submit,
+            icon: const Icon(Icons.refresh),
+            label: const Text('Retry'),
+          ),
+        ],
       ),
     );
   }

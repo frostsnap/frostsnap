@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -229,6 +230,76 @@ void main() {
       expect(find.byType(FilledButton), findsNothing);
       expect(find.text('Close'), findsOneWidget);
       expect(find.textContaining('IP address'), findsNothing);
+    });
+  }
+
+  for (final (link, who) in [
+    (_keygenLink, 'host'),
+    (_recoveryLink, 'leader'),
+  ]) {
+    testWidgets('a lobby join waits for the $who, then offers Retry and Leave', (
+      tester,
+    ) async {
+      final attempts = <Completer<KeyId?>>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: FilledButton(
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => Scaffold(
+                      body: JoinLinkPage(
+                        initialLink: link,
+                        joinLobby: (kind, link) {
+                          final attempt = Completer<KeyId?>();
+                          attempts.add(attempt);
+                          return attempt.future;
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      // The waiting step shows a spinner, so the test pumps frames instead of settling.
+      await tester.tap(find.widgetWithText(FilledButton, 'Join'));
+      await tester.pump();
+      expect(find.text('Waiting for the $who'), findsOneWidget);
+      expect(attempts, hasLength(1));
+
+      attempts.last.completeError(const LobbyNotFound());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('Lobby not found'), findsOneWidget);
+      expect(
+        find.text(
+          "Frostsnap can't find this lobby. Check that the $who is online "
+          'and that you have the whole link.',
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.text('Retry'));
+      await tester.pump();
+      expect(attempts, hasLength(2));
+      expect(find.text('Waiting for the $who'), findsOneWidget);
+
+      attempts.last.completeError(const LobbyNotFound());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('Leave'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(JoinLinkPage), findsNothing);
+      expect(find.text('Open'), findsOneWidget);
     });
   }
 
