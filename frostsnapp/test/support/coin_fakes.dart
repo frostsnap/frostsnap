@@ -39,6 +39,7 @@ Coin fakeCoin(
   int index = 0,
   int? height,
   bool frozen = false,
+  String? label,
 }) => Coin(
   outpoint: FakeOutPoint(key),
   value: value,
@@ -48,4 +49,5 @@ Coin fakeCoin(
   confirmationHeight: height,
   confirmationTime: height == null ? null : 1700000000,
   frozen: frozen,
+  label: label,
 );

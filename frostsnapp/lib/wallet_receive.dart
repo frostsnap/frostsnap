@@ -695,6 +695,7 @@ class _ReceiverPageState extends State<ReceivePage> {
       final txDetails = TxDetailsModel(tx: tx, now: now);
       return TxSentOrReceivedTile(
         txDetails: txDetails,
+        label: txLabel(walletCtx, tx),
         onTap: () => showBottomSheetOrDialog(
           context,
           title: Text('Transaction Details'),

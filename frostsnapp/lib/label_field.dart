@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:frostsnap/snackbar.dart';
+import 'package:frostsnap/theme.dart';
 
 /// The longest label the wallet keeps: BIP-329's suggested 255, counted the way the wallet counts
 /// it, in Unicode code points, so a label the field accepts is one the wallet stores.
@@ -61,14 +63,26 @@ const _scrollPadding = EdgeInsets.fromLTRB(20, 20, 20, 96);
 class LabelField extends StatelessWidget {
   final TextEditingController controller;
   final ValueChanged<String>? onChanged;
+  final bool autofocus;
 
-  const LabelField({super.key, required this.controller, this.onChanged});
+  /// Shown while the field is empty: the label the record inherits, when it has none of its
+  /// own.
+  final String? hint;
+
+  const LabelField({
+    super.key,
+    required this.controller,
+    this.onChanged,
+    this.autofocus = false,
+    this.hint,
+  });
 
   @override
   Widget build(BuildContext context) {
     return TextField(
       controller: controller,
       onChanged: onChanged,
+      autofocus: autofocus,
       // Labels name the people and businesses the user deals with, which a keyboard has no
       // business learning.
       enableIMEPersonalizedLearning: false,
@@ -83,8 +97,105 @@ class LabelField extends StatelessWidget {
       inputFormatters: [_oneLine, _withinLimit],
       decoration: InputDecoration(
         labelText: 'Label',
+        hintText: hint,
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(8.0)),
       ),
+    );
+  }
+}
+
+/// Ask for a new label for the record `title` names, starting from its own label, `current`.
+/// A record with no label of its own shows the label it inherits, `inherited`, as the hint, so
+/// clearing the field leaves the record showing exactly the hint. Saves what the user confirms
+/// through `save`, where an empty label clears the record's own label, and says so when the
+/// wallet refuses the label. Cancelling saves nothing.
+///
+/// A `required` label is replace-only: Save waits for one with something visible in it, so the
+/// record's label can change but never go.
+Future<void> editLabel(
+  BuildContext context, {
+  required String title,
+  String? current,
+  String? inherited,
+  bool required = false,
+  required void Function(String label) save,
+}) async {
+  final label = await showDialog<String>(
+    context: context,
+    builder: (context) => _LabelEditor(
+      title: title,
+      current: current,
+      hint: current == null ? inherited : null,
+      required: required,
+    ),
+  );
+  if (label == null || !context.mounted) return;
+  try {
+    save(label);
+  } catch (e) {
+    showErrorSnackbar(
+      context,
+      'Saving the label failed. ${displayExceptionMessage(e)}',
+    );
+  }
+}
+
+/// How wide the label editor is wherever there is room for it.
+const _editorWidth = 400.0;
+
+class _LabelEditor extends StatefulWidget {
+  final String title;
+  final String? current;
+  final String? hint;
+  final bool required;
+
+  const _LabelEditor({
+    required this.title,
+    this.current,
+    this.hint,
+    required this.required,
+  });
+
+  @override
+  State<_LabelEditor> createState() => _LabelEditorState();
+}
+
+class _LabelEditorState extends State<_LabelEditor> {
+  late final controller = TextEditingController(text: widget.current);
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      // A fixed width, which the dialog narrows on a phone. A dialog sizes to its content, so
+      // without one the editor would widen with every keystroke on a desktop.
+      content: SizedBox(
+        width: _editorWidth,
+        child: LabelField(
+          controller: controller,
+          autofocus: true,
+          hint: widget.hint,
+          onChanged: (_) => setState(() {}),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        TextButton(
+          onPressed: widget.required && !hasVisibleText(controller.text)
+              ? null
+              : () => Navigator.pop(context, controller.text.trim()),
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }

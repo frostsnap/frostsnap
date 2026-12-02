@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/label_field.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
@@ -19,7 +20,10 @@ import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_receive.dart';
+import 'package:frostsnap/wallet_tx_details.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
+
+import 'support/coin_fakes.dart';
 
 const _addr0 = 'bc1pp7w6kxnj7lzgm29pmuhezwl0vjdlcrthqukll5gn9xuqfq5n673smy4m63';
 const _addr1 = 'bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4';
@@ -84,6 +88,13 @@ class _FakeSuperWallet extends _Stub implements SuperWallet {
 
   /// What marking an address shared throws, if anything.
   Object? sharingFails;
+
+  /// What each transaction is called, by txid.
+  final txLabels = <String, String>{};
+
+  @override
+  String? txLabel({required MasterAppkey masterAppkey, required String txid}) =>
+      txLabels[txid];
 
   /// What the wallet throws instead of saving a label, if anything.
   Object? refuses;
@@ -174,6 +185,27 @@ class _FakeCoordinator extends _Stub implements Coordinator {
 
 class _FakeAppCtx extends _Stub implements AppCtx {}
 
+/// A confirmed payment of 10,000 sats to whichever address asks.
+class _FakeReceivedTx extends _Stub implements Transaction {
+  @override
+  String get txid => 'ab' * 32;
+
+  @override
+  int get confirmations => 1;
+
+  @override
+  int? timestamp() => 1700000000;
+
+  @override
+  int? balanceDelta() => 10000;
+
+  @override
+  int? sumInputsSpendingSpk({required ScriptBuf spk}) => 0;
+
+  @override
+  int sumOutputsToSpk({required ScriptBuf spk}) => 10000;
+}
+
 final _masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
 
 /// Everything written to the clipboard in a test.
@@ -185,6 +217,7 @@ Future<_FakeSuperWallet> _openReceive(
   WidgetTester tester, {
   _FakeSuperWallet? superWallet,
   AddressInfo? address,
+  Stream<TxState> txStream = const Stream.empty(),
 }) async {
   final fake = superWallet ?? _FakeSuperWallet();
   final wallet = Wallet(superWallet: fake, masterAppkey: _masterAppkey);
@@ -192,18 +225,21 @@ Future<_FakeSuperWallet> _openReceive(
     FrostsnapContext(
       logStream: const Stream.empty(),
       appCtx: _FakeAppCtx(),
-      child: MaterialApp(
-        home: Scaffold(
-          body: WalletContext(
-            wallet: wallet,
-            txStream: const Stream.empty(),
-            backupStream: const Stream.empty(),
-            signingSessionSignals: const Stream.empty(),
-            child: SingleChildScrollView(
-              child: ReceivePage(
-                wallet: wallet,
-                txStream: const Stream.empty(),
-                address: address,
+      child: SettingsContext(
+        settings: FakeSettings(),
+        child: MaterialApp(
+          home: Scaffold(
+            body: WalletContext(
+              wallet: wallet,
+              txStream: const Stream.empty(),
+              backupStream: const Stream.empty(),
+              signingSessionSignals: const Stream.empty(),
+              child: SingleChildScrollView(
+                child: ReceivePage(
+                  wallet: wallet,
+                  txStream: txStream,
+                  address: address,
+                ),
               ),
             ),
           ),
@@ -734,6 +770,34 @@ void main() {
     expect(
       tester.widget<TextField>(_field).enableIMEPersonalizedLearning,
       isFalse,
+    );
+    await _close(tester);
+  });
+
+  /// The activity under an address shows each payment by its label, the one the address gave
+  /// it.
+  testWidgets('the activity rows show each payment by its label', (
+    tester,
+  ) async {
+    final wallet = _FakeSuperWallet()..txLabels['ab' * 32] = 'Acme payroll';
+    await _openReceive(
+      tester,
+      superWallet: wallet,
+      txStream: Stream.value(
+        TxState(
+          txs: [_FakeReceivedTx()],
+          balance: 0,
+          untrustedPendingBalance: 0,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byType(TxSentOrReceivedTile),
+        matching: find.text('Acme payroll'),
+      ),
+      findsOneWidget,
     );
     await _close(tester);
   });

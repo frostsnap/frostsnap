@@ -66,6 +66,9 @@ class _FakeTx implements Transaction {
   int? balanceDelta() => delta;
 
   @override
+  bool spendsOurs() => delta < 0;
+
+  @override
   int? fee() => 200;
 
   @override
@@ -218,10 +221,6 @@ class _FakeSuperWallet implements SuperWallet {
   final handedOut = <String>[];
 
   @override
-  String? label({required MasterAppkey masterAppkey, required LabelRefFfi r}) =>
-      null;
-
-  @override
   BitcoinNetwork get network => BitcoinNetwork.bitcoin;
 
   @override
@@ -232,6 +231,15 @@ class _FakeSuperWallet implements SuperWallet {
     handedOut.add(address.toString());
     return _FakeAddressInfo();
   }
+
+  /// The details show the transaction's label, and this transaction has none.
+  @override
+  String? label({required MasterAppkey masterAppkey, required LabelRefFfi r}) =>
+      null;
+
+  @override
+  String? txLabel({required MasterAppkey masterAppkey, required String txid}) =>
+      null;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

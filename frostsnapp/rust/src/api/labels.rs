@@ -13,6 +13,7 @@ use frostsnap_coordinator::bitcoin::{
 use frostsnap_core::{MasterAppkey, WireSignTask};
 use std::str::FromStr;
 
+use super::bitcoin::Transaction;
 use super::coordinator::Coordinator;
 use super::signing::UnsignedTx;
 use super::super_wallet::SuperWallet;
@@ -139,6 +140,27 @@ impl SuperWallet {
         }
         let mut inner = self.inner.lock().unwrap();
         inner.set_label(master_appkey, r, &label)?;
+        self.push_tx_state(&mut inner, master_appkey);
+        Ok(())
+    }
+
+    /// Label a transaction from its details, or clear its own label with a blank one. A send's
+    /// label is replace-only, like an address label: signing required one, so one with nothing
+    /// visible in it is refused rather than clearing the label, even while the devices sign. The
+    /// whole transaction is taken because no sync has seen a send being signed, so only the
+    /// transaction itself can say what it spends.
+    #[frb(sync)]
+    pub fn set_tx_label(
+        &self,
+        master_appkey: MasterAppkey,
+        tx: &Transaction,
+        label: String,
+    ) -> Result<()> {
+        if tx.spends_ours() && stored_label(&label)?.is_none() {
+            return Err(anyhow!(NOTHING_VISIBLE));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.set_label(master_appkey, LabelRef::Tx(tx.raw_txid()), &label)?;
         self.push_tx_state(&mut inner, master_appkey);
         Ok(())
     }
@@ -740,6 +762,57 @@ mod test {
         assert_eq!(label(&w, LabelRefFfi::Tx(txid)).as_deref(), Some("Rent"));
     }
 
+    /// A transaction that spends one of the wallet's coins is a send, and keeps its label,
+    /// even when the wallet's balance grows, as in a payjoin, or when a co-signer's input leaves
+    /// the balance unknown.
+    #[test]
+    fn a_psbt_that_spends_our_coin_keeps_its_label_whatever_the_balance() {
+        use bitcoin::hashes::Hash;
+        use bitcoin::{Amount, TxIn, TxOut};
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let mut psbt = w.psbt_spending(coin, 3, 500_000);
+        psbt.unsigned_tx.input.push(TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([23; 32]), 0),
+            ..Default::default()
+        });
+        let foreign = bitcoin::Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .require_network(NETWORK)
+            .unwrap();
+        psbt.inputs.push(bitcoin::psbt::Input {
+            witness_utxo: Some(TxOut {
+                value: Amount::from_sat(500_000),
+                script_pubkey: foreign.script_pubkey(),
+            }),
+            ..Default::default()
+        });
+        psbt.unsigned_tx.output[0].value = Amount::from_sat(999_000);
+        let ours = w.psbt_spending(coin, 4, 500_000).inputs.remove(0);
+        psbt.outputs[0].tap_internal_key = ours.tap_internal_key;
+        psbt.outputs[0].tap_key_origins = ours.tap_key_origins;
+        let unsigned = w
+            .super_wallet
+            .psbt_to_unsigned_tx(&psbt, w.master_appkey, &mut TestWallet::no_signers())
+            .unwrap();
+        let tx = unsigned.details();
+        assert!(
+            tx.balance_delta().unwrap() > 0,
+            "the wallet's balance grows"
+        );
+        w.super_wallet
+            .label_unsigned_tx(w.master_appkey, &unsigned, "Payjoin".into())
+            .unwrap();
+        assert!(w
+            .super_wallet
+            .set_tx_label(w.master_appkey, &tx, String::new())
+            .is_err());
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(tx.txid.clone())).as_deref(),
+            Some("Payjoin")
+        );
+    }
+
     /// A PSBT signed here is a send too, and needs a label before signing starts. Its label goes
     /// on the transaction, and one of nothing visible is refused.
     #[test]
@@ -765,5 +838,32 @@ mod test {
             label(&w, LabelRefFfi::Tx(unsigned.details().txid)).as_deref(),
             Some("Rent")
         );
+    }
+
+    /// The coin list carries what each coin is called, so the Coins page and the coin picker
+    /// show it without asking again per row.
+    #[test]
+    fn the_coin_list_names_each_coin() {
+        let w = TestWallet::new();
+        let labelled = w.fund(0, 100_000);
+        let plain = w.fund(1, 50_000);
+        w.super_wallet
+            .set_label(
+                w.master_appkey,
+                LabelRefFfi::Addr(address_of(&w, labelled)),
+                "Acme payroll".into(),
+            )
+            .unwrap();
+        let coins = w.super_wallet.list_coins(w.master_appkey);
+        let label_of = |coin: OutPoint| {
+            coins
+                .iter()
+                .find(|c| c.outpoint == coin)
+                .unwrap()
+                .label
+                .clone()
+        };
+        assert_eq!(label_of(labelled).as_deref(), Some("Acme payroll"));
+        assert_eq!(label_of(plain), None);
     }
 }

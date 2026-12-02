@@ -471,4 +471,36 @@ mod test {
             .is_err());
         assert_eq!(label(&w, LabelRefFfi::Tx(txid)).as_deref(), Some("Rent"));
     }
+
+    /// A send's label is replace-only, like an address label: signing required one, so a label
+    /// with nothing visible is refused instead of clearing it, even before any sync has seen the
+    /// send. A new label replaces it.
+    #[test]
+    fn a_sends_label_is_replace_only() {
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        w.fund(3, 100_000);
+        let coord = RustAutoOpaque::new(signer.coordinator);
+        let unsigned = w
+            .super_wallet
+            .commit_send(coord, &plan(&w), "Rent".into())
+            .unwrap();
+        let tx = unsigned.details();
+        assert!(w
+            .super_wallet
+            .set_tx_label(w.master_appkey, &tx, " \u{200b} ".into())
+            .is_err());
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(tx.txid.clone())).as_deref(),
+            Some("Rent")
+        );
+
+        w.super_wallet
+            .set_tx_label(w.master_appkey, &tx, "Rent for April".into())
+            .unwrap();
+        assert_eq!(
+            label(&w, LabelRefFfi::Tx(tx.txid.clone())).as_deref(),
+            Some("Rent for April")
+        );
+    }
 }

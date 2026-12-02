@@ -311,6 +311,17 @@ impl Transaction {
         self.sum_outputs(|s| s == spk.as_script())
     }
 
+    /// Whether the transaction spends one of the wallet's coins, which makes it a send of the
+    /// wallet whatever it pays the wallet back, and whatever other inputs it has.
+    #[frb(sync)]
+    pub fn spends_ours(&self) -> bool {
+        self.inner.input.iter().any(|txin| {
+            self.prevouts
+                .get(&txin.previous_output)
+                .is_some_and(|prevout| self.is_mine(&prevout.script_pubkey))
+        })
+    }
+
     /// Computes the net change in our owned balance: owned outputs minus owned inputs.
     ///
     /// Returns `None` if any owned input is missing a previous output.

@@ -29,10 +29,13 @@ pub struct Coin {
     pub confirmation_time: Option<u64>,
     /// Never spent by the wallet on its own, and refused if a send names it.
     pub frozen: bool,
+    /// What the coin is called: its own label, else its address's if received, else its
+    /// transaction's if change.
+    pub label: Option<String>,
 }
 
-impl From<coord_coins::Coin> for Coin {
-    fn from(coin: coord_coins::Coin) -> Self {
+impl Coin {
+    fn new(coin: coord_coins::Coin, label: Option<String>) -> Self {
         Self {
             outpoint: coin.outpoint,
             value: coin.value,
@@ -42,6 +45,7 @@ impl From<coord_coins::Coin> for Coin {
             confirmation_height: coin.confirmation.as_ref().map(|c| c.height),
             confirmation_time: coin.confirmation.as_ref().map(|c| c.time),
             frozen: coin.frozen,
+            label,
         }
     }
 }
@@ -50,12 +54,14 @@ impl SuperWallet {
     /// Every unspent coin of the wallet, frozen or not: unconfirmed first, then newest first.
     #[frb(sync)]
     pub fn list_coins(&self, master_appkey: MasterAppkey) -> Vec<Coin> {
-        self.inner
-            .lock()
-            .unwrap()
+        let mut inner = self.inner.lock().unwrap();
+        inner
             .list_coins(master_appkey)
             .into_iter()
-            .map(Coin::from)
+            .map(|coin| {
+                let label = inner.output_label(master_appkey, coin.outpoint);
+                Coin::new(coin, label)
+            })
             .collect()
     }
 
