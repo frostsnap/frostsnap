@@ -1,0 +1,768 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
+import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart'
+    show ExternalLibraryLoaderConfig;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:frostsnap/recovery/remote_recovery_lobby_page.dart';
+import 'package:frostsnap/src/rust/api.dart';
+import 'package:frostsnap/src/rust/api/bitcoin.dart';
+import 'package:frostsnap/src/rust/api/nostr.dart';
+import 'package:frostsnap/src/rust/api/nostr/remote_keygen.dart'
+    show DeviceKind;
+import 'package:frostsnap/src/rust/api/nostr/remote_recovery.dart';
+import 'package:frostsnap/src/rust/frb_generated.dart';
+import 'package:frostsnap/src/rust/lib.dart';
+
+// Widget test drives `RecoveryLobbyView` directly. The pure-UI
+// widget is kept separate from `RemoteRecoveryPage` precisely so
+// the state → UI mapping can be tested without a live
+// `RemoteRecoveryLobbyHandle` (a RustOpaqueInterface).
+//
+// Loads the real Rust library once so it can construct opaque
+// values like `KeyPurpose` via `keyPurposeBitcoin`. Only
+// NostrProfile.displayName-populated participants are used so
+// `PublicKey.toNpub()` (which would also require the FFI) never
+// gets called by `_ParticipantRow._displayName` — but the FFI is
+// there if that path ever fires.
+//
+// The `shares` list is left empty in every test case: no test
+// asserts against share-list rendering, and `ObservedShare`
+// requires an opaque `ShareImage` we can't cheaply build outside
+// a full recovery flow. Progress derives from
+// `state.currentRecovery` + `state.shares.length` — a length of 0
+// still exercises the "waiting for shares" branch cleanly.
+
+PublicKey _pk(int seed) {
+  final bytes = Uint8List(32);
+  for (var i = 0; i < 32; i++) {
+    bytes[i] = seed;
+  }
+  return PublicKey(field0: U8Array32(bytes));
+}
+
+EventId _eid(int seed) {
+  final bytes = Uint8List(32);
+  for (var i = 0; i < 32; i++) {
+    bytes[i] = seed;
+  }
+  return EventId(field0: U8Array32(bytes));
+}
+
+AccessStructureRef _asref() => AccessStructureRef(
+  keyId: KeyId(field0: U8Array32(Uint8List(32))),
+  accessStructureId: AccessStructureId(field0: U8Array32(Uint8List(32))),
+);
+
+late final KeyPurpose _bitcoinRegtest;
+
+RecoveryChannelMetadata _meta() => RecoveryChannelMetadata(
+  keyName: 'Test wallet',
+  purpose: _bitcoinRegtest,
+  thresholdHint: 2,
+);
+
+NostrProfile _profile(String displayName) =>
+    NostrProfile(displayName: displayName);
+
+RecoveryParticipantInfo _participant({
+  required int seed,
+  List<EventId> posted = const [],
+  bool left = false,
+}) => RecoveryParticipantInfo(
+  pubkey: _pk(seed),
+  joinedAtSecs: seed,
+  postedShares: posted,
+  left: left,
+);
+
+GroupMember _member(int seed, String name) =>
+    GroupMember(pubkey: _pk(seed), profile: _profile(name));
+
+RecoveryLobbySnapshot _snap(
+  RecoveryLobbyState state, {
+  List<GroupMember> members = const [],
+}) => RecoveryLobbySnapshot(state: state, members: members);
+
+class _FakeShareImage implements ShareImage {
+  @override
+  void dispose() {}
+
+  @override
+  bool get isDisposed => false;
+}
+
+ObservedShare _observedShare({
+  required int eid,
+  required int author,
+  required String deviceName,
+}) => ObservedShare(
+  eventId: _eid(eid),
+  author: _pk(author),
+  post: SharePost(
+    deviceId: DeviceId(field0: U8Array33(Uint8List(33))),
+    deviceName: deviceName,
+    deviceKind: DeviceKind.frostsnap,
+    shareImage: _FakeShareImage(),
+    needsConsolidation: true,
+  ),
+);
+
+// Scaffold stands in for the Material surface MaybeFullscreenDialog
+// provides in production (Chip/ListTile require a Material ancestor).
+Widget _wrap(Widget child) => MaterialApp(home: Scaffold(body: child));
+
+/// Matches both `FilledButton` and `FilledButton.icon` (`_FilledButtonWithIcon`).
+Finder _filledButtonWithText(String text) => find.ancestor(
+  of: find.text(text),
+  matching: find.bySubtype<FilledButton>(),
+);
+
+void main() {
+  setUpAll(() async {
+    final repoRoot = Directory.current.parent.path;
+    final release = Directory('$repoRoot/target/release').existsSync();
+    await RustLib.init(
+      externalLibrary: await loadExternalLibrary(
+        ExternalLibraryLoaderConfig(
+          stem: 'rust_lib_frostsnapp',
+          ioDirectory: '$repoRoot/target/${release ? 'release' : 'debug'}/',
+          webPrefix: null,
+        ),
+      ),
+    );
+    _bitcoinRegtest = keyPurposeBitcoin(network: BitcoinNetwork.regtest);
+  });
+
+  final me = _pk(0x11);
+  final peer1 = _pk(0x22);
+  final peer2 = _pk(0x33);
+
+  testWidgets('empty state shows loading indicator', (tester) async {
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: null,
+          isLeader: true,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+  });
+
+  testWidgets('leader who posted sees disabled Waiting-for-key-shares', (
+    tester,
+  ) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {
+        me: _participant(seed: 0x11, posted: [_eid(1)]),
+      },
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: true,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    final button = tester.widget<FilledButton>(
+      _filledButtonWithText('Waiting for key shares'),
+    );
+    expect(button.onPressed, isNull);
+    expect(find.text('Recover'), findsNothing);
+  });
+
+  testWidgets('leader Recover enables when currentRecovery is present', (
+    tester,
+  ) async {
+    var pressed = 0;
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {
+        me: _participant(seed: 0x11, posted: [_eid(1)]),
+        peer1: _participant(seed: 0x22, posted: [_eid(2)]),
+        peer2: _participant(seed: 0x33, posted: [_eid(3)]),
+      },
+      shares: const [],
+      currentRecovery: RecoveredKey(
+        accessStructureRef: _asref(),
+        winningShareRefs: [_eid(1), _eid(2), _eid(3)],
+      ),
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: true,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {
+            pressed += 1;
+          },
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    final button = tester.widget<FilledButton>(
+      _filledButtonWithText('Recover'),
+    );
+    expect(button.onPressed, isNotNull);
+    await tester.tap(_filledButtonWithText('Recover'));
+    await tester.pump();
+    expect(pressed, 1);
+  });
+
+  testWidgets(
+    'leader Recover disabled when verification failed even if recovery available',
+    (tester) async {
+      final state = RecoveryLobbyState(
+        metadata: _meta(),
+        leader: _pk(0x11),
+        participants: {
+          me: _participant(seed: 0x11, posted: [_eid(1)]),
+        },
+        shares: const [],
+        currentRecovery: RecoveredKey(
+          accessStructureRef: _asref(),
+          winningShareRefs: [_eid(1)],
+        ),
+        finished: null,
+        cancelled: false,
+        tooManyShares: false,
+      );
+      await tester.pumpWidget(
+        _wrap(
+          RecoveryLobbyView(
+            snapshot: _snap(state),
+            isLeader: true,
+            myPubkey: me,
+            inviteLink: 'frostsnap://recovery/deadbeef',
+            finishing: false,
+            persisting: false,
+            error: null,
+            recoveredRef: null,
+            verificationFailed: true,
+            onFinish: () async {},
+            onCancel: () async {},
+            onLeave: () async {},
+          ),
+        ),
+      );
+      final button = tester.widget<FilledButton>(
+        _filledButtonWithText('Waiting for key shares'),
+      );
+      expect(button.onPressed, isNull);
+      expect(find.text('Recover'), findsNothing);
+    },
+  );
+
+  testWidgets('finished + persisting shows saving banner', (tester) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {me: _participant(seed: 0x11)},
+      shares: const [],
+      currentRecovery: null,
+      finished: FinishedRecovery(
+        accessStructureRef: _asref(),
+        shareRefs: [_eid(1)],
+      ),
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: true,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: true,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    // Terminal state: the phase-aware primary disappears — the
+    // banner carries the story and Close is the only exit.
+    expect(find.text('Recover'), findsNothing);
+    expect(find.text('Load key share'), findsNothing);
+    expect(find.textContaining('Saving wallet'), findsOneWidget);
+  });
+
+  testWidgets('recovered state shows Recovered banner', (tester) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {me: _participant(seed: 0x11)},
+      shares: const [],
+      currentRecovery: null,
+      finished: FinishedRecovery(
+        accessStructureRef: _asref(),
+        shareRefs: [_eid(1)],
+      ),
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: _asref(),
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    expect(find.textContaining('Recovered'), findsOneWidget);
+  });
+
+  testWidgets('cancelled state shows cancellation notice', (tester) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {me: _participant(seed: 0x11)},
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: true,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    expect(find.textContaining('cancelled by leader'), findsOneWidget);
+    // Nothing left to announce on a cancelled lobby — plain Close,
+    // no Leave.
+    expect(find.text('Close'), findsOneWidget);
+    expect(find.text('Leave lobby'), findsNothing);
+  });
+
+  testWidgets('joiner Leave lobby publishes leave via onLeave', (tester) async {
+    var leaves = 0;
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {me: _participant(seed: 0x11)},
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {
+            leaves += 1;
+          },
+        ),
+      ),
+    );
+    // Joiners must announce their exit, not silently close.
+    expect(find.text('Close'), findsNothing);
+    await tester.tap(find.text('Leave lobby'));
+    await tester.pump();
+    expect(leaves, 1);
+  });
+
+  testWidgets('leader footer offers Cancel lobby, not Leave', (tester) async {
+    var cancels = 0;
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {me: _participant(seed: 0x11)},
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: true,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {
+            cancels += 1;
+          },
+          onLeave: () async {},
+        ),
+      ),
+    );
+    expect(find.text('Leave lobby'), findsNothing);
+    await tester.tap(find.text('Cancel lobby'));
+    await tester.pump();
+    expect(cancels, 1);
+  });
+
+  testWidgets('posted key shares list their device names', (tester) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {
+        me: _participant(seed: 0x11, posted: [_eid(1), _eid(2)]),
+      },
+      shares: [
+        _observedShare(eid: 1, author: 0x11, deviceName: 'kitchen frostsnap'),
+        _observedShare(eid: 2, author: 0x11, deviceName: 'office frostsnap'),
+      ],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: true,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    // Key shares live behind the card's chevron (keygen style) —
+    // tapping the row expands the list. (AnimatedCrossFade keeps the
+    // hidden child in the tree, so we assert presence post-expand
+    // rather than absence pre-expand.)
+    await tester.tap(find.text('You'));
+    await tester.pumpAndSettle();
+    expect(find.text('kitchen frostsnap'), findsOneWidget);
+    expect(find.text('office frostsnap'), findsOneWidget);
+    expect(find.byType(Chip), findsNothing);
+  });
+
+  testWidgets(
+    'peer without profile falls back to short pubkey, not full npub',
+    (tester) async {
+      final state = RecoveryLobbyState(
+        metadata: _meta(),
+        leader: _pk(0x11),
+        participants: {peer1: _participant(seed: 0x22)},
+        shares: const [],
+        currentRecovery: null,
+        finished: null,
+        cancelled: false,
+        tooManyShares: false,
+      );
+      await tester.pumpWidget(
+        _wrap(
+          RecoveryLobbyView(
+            snapshot: _snap(state),
+            isLeader: false,
+            myPubkey: me,
+            inviteLink: 'frostsnap://recovery/deadbeef',
+            finishing: false,
+            persisting: false,
+            error: null,
+            recoveredRef: null,
+            verificationFailed: false,
+            onFinish: () async {},
+            onCancel: () async {},
+            onLeave: () async {},
+          ),
+        ),
+      );
+      // 0x22 repeated = '222222…'; the row shows a short plain-language label
+      // instead of an unreadable full npub string.
+      expect(find.text('Participant 222222'), findsOneWidget);
+      expect(find.textContaining('npub1'), findsNothing);
+    },
+  );
+
+  testWidgets('unposted participant gets Load key share primary', (
+    tester,
+  ) async {
+    var loads = 0;
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x22),
+      participants: {me: _participant(seed: 0x11)},
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+          onLoadShare: () async {
+            loads += 1;
+          },
+        ),
+      ),
+    );
+    await tester.tap(_filledButtonWithText('Load key share'));
+    await tester.pump();
+    expect(loads, 1);
+  });
+
+  testWidgets('posted joiner waits; own card offers + for another share', (
+    tester,
+  ) async {
+    var loads = 0;
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x22),
+      participants: {
+        me: _participant(seed: 0x11, posted: [_eid(1)]),
+      },
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+          onLoadShare: () async {
+            loads += 1;
+          },
+        ),
+      ),
+    );
+    // Footer flips to a disabled wait once you've contributed…
+    final waiting = tester.widget<FilledButton>(
+      find.widgetWithText(FilledButton, 'Waiting for recovery'),
+    );
+    expect(waiting.onPressed, isNull);
+    // …and posting ANOTHER share moves onto your own card (keygen's
+    // edit-pencil placement).
+    await tester.tap(find.byTooltip('Load another key share'));
+    await tester.pump();
+    expect(loads, 1);
+  });
+
+  testWidgets('leader row wears the Leader badge', (tester) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x22),
+      participants: {
+        me: _participant(seed: 0x11),
+        peer1: _participant(seed: 0x22),
+      },
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    expect(find.byTooltip('Leader'), findsOneWidget);
+  });
+
+  testWidgets('names resolve from the snapshot member block', (tester) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {
+        me: _participant(seed: 0x11),
+        peer1: _participant(seed: 0x22),
+      },
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(
+            state,
+            members: [_member(0x11, 'floyd2'), _member(0x22, 'floyd')],
+          ),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    // Names come from the runner-owned member block on the snapshot —
+    // the walkthrough bug (joiners seeing pubkeys) is structurally
+    // impossible now that the lobby fold never carries profiles.
+    expect(find.text('floyd2 (You)'), findsOneWidget);
+    expect(find.text('floyd'), findsOneWidget);
+  });
+
+  testWidgets('self shows You even without any profile', (tester) async {
+    final state = RecoveryLobbyState(
+      metadata: _meta(),
+      leader: _pk(0x11),
+      participants: {me: _participant(seed: 0x11)},
+      shares: const [],
+      currentRecovery: null,
+      finished: null,
+      cancelled: false,
+      tooManyShares: false,
+    );
+    await tester.pumpWidget(
+      _wrap(
+        RecoveryLobbyView(
+          snapshot: _snap(state),
+          isLeader: false,
+          myPubkey: me,
+          inviteLink: 'frostsnap://recovery/deadbeef',
+          finishing: false,
+          persisting: false,
+          error: null,
+          recoveredRef: null,
+          verificationFailed: false,
+          onFinish: () async {},
+          onCancel: () async {},
+          onLeave: () async {},
+        ),
+      ),
+    );
+    // No NostrContext in the test tree, so the identity-name path is
+    // unavailable — but self must never render as a pubkey.
+    expect(find.text('You'), findsOneWidget);
+  });
+}
