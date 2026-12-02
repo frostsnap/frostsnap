@@ -11,6 +11,11 @@ import 'package:frostsnap/wallet.dart';
 /// its own identity, so two copies of the same coin are only equal by this.
 String coinKey(Coin coin) => coin.outpoint.toString();
 
+/// What freezing does and where it is kept, said wherever coins can be frozen.
+const frozenCoinsNote =
+    'Frozen coins are never spent automatically. Freezing is saved only in '
+    'this app and is not part of your backup.';
+
 /// Enough of each end of an address to tell coins apart at a glance.
 String shortAddress(String address) {
   const keep = 8;
@@ -215,8 +220,7 @@ class _CoinsSummary extends StatelessWidget {
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
           child: Text(
-            'Frozen coins are never spent automatically. Freezing is saved '
-            'only in this app and is not part of your backup.',
+            frozenCoinsNote,
             style: theme.textTheme.bodySmall?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
             ),
