@@ -188,6 +188,15 @@ impl CoordSuperWallet {
         .collect()
     }
 
+    /// Whether this wallet already tracks `master_appkey`. Unlike the reads that start tracking a
+    /// key the first time they see it, this one only looks.
+    pub fn tracks_key(&self, master_appkey: MasterAppkey) -> bool {
+        self.tx_graph
+            .index
+            .get_descriptor((master_appkey, BitcoinAccountKeychain::external()))
+            .is_some()
+    }
+
     pub(super) fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
         if self
             .tx_graph

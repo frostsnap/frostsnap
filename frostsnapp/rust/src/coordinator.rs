@@ -59,6 +59,10 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
+/// A super wallet's lock goes after `coordinator` and before `db`, as in `unbroadcasted_txs` and
+/// the frozen-coin check [`Coordinator::start_signing_tx`] runs.
+///
+/// [`Coordinator::start_signing_tx`]: api::coordinator::Coordinator::start_signing_tx
 pub struct FfiCoordinator {
     usb_manager: Mutex<Option<UsbSerialManager>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
