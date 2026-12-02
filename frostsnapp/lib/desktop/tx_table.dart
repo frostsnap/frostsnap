@@ -323,6 +323,7 @@ class _TxTableState extends State<TxTable> with ClosesRowMenu {
 const _rowHeight = 40.0;
 const _cellPadding = EdgeInsets.symmetric(horizontal: 12);
 // Each fits its longest label in full at the default text size.
+// desktop_window_test.dart checks this at the minimum window size.
 const _dateWidth = 150.0;
 const _typeWidth = 110.0;
 const _statusWidth = 160.0;

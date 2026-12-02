@@ -240,7 +240,7 @@ class WalletHome extends StatelessWidget {
     );
 
     final settingsCtx = SettingsContext.of(context)!;
-    return ListenableBuilder(
+    final page = ListenableBuilder(
       listenable: walletListController,
       // Phones bind no commands, so they need not look the wallet up.
       builder: (context, frame) => !isDesktopLayout()
@@ -272,6 +272,7 @@ class WalletHome extends StatelessWidget {
         ),
       ),
     );
+    return DesktopMinWindow(child: page);
   }
 }
 

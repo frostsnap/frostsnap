@@ -266,7 +266,8 @@ Future<T?> showFullscreenActionDialog<T>(
       // Black like the device's own screen, which this prompt points to.
       color: Colors.black,
       margin: EdgeInsets.zero,
-      child: Padding(
+      // Scrolls when a short window leaves too little room for all of it.
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(20.0),
         child: Column(
           mainAxisSize: MainAxisSize.min,

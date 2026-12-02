@@ -26,10 +26,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
 
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
+  // Keep in step with desktopDefaultWindowSize and desktopMinWindowSize in
+  // lib/desktop/desktop_layout.dart: below the minimum, parts of the desktop
+  // layout would be cut off.
+  Win32Window::Size size(1280, 800);
   if (!window.Create(L"Frostsnap", origin, size)) {
     return EXIT_FAILURE;
   }
+  window.SetMinimumSize(Win32Window::Size(1030, 500));
   window.SetQuitOnClose(true);
 
   ::MSG msg;
