@@ -45,7 +45,12 @@ DeviceListUpdate update(
   List<DeviceListChange> changes = const [],
 ]) => DeviceListUpdate(
   changes: changes,
-  state: DeviceListState(devices: devices, unlisted: const [], stateId: 0),
+  state: DeviceListState(
+    devices: devices,
+    unlisted: const [],
+    busyPorts: const [],
+    stateId: 0,
+  ),
 );
 
 DeviceListChange change(

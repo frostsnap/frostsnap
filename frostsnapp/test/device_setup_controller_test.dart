@@ -94,7 +94,12 @@ class Harness {
   }
 
   DeviceListState _state() =>
-      DeviceListState(devices: _devices, unlisted: const [], stateId: 0);
+      DeviceListState(
+        devices: _devices,
+        unlisted: const [],
+        busyPorts: const [],
+        stateId: 0,
+      );
 }
 
 void main() {

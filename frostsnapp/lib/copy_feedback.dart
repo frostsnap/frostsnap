@@ -76,9 +76,14 @@ Rect? _resolveAnchor(Offset? tapPosition, GlobalKey? anchorKey) {
 void _showCopiedChip(Rect? anchorRect) {
   final overlay = rootNavKey.currentState?.overlay;
   if (overlay == null) return;
+  // Anchors are global, but a banner above the navigator can push the overlay down.
+  final overlayBox = overlay.context.findRenderObject();
+  final localAnchor = anchorRect != null && overlayBox is RenderBox
+      ? anchorRect.shift(overlayBox.globalToLocal(Offset.zero))
+      : anchorRect;
   _announceCopied();
   late OverlayEntry entry;
-  entry = OverlayEntry(builder: (_) => _CopiedChip(anchorRect: anchorRect));
+  entry = OverlayEntry(builder: (_) => _CopiedChip(anchorRect: localAnchor));
   overlay.insert(entry);
   Timer(_chipTotalDuration, () {
     if (entry.mounted) entry.remove();
@@ -336,7 +341,14 @@ class _CopiedChipState extends State<_CopiedChip>
     final theme = Theme.of(context);
     final mq = MediaQuery.of(context);
     final fg = theme.colorScheme.onInverseSurface;
-    final screen = mq.size;
+    // The chip lives in the navigator's overlay, which a banner above the navigator can push
+    // down. Use the overlay's own geometry instead of the full screen's, so the chip and its
+    // safe area stay inside it.
+    final overlayBox = Overlay.of(context).context.findRenderObject();
+    final overlaySize = overlayBox is RenderBox ? overlayBox.size : mq.size;
+    final overlayTop = overlayBox is RenderBox
+        ? overlayBox.localToGlobal(Offset.zero).dy
+        : 0.0;
 
     final chip = ExcludeSemantics(
       child: Material(
@@ -372,10 +384,10 @@ class _CopiedChipState extends State<_CopiedChip>
         return CustomSingleChildLayout(
           delegate: _ChipLayoutDelegate(
             anchorRect: widget.anchorRect,
-            safeTop: mq.viewPadding.top + 4,
+            safeTop: math.max(0.0, mq.viewPadding.top - overlayTop) + 4,
             safeLeft: mq.viewPadding.left + 12,
-            safeRight: screen.width - mq.viewPadding.right - 12,
-            safeBottom: screen.height - mq.viewPadding.bottom - 80,
+            safeRight: overlaySize.width - mq.viewPadding.right - 12,
+            safeBottom: overlaySize.height - mq.viewPadding.bottom - 80,
             gap: 10,
             fadeOffsetY: v.translateY,
           ),

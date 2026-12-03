@@ -57,7 +57,12 @@ class _FakeCoordinator implements Coordinator {
   Stream<DeviceListUpdate> subDeviceEvents() => Stream.value(
     const DeviceListUpdate(
       changes: [],
-      state: DeviceListState(devices: [], unlisted: [], stateId: 0),
+      state: DeviceListState(
+        devices: [],
+        unlisted: [],
+        busyPorts: [],
+        stateId: 0,
+      ),
     ),
   );
 
