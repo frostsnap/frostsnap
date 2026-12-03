@@ -19,7 +19,7 @@ use frostsnap_coordinator::{
             CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage,
         },
         nonce_stream::NonceStreamSegment,
-        schnorr_fun::frost::Fingerprint,
+        schnorr_fun::{binonce::NonceKeyPair, frost::Fingerprint},
         AccessStructureRef, DeviceId, SignSessionId, SymmetricKey, WireSignTask,
     },
     nonce_replenish::{NonceReplenishProtocol, NonceReplenishState, Standing},
@@ -519,15 +519,23 @@ fn connecting_a_ready_device_tops_up_its_streams() {
     assert!(rig.ready_to_sign(device, NONCE_BATCH_SIZE));
 }
 
+/// A full device makes no nonces when it's plugged back in. It's only asked about the stream it
+/// would sign with, once, so signing doesn't have to wait for the answer.
 #[test]
-fn a_full_device_gets_no_top_up() {
+fn a_full_device_is_only_asked_about_its_stream() {
     let (mut rig, device) = wallet_of_one();
     rig.register(device, true);
     rig.settle();
 
     rig.unplug(device);
     rig.plug(device, true);
+    assert!(!rig.ready_to_sign(device, 1));
+    assert_eq!(rig.poll(), [device]);
+    rig.deliver();
+    assert!(rig.jobs.is_empty(), "it made no nonces");
     assert!(rig.poll().is_empty());
+    assert_eq!(rig.streams(device), FULL);
+    assert!(rig.ready_to_sign(device, 1));
 }
 
 #[test]
@@ -1102,6 +1110,90 @@ fn a_device_with_enough_needs_no_plugging_in() {
     let (state, requests) = rig.prepare_to_the_end(&[device], 1);
     assert!(state.is_finished());
     assert_eq!(requests, 0);
+}
+
+/// The app is behind a device on a stream the device has signed with since the app's last backup,
+/// once the app is restored from that backup. So a device plugged in when signing starts is asked
+/// about the stream signing will use, even a full one, once each time it's plugged in. A device
+/// level with the app answers without making nonces.
+#[test]
+fn preparing_asks_a_plugged_in_device_about_a_full_stream_once() {
+    let (mut rig, device) = wallet_of_one();
+    rig.register(device, true);
+    rig.settle();
+    assert!(rig.ready_to_sign(device, 1), "it answered for every stream");
+
+    rig.unplug(device);
+    // Out of date, so nothing is asked in the background.
+    rig.plug(device, false);
+    assert!(rig.poll().is_empty());
+    assert!(!rig.ready_to_sign(device, 1));
+
+    let states = rig.prepare(&[device], 1);
+    assert_eq!(rig.poll(), [device]);
+    rig.deliver();
+    assert!(rig.jobs.is_empty(), "it made no nonces");
+    assert!(rig.poll().is_empty());
+    assert!(states.last().is_finished());
+    assert_eq!(rig.streams(device), FULL);
+    assert!(rig.ready_to_sign(device, 1));
+    rig.sign(device);
+    assert!(rig.ready_to_sign(device, 1));
+
+    let (state, requests) = rig.prepare_to_the_end(&[device], 1);
+    assert!(state.is_finished());
+    assert_eq!(requests, 0, "asked once while it stays plugged in");
+}
+
+/// An answer the coordinator would refuse, here one that runs past the last index, isn't taken as
+/// the device's word on the stream, so preparing keeps waiting for a real one.
+#[test]
+fn a_refused_answer_to_the_check_counts_for_nothing() {
+    let (mut rig, device) = wallet_of_one();
+    rig.register(device, true);
+    rig.settle();
+    rig.unplug(device);
+    rig.plug(device, true);
+
+    let states = rig.prepare(&[device], 1);
+    assert_eq!(rig.poll(), [device]);
+    // The request is lost on the way, and a bad answer comes back instead.
+    rig.wire.clear();
+    let stream_id = *rig
+        .coordinator
+        .nonces_available(device)
+        .keys()
+        .next()
+        .unwrap();
+    let nonce = NonceKeyPair::random(&mut rig.rng).public();
+    let bad = DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse {
+        segments: vec![NonceStreamSegment {
+            stream_id,
+            nonces: [nonce].into(),
+            index: u32::MAX,
+        }],
+    });
+    rig.arrive(device, (PORT.to_string(), bad));
+
+    assert!(!rig.ready_to_sign(device, 1));
+    assert!(rig.poll().is_empty(), "still waiting for its answer");
+    assert!(!states.last().is_finished());
+}
+
+/// A preparation that's stopped asks nothing more, not even about a full stream.
+#[test]
+fn a_stopped_preparation_asks_nothing() {
+    let (mut rig, device) = wallet_of_one();
+    rig.register(device, true);
+    rig.settle();
+    rig.unplug(device);
+    rig.plug(device, true);
+
+    let protocol = NonceReplenishProtocol::new([device].into(), 1, ());
+    let stop = protocol.stopper();
+    rig.push(protocol);
+    stop.stop();
+    assert!(rig.poll().is_empty());
 }
 
 /// When unfinished signing sessions hold every stream, preparing says that, not that the device

@@ -49,7 +49,10 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// Devices are topped up unasked only once the app is idle (see [`IDLE_GRACE`]). Devices a
 /// signing session is waiting on ([`NonceReplenishProtocol`]) are topped up until they have
-/// enough to sign.
+/// enough to sign. Before a device plugged in then signs, it's asked about the stream signing
+/// will use, even a full one, unless it has answered for that stream since it was plugged in
+/// (see [`NonceTopups::ready_to_sign`]). Once the app is idle, a device that's topped up unasked
+/// is asked about that stream in the background too.
 #[derive(Debug, Default)]
 pub struct NonceTopups {
     connected: BTreeMap<DeviceId, Connection>,
@@ -71,6 +74,10 @@ struct Connection {
     /// Cleared when it answers without opening a stream it was asked to, so it isn't asked for
     /// another.
     opens_streams: bool,
+    /// Streams it has answered for since it was plugged in. On any other the app can be behind
+    /// it, when the app was restored from an older backup. Its answer starts at its first unused
+    /// nonce, and the app drops the nonces in front of it.
+    checked: BTreeSet<NonceStreamId>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -104,6 +111,7 @@ impl NonceTopups {
             request: Request::None,
             declined: BTreeMap::new(),
             opens_streams: true,
+            checked: BTreeSet::new(),
         };
         self.connected.insert(id, connection);
     }
@@ -138,12 +146,17 @@ impl NonceTopups {
         // A device opens a stream it's asked to open with a batch, so an empty answer can't be
         // its reply.
         let opened = !(opens && segments.is_empty());
-        // A segment with no nonces makes the coordinator's merge panic, and no device sends one.
-        let whole = segments.iter().all(|s| !s.nonces.is_empty());
+        // A segment with no nonces, or one that runs past the last index, can't be merged, and no
+        // device sends one. Turning it away here keeps a stream from counting as asked about when
+        // the coordinator refuses the answer.
+        let whole = segments
+            .iter()
+            .all(|s| !s.nonces.is_empty() && s.index_after_last().is_some());
         if port != connection.port || !for_the_stream || !opened || !whole {
             return false;
         }
         connection.request = Request::Answered(stream);
+        connection.checked.insert(stream.stream_id);
         true
     }
 
@@ -154,9 +167,17 @@ impl NonceTopups {
             .is_some_and(|connection| matches!(connection.request, Request::Waiting { .. }))
     }
 
-    /// Whether the device can sign something that takes `nonces` without topping up first.
+    /// Whether the device can sign something that takes `nonces` without topping up first. A
+    /// device that's plugged in must also have answered for the stream signing would use since
+    /// it was plugged in. One that isn't plugged in can't be asked.
     pub fn ready_to_sign(&self, coordinator: &FrostCoordinator, id: DeviceId, nonces: u32) -> bool {
-        !self.is_busy(id) && best_stream(coordinator, id) >= nonces
+        let Some(stream) = signing_stream(coordinator, id, nonces) else {
+            return false;
+        };
+        self.connected.get(&id).is_none_or(|connection| {
+            !matches!(connection.request, Request::Waiting { .. })
+                && connection.checked.contains(&stream)
+        })
     }
 
     /// The requests to send now.
@@ -277,6 +298,23 @@ impl Connection {
             }
             return None;
         }
+        // Preparing asks about the stream its signature would use. Once the app is idle, the
+        // device is asked about the stream a one-input signature would use, so signing seldom
+        // has to wait for the answer.
+        let needed = match preparing.as_deref() {
+            Some(preparing) if preparing.waits_on(id) => Some(preparing.nonces_needed()),
+            _ => unprompted.then_some(1),
+        };
+        if let Some(stream) =
+            needed.and_then(|needed| self.unchecked_signing_stream(coordinator, id, needed, rng))
+        {
+            self.request = Request::Waiting {
+                stream,
+                opens: false,
+                since: now,
+            };
+            return Some(stream);
+        }
         let next = self.next_stream(coordinator, id, rng);
         let standing = Standing {
             best: best_stream(coordinator, id),
@@ -291,6 +329,23 @@ impl Connection {
             since: now,
         };
         Some(stream)
+    }
+
+    /// The stream a signing session that takes `nonces` would use, when the device hasn't
+    /// answered for it since it was plugged in. Asking about the stream costs little: a device
+    /// level with the app on a full stream answers with no nonces.
+    fn unchecked_signing_stream(
+        &self,
+        coordinator: &FrostCoordinator,
+        id: DeviceId,
+        nonces: u32,
+        rng: &mut impl rand_core::RngCore,
+    ) -> Option<CoordNonceStreamState> {
+        let stream_id = signing_stream(coordinator, id, nonces)
+            .filter(|stream_id| !self.checked.contains(stream_id))?;
+        existing_streams(coordinator, id, rng)
+            .into_iter()
+            .find(|stream| stream.stream_id == stream_id)
     }
 
     /// Whether unfinished signing sessions hold every stream it has, and it can't open another.
@@ -372,6 +427,20 @@ pub fn best_stream(coordinator: &FrostCoordinator, id: DeviceId) -> u32 {
         .copied()
         .max()
         .unwrap_or(0)
+}
+
+/// The stream a new signing session that takes `nonces` would use on the device: the first one by
+/// id with enough that no open session holds, as `start_sign` picks it.
+fn signing_stream(
+    coordinator: &FrostCoordinator,
+    id: DeviceId,
+    nonces: u32,
+) -> Option<NonceStreamId> {
+    coordinator
+        .nonces_available(id)
+        .into_iter()
+        .find(|&(_, available)| available >= nonces)
+        .map(|(stream_id, _)| stream_id)
 }
 
 /// The device's streams that an open signing session has asked it to sign with, and it hasn't

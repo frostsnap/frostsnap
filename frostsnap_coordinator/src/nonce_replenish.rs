@@ -117,6 +117,16 @@ impl NonceReplenishProtocol {
             .map(|(&id, _)| id)
     }
 
+    /// How many nonces on one stream each device needs to sign
+    pub fn nonces_needed(&self) -> u32 {
+        self.nonces_needed
+    }
+
+    /// Whether it still waits on `id`, and hasn't been stopped or cancelled
+    pub fn waits_on(&self, id: DeviceId) -> bool {
+        !self.aborted() && self.devices.get(&id) == Some(&Status::Waiting)
+    }
+
     /// The devices it is still waiting on
     pub fn waiting(&self) -> Vec<DeviceId> {
         self.with_status(Status::Waiting).collect()

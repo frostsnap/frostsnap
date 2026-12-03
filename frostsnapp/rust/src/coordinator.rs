@@ -1964,12 +1964,27 @@ mod test {
             .is_some());
         assert_eq!(states.last().unnamed, [device]);
 
+        // The worker tells the top-ups about a named device it registers.
         let (ffi, _wallet, device) = ffi_with_wallet();
         plug_in(&ffi, device, Some("Alpha"));
+        ffi.nonce_topups
+            .lock()
+            .unwrap()
+            .connected(device, true, "usb0".into());
+        let states = States::default();
+        assert!(
+            ffi.prepare_devices([device].into(), 1, states.clone())
+                .is_some(),
+            "a named device is asked about the stream it will sign with first"
+        );
+        assert_eq!(states.last().working, [device]);
+        assert!(states.last().unnamed.is_empty());
+
+        let (ffi, _wallet, device) = ffi_with_wallet();
         let ready = ffi.prepare_devices([device].into(), 1, States::default());
         assert!(
             ready.is_none(),
-            "a named device with nonces signs straight away"
+            "a device that isn't plugged in signs straight away with the app's nonces"
         );
     }
 
