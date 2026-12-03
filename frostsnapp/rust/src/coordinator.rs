@@ -59,6 +59,13 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
+/// A UI protocol's sink can run while any of these locks is held. The worker takes `coordinator`,
+/// `db` and `ui_stack` together, and holds `device_list` as well around `connected` and
+/// `disconnected`. It lets go of `coordinator` and `db` before it hands the protocols the messages
+/// meant for the user and polls them. Some API calls hold `coordinator`, `device_list` or both
+/// while they start a protocol. So a sink must never take `coordinator`, `db` or `ui_stack`. It
+/// may take `device_list` only for a state sent from `process_to_user_message`, where the worker
+/// holds `ui_stack` alone.
 pub struct FfiCoordinator {
     usb_manager: Mutex<Option<UsbSerialManager>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
@@ -1210,12 +1217,13 @@ impl FfiCoordinator {
                     api::device_list::RecoveryMode::On { pending: vec![] },
                 );
 
-                let coordinator = coordinator.lock().unwrap();
-                // We need to update the recovering key's state the ui gets updated
-                let state = key_state(&coordinator);
-                if let Some(key_event_stream) = &*key_event_stream.lock().unwrap() {
-                    key_event_stream.send(state);
-                }
+                // The recovering key's state changed, so the UI needs it. The worker calls this
+                // sink while it holds `ui_stack`, and taking `coordinator` here would deadlock
+                // with an API call that holds `coordinator` while it waits for `ui_stack`, like
+                // `cancel_protocol`. So the state goes out from a thread of its own.
+                let coordinator = coordinator.clone();
+                let key_event_stream = key_event_stream.clone();
+                std::thread::spawn(move || send_key_state(&coordinator, &key_event_stream));
             }
         });
         let proto = EnterPhysicalBackup::new(sink, device_id, device_name);
@@ -1592,11 +1600,7 @@ impl FfiCoordinator {
     }
 
     pub fn emit_key_state(&self) {
-        let coord = self.coordinator.lock().unwrap();
-        let state = key_state(&coord);
-        if let Some(key_event_stream) = &*self.key_event_stream.lock().unwrap() {
-            key_event_stream.send(state);
-        }
+        send_key_state(&self.coordinator, &self.key_event_stream);
     }
 
     // Backup management methods
@@ -1646,6 +1650,19 @@ impl FfiCoordinator {
             .add(backup_run)
             .unwrap();
         Ok(())
+    }
+}
+
+/// Sends the current key state to the subscriber, if there is one. It holds `coordinator` while
+/// it sends, so states reach the subscriber in the order they happened (#660).
+fn send_key_state(
+    coordinator: &Mutex<Persisted<FrostCoordinator>>,
+    key_event_stream: &Mutex<Option<Box<dyn Sink<KeyState>>>>,
+) {
+    let coordinator = coordinator.lock().unwrap();
+    let state = key_state(&coordinator);
+    if let Some(key_event_stream) = &*key_event_stream.lock().unwrap() {
+        key_event_stream.send(state);
     }
 }
 
@@ -1738,19 +1755,32 @@ mod test {
         assert_takes_coordinator_first(&ffi, |ffi| ffi.sub_key_events(()));
     }
 
+    /// Every key state sent to it, in order.
+    #[derive(Clone, Default)]
+    struct KeyStates(Arc<Mutex<Vec<api::coordinator::KeyState>>>);
+    impl Sink<api::coordinator::KeyState> for KeyStates {
+        fn send(&self, state: api::coordinator::KeyState) {
+            self.0.lock().unwrap().push(state);
+        }
+    }
+
+    /// Whether `done` turns true within a couple of seconds.
+    fn wait_for(done: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !done() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     /// A subscriber gets the current state straight away and every update after it.
     #[test]
     fn sub_key_events_delivers_current_and_later_states() {
-        #[derive(Clone, Default)]
-        struct Collect(Arc<Mutex<Vec<api::coordinator::KeyState>>>);
-        impl Sink<api::coordinator::KeyState> for Collect {
-            fn send(&self, state: api::coordinator::KeyState) {
-                self.0.lock().unwrap().push(state);
-            }
-        }
-
         let ffi = ffi_coordinator();
-        let states = Collect::default();
+        let states = KeyStates::default();
         ffi.sub_key_events(states.clone());
         assert_eq!(states.0.lock().unwrap().len(), 1);
         assert!(states.0.lock().unwrap()[0].restoring.is_empty());
@@ -2031,6 +2061,44 @@ mod test {
         assert!(!ffi.cancel_keygen(keygen_id), "nothing left to cancel");
     }
 
+    /// The worker hands device messages to the UI protocols while it holds `ui_stack`, so a
+    /// protocol's sink must never wait for `coordinator`. `cancel_protocol` holds `coordinator`
+    /// while it waits for `ui_stack`, so the two would deadlock.
+    #[test]
+    fn a_saved_physical_backup_reaches_its_sink_without_coordinator() {
+        let ffi = ffi_coordinator();
+        let key_states = KeyStates::default();
+        ffi.sub_key_events(key_states.clone());
+        let device_id = DeviceId([2; 33]);
+        ffi.tell_device_to_enter_physical_backup(device_id, "d", ())
+            .unwrap();
+
+        // Hold `coordinator` as `cancel_protocol` does, and deliver the save as the worker does.
+        let coordinator = ffi.coordinator.lock().unwrap();
+        let worker = std::thread::spawn({
+            let ffi = ffi.clone();
+            move || {
+                ffi.ui_stack.lock().unwrap().process_to_user_message(
+                    CoordinatorToUserMessage::Restoration(ToUserRestoration::PhysicalBackupSaved {
+                        device_id,
+                        restoration_id: RestorationId([4; 16]),
+                        share_index: frostsnap_core::schnorr_fun::fun::s!(1).public(),
+                    }),
+                )
+            }
+        });
+        let delivered = wait_for(|| worker.is_finished());
+        drop(coordinator);
+        worker.join().unwrap();
+        assert!(
+            delivered,
+            "the sink waited for coordinator while holding ui_stack"
+        );
+
+        // The recovering key's new state still goes out once `coordinator` is free.
+        assert!(wait_for(|| key_states.0.lock().unwrap().len() == 2));
+    }
+
     #[test]
     fn request_device_sign_takes_coordinator_first() {
         let ffi = ffi_coordinator();
@@ -2267,15 +2335,6 @@ mod test {
             std::thread::sleep(Duration::from_millis(1));
         }
         call
-    }
-
-    #[derive(Clone, Default)]
-    struct KeyStates(Arc<Mutex<Vec<api::coordinator::KeyState>>>);
-
-    impl Sink<api::coordinator::KeyState> for KeyStates {
-        fn send(&self, state: api::coordinator::KeyState) {
-            self.0.lock().unwrap().push(state);
-        }
     }
 
     impl KeyStates {
