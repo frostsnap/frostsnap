@@ -1075,57 +1075,70 @@ Widget buildDetailsColumn(
         }),
       if (txDetails.isSend)
         CopyListTile(
-          data: '$fee',
+          // Null when the fee is unknown, which disables the row rather than copying "null".
+          data: fee?.toString(),
           dense: dense,
           contentPadding: contentPadding,
-          leading: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('Fee '),
-              // Omitted rather than shown empty: a transaction with an input we cannot
-              // witness has no knowable signed size, and interpolating the null printed
-              // "null sat/vB".
-              if (feerate != null)
-                Card.filled(
-                  color: theme.colorScheme.surfaceContainerHigh,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6.0,
-                      vertical: 2.0,
-                    ),
-                    child: Text(
-                      '${feerate.toStringAsFixed(1)} sat/vB',
-                      style: theme.textTheme.labelSmall,
-                    ),
-                  ),
-                ),
-            ],
-          ),
+          leading: Text('Fee'),
           title: fee == null ? Text('Unknown') : SatoshiText(value: fee),
         ),
-      if (showConfirmations)
-        CopyListTile(
-          data: '${txDetails.confirmations}',
-          dense: dense,
-          contentPadding: contentPadding,
-          leading: Text('Confirmations'),
-          title: Text(
-            txDetails.isConfirmed
-                ? '${txDetails.confirmations} Block(s)'
-                : 'None',
-            textAlign: TextAlign.end,
+      // Who was paid, how much and what it cost come first. The rest is for checking the
+      // transaction elsewhere, so it stays one tap away instead of up front.
+      ExpansionTile(
+        // Keeps the tile open when the page's list drops it while scrolled out of view.
+        key: PageStorageKey('tx-details-${txDetails.tx.txid}'),
+        // Styled as the label of a row, like "Fee" above it, not as a value.
+        title: Text(
+          'Details',
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
           ),
         ),
-      CopyListTile(
-        data: txDetails.tx.txid,
+        iconColor: theme.colorScheme.onSurfaceVariant,
+        collapsedIconColor: theme.colorScheme.onSurfaceVariant,
         dense: dense,
-        contentPadding: contentPadding,
-        leading: Text('Txid'),
-        title: Text(
-          txDetails.tx.txid,
-          style: monospaceTextStyle,
-          textAlign: TextAlign.end,
-        ),
+        tilePadding: contentPadding,
+        shape: const Border(),
+        collapsedShape: const Border(),
+        children: [
+          // Omitted rather than shown empty: a transaction with an input we cannot witness
+          // has no knowable signed size, and interpolating the null printed "null sat/vB".
+          if (txDetails.isSend && feerate != null)
+            CopyListTile(
+              data: feerate.toStringAsFixed(1),
+              dense: dense,
+              contentPadding: contentPadding,
+              leading: Text('Fee rate'),
+              title: Text(
+                '${feerate.toStringAsFixed(1)} sat/vB',
+                textAlign: TextAlign.end,
+              ),
+            ),
+          if (showConfirmations)
+            CopyListTile(
+              data: '${txDetails.confirmations}',
+              dense: dense,
+              contentPadding: contentPadding,
+              leading: Text('Confirmations'),
+              title: Text(
+                txDetails.isConfirmed
+                    ? '${txDetails.confirmations} Block(s)'
+                    : 'None',
+                textAlign: TextAlign.end,
+              ),
+            ),
+          CopyListTile(
+            data: txDetails.tx.txid,
+            dense: dense,
+            contentPadding: contentPadding,
+            leading: Text('Txid'),
+            title: Text(
+              txDetails.tx.txid,
+              style: monospaceTextStyle,
+              textAlign: TextAlign.end,
+            ),
+          ),
+        ],
       ),
     ],
   );
