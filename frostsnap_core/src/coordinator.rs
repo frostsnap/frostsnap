@@ -625,16 +625,19 @@ impl FrostCoordinator {
                 crate::message::signing::DeviceSigning::NonceResponse { segments },
             ) => {
                 let mut outgoing = vec![];
-                for new_segment in segments {
+                // Whether a segment can be taken in doesn't depend on the others, so a bad one
+                // refuses the whole answer before any of it is taken in.
+                for new_segment in &segments {
                     self.nonce_cache
-                        .check_can_extend(from, &new_segment)
+                        .check_can_extend(from, new_segment)
                         .map_err(|e| {
                             Error::coordinator_invalid_message(
                                 message_kind,
                                 format!("couldn't extend nonces: {e}"),
                             )
                         })?;
-
+                }
+                for new_segment in segments {
                     self.mutate(Mutation::Signing(SigningMutation::NewNonces {
                         device_id: from,
                         nonce_segment: new_segment,
@@ -942,6 +945,17 @@ impl FrostCoordinator {
                             ),
                         ));
                     }
+                }
+
+                if let Some(replenish_nonces) = replenish_nonces {
+                    self.nonce_cache
+                        .check_can_extend(from, replenish_nonces)
+                        .map_err(|e| {
+                            Error::coordinator_invalid_message(
+                                message_kind,
+                                format!("couldn't extend nonces: {e}"),
+                            )
+                        })?;
                 }
 
                 outgoing.push(CoordinatorSend::ToUser(CoordinatorToUserMessage::Signing(

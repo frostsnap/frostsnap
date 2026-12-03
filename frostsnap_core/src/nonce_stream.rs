@@ -67,6 +67,11 @@ impl NonceStreamSegment {
         other
             .index_after_last()
             .ok_or(NonceSegmentIncompatible::Overflows)?;
+        // An honest device never sends a segment with no nonces, and one has nothing to add.
+        // Merging it would also take its last index, which doesn't exist.
+        if other.nonces.is_empty() {
+            return Ok(curr);
+        }
 
         let connect = if other.index > curr.index {
             curr.index + self.nonces.len() as u32 >= other.index
