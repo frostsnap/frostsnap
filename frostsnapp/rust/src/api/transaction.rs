@@ -119,6 +119,24 @@ impl Recipient {
             message: None,
         }
     }
+
+    /// A BIP21 label/message only means something next to the address it arrived with, so the
+    /// two are replaced together everywhere the address changes. Keeping them a single unit
+    /// means a future URI field (lightning=, pj= ...) cannot be missed in one of the setters.
+    fn set_uri_text(&mut self, label: Option<String>, message: Option<String>) -> bool {
+        if self.label != label || self.message != message {
+            self.label = label;
+            self.message = message;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// An address set or cleared outside a URI carries no request text.
+    fn clear_uri_text(&mut self) -> bool {
+        self.set_uri_text(None, None)
+    }
 }
 
 pub(crate) struct BuildTxInner {
@@ -437,12 +455,7 @@ impl BuildTxState {
             changed = true;
         }
         // Overwrite even with None, so a plain address clears an earlier URI's label.
-        if r.label != info.label {
-            r.label = info.label;
-            changed = true;
-        }
-        if r.message != info.message {
-            r.message = info.message;
+        if r.set_uri_text(info.label, info.message) {
             changed = true;
         }
         if changed {
@@ -471,8 +484,13 @@ impl BuildTxState {
     pub fn set_address(&self, recipient: u32, address: &Address) {
         let mut inner = self.inner.write().unwrap();
         let r = inner.get_or_create_recipient(recipient);
+        // A bare address carries no request text, so it clears any earlier URI's label/message.
+        let mut changed = r.clear_uri_text();
         if r.address.as_ref() != Some(address) {
             r.address = Some(address.clone());
+            changed = true;
+        }
+        if changed {
             self._trigger_changed();
         }
     }
@@ -483,10 +501,14 @@ impl BuildTxState {
             .try_into()
             .expect("recipient index must fit in usize");
         let mut inner = self.inner.write().unwrap();
-        let addr_opt = inner.recipients.get_mut(i).map(|r| &mut r.address);
-        if let Some(addr) = addr_opt {
-            if addr.is_some() {
-                *addr = None;
+        if let Some(r) = inner.recipients.get_mut(i) {
+            // Clearing the address also drops its request text.
+            let mut changed = r.clear_uri_text();
+            if r.address.is_some() {
+                r.address = None;
+                changed = true;
+            }
+            if changed {
                 self._trigger_changed();
             }
         }

@@ -131,9 +131,16 @@ impl BitcoinNetworkExt for BitcoinNetwork {
                 })?;
             let amount = parsed.amount.map(|amt| amt.to_sat());
             // Optional human-readable text from whoever made the URI. A value that doesn't
-            // decode to UTF-8 is dropped rather than rejecting an otherwise payable URI.
-            let label = parsed.label.and_then(|l| String::try_from(l).ok());
-            let message = parsed.message.and_then(|m| String::try_from(m).ok());
+            // decode to UTF-8, or is empty/whitespace, is dropped rather than rejecting an
+            // otherwise payable URI.
+            let label = parsed
+                .label
+                .and_then(|l| String::try_from(l).ok())
+                .filter(|s| !s.trim().is_empty());
+            let message = parsed
+                .message
+                .and_then(|m| String::try_from(m).ok())
+                .filter(|s| !s.trim().is_empty());
             let address = parsed
                 .address
                 .require_network(*self)
@@ -1020,6 +1027,19 @@ mod test {
             .unwrap();
         assert_eq!(r.address.to_string(), TESTNET_ADDR);
         assert_eq!(r.amount, Some(100_000));
+        assert_eq!(r.label, None);
+        assert_eq!(r.message, None);
+    }
+
+    /// An empty (or whitespace-only) label/message is nothing to show, so it is dropped rather
+    /// than rendering "Request label: " with no text after it.
+    #[test]
+    fn an_empty_label_or_message_is_dropped() {
+        let uri = format!("bitcoin:{TESTNET_ADDR}?label=&message=%20%20");
+        let r = BitcoinNetwork::Signet
+            .validate_destination_address(&uri)
+            .unwrap();
+        assert_eq!(r.address.to_string(), TESTNET_ADDR);
         assert_eq!(r.label, None);
         assert_eq!(r.message, None);
     }
