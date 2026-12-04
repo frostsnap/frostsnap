@@ -124,6 +124,33 @@ pub(crate) struct Signers {
     pub devices: Vec<SignerDevice>,
 }
 
+/// Why a firmware upgrade has to wait: a key generation or a signing session, local or
+/// remote, is using the devices. An upgrade reboots every device, so it would break the
+/// ceremony part way, and a remote ceremony carries on over Nostr without them. The app asks
+/// before it starts an upgrade, and the worker asks again right before it flashes, since a
+/// ceremony can start in between. Locks `ui_stack`, then `active_remote_broadcast`.
+fn ceremony_blocking_upgrade(
+    ui_stack: &Mutex<UiStack>,
+    active_remote_broadcast: &Mutex<Option<RemoteBroadcastRegistration>>,
+) -> Option<String> {
+    let busy = {
+        let mut ui_stack = ui_stack.lock().unwrap();
+        ui_stack
+            .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+            .is_some()
+            || ui_stack.get_mut::<RemoteKeyGen>().is_some()
+            || ui_stack
+                .get_mut::<frostsnap_coordinator::signing::SigningDispatcher>()
+                .is_some()
+            || active_remote_broadcast.lock().unwrap().is_some()
+    };
+    busy.then(|| {
+        "A key generation or signing is using your devices. Finish or cancel the session before \
+         you upgrade."
+            .to_string()
+    })
+}
+
 fn best_nonce_stream(coordinator: &FrostCoordinator, id: DeviceId) -> u32 {
     coordinator
         .nonces_available(id)
@@ -219,40 +246,47 @@ impl FfiCoordinator {
                 let mut firmware_upgrade_progress_loop = firmware_upgrade_progress.lock().unwrap();
                 if let Some(firmware_upgrade_pogress) = &mut *firmware_upgrade_progress_loop {
                     // We're in a firmware upgrade.
-                    // Do the firmware upgrade and then carry on as usual
-                    let mut error = Ok(());
-                    match usb_manager.run_firmware_upgrade() {
-                        Ok(progress_iter) => {
-                            for progress in progress_iter {
-                                match progress {
-                                    Ok(progress) => {
-                                        firmware_upgrade_pogress.send(progress);
-                                    }
-                                    Err(e) => {
-                                        error = Err(e);
-                                        break;
+                    // Do the firmware upgrade and then carry on as usual. A ceremony that started
+                    // after the app asked for the upgrade wins: ending the progress short of done
+                    // tells the app the upgrade failed, and no device reboots mid-ceremony.
+                    if let Some(reason) =
+                        ceremony_blocking_upgrade(&ui_stack, &active_remote_broadcast)
+                    {
+                        event!(Level::WARN, reason, "the upgrade waits for a ceremony");
+                    } else {
+                        let mut error = Ok(());
+                        match usb_manager.run_firmware_upgrade() {
+                            Ok(progress_iter) => {
+                                for progress in progress_iter {
+                                    match progress {
+                                        Ok(progress) => {
+                                            firmware_upgrade_pogress.send(progress);
+                                        }
+                                        Err(e) => {
+                                            error = Err(e);
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            Err(e) => {
+                                error = Err(e);
+                            }
                         }
-                        Err(e) => {
-                            error = Err(e);
+                        match error {
+                            Ok(_) => {
+                                event!(Level::INFO, "firmware upgrade completed")
+                            }
+                            Err(e) => {
+                                event!(
+                                    Level::ERROR,
+                                    error = e.to_string(),
+                                    "firmware upgrade error'd out"
+                                );
+                            }
                         }
                     }
-
                     *firmware_upgrade_progress_loop = None;
-                    match error {
-                        Ok(_) => {
-                            event!(Level::INFO, "firmware upgrade completed")
-                        }
-                        Err(e) => {
-                            event!(
-                                Level::ERROR,
-                                error = e.to_string(),
-                                "firmware upgrade error'd out"
-                            );
-                        }
-                    }
                 }
 
                 // NOTE: Never hold locks on anything over poll_ports because poll ports makes
@@ -669,10 +703,24 @@ impl FfiCoordinator {
         })
     }
 
+    fn ceremony_blocking_upgrade(&self) -> Option<String> {
+        ceremony_blocking_upgrade(&self.ui_stack, &self.active_remote_broadcast)
+    }
+
     pub fn begin_upgrade_firmware(
         &self,
         sink: impl Sink<FirmwareUpgradeConfirmState>,
     ) -> anyhow::Result<()> {
+        if let Some(reason) = self.ceremony_blocking_upgrade() {
+            sink.send(FirmwareUpgradeConfirmState {
+                confirmations: vec![],
+                devices: vec![],
+                need_upgrade: vec![],
+                abort: Some(reason),
+                upgrade_ready_to_start: false,
+            });
+            return Ok(());
+        }
         let firmware_bin = self.firmware_bin.ok_or(anyhow!(
             "App wasn't compiled with BUNDLE_FIRMWARE so it can't do firmware upgrades"
         ))?;
@@ -768,6 +816,16 @@ impl FfiCoordinator {
     }
 
     pub fn enter_firmware_upgrade_mode(&self, sink: impl Sink<f32>) -> Result<()> {
+        // A ceremony that started after the devices confirmed the upgrade still wins. Dropping
+        // the sink ends the progress short of done, which the app shows as a failed upgrade.
+        if let Some(reason) = self.ceremony_blocking_upgrade() {
+            event!(
+                Level::WARN,
+                reason,
+                "refused to enter firmware upgrade mode"
+            );
+            return Ok(());
+        }
         match &mut *self.firmware_upgrade_progress.lock().unwrap() {
             Some(_) => {
                 event!(
@@ -2037,6 +2095,72 @@ pub(crate) mod test {
             Default::default(),
             || {},
         )
+    }
+
+    /// Starts a firmware upgrade and returns the states it sent, or the error it returned.
+    fn begin_upgrade(ffi: &FfiCoordinator) -> Result<Vec<FirmwareUpgradeConfirmState>, String> {
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let seen = states.clone();
+        ffi.begin_upgrade_firmware(().inspect(move |state: &FirmwareUpgradeConfirmState| {
+            seen.lock().unwrap().push(state.clone())
+        }))
+        .map_err(|e| e.to_string())?;
+        let states = states.lock().unwrap().clone();
+        Ok(states)
+    }
+
+    fn assert_upgrade_waits(ffi: &FfiCoordinator) {
+        let states = begin_upgrade(ffi).expect("the refusal comes as a state");
+        let abort = states.last().and_then(|state| state.abort.clone());
+        assert!(
+            abort.is_some_and(|reason| reason.contains("Finish or cancel the session")),
+            "the upgrade says what it waits for"
+        );
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<FirmwareUpgradeProtocol>()
+            .is_none());
+
+        ffi.enter_firmware_upgrade_mode(()).unwrap();
+        assert!(
+            ffi.firmware_upgrade_progress.lock().unwrap().is_none(),
+            "the USB loop never starts flashing"
+        );
+    }
+
+    #[test]
+    fn a_firmware_upgrade_waits_for_a_remote_keygen() {
+        let ffi = ffi_coordinator();
+        let _session = register_remote_keygen(&ffi, KeygenId([1; 16]));
+        assert_upgrade_waits(&ffi);
+    }
+
+    #[test]
+    fn a_firmware_upgrade_waits_for_a_signing_session() {
+        let ffi = ffi_coordinator();
+        let state = crate::api::broadcast::BehaviorBroadcast::empty();
+        let (dispatcher, _commands) = frostsnap_coordinator::signing::SigningDispatcher::new_remote(
+            [DeviceId([2; 33])].into(),
+            KeyId([1; 32]),
+            SignSessionId([2; SignSessionId::LEN]),
+            Default::default(),
+            Box::new(state),
+        );
+        ffi.start_protocol(dispatcher);
+        assert_upgrade_waits(&ffi);
+    }
+
+    #[test]
+    fn a_firmware_upgrade_goes_ahead_with_no_ceremony_running() {
+        let ffi = ffi_coordinator();
+        // The test build carries no firmware, so getting as far as that check is the evidence.
+        let error = begin_upgrade(&ffi).unwrap_err();
+        assert!(error.contains("BUNDLE_FIRMWARE"), "{error}");
+
+        ffi.enter_firmware_upgrade_mode(()).unwrap();
+        assert!(ffi.firmware_upgrade_progress.lock().unwrap().is_some());
     }
 
     #[test]
