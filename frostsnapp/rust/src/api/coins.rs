@@ -29,6 +29,9 @@ pub struct Coin {
     pub confirmation_time: Option<u64>,
     /// Never spent by the wallet on its own, and refused if a send names it.
     pub frozen: bool,
+    /// Small, on a reused address, and paid from outside this wallet, so possibly sent to trace
+    /// the wallet. The coin list says so and offers to freeze it.
+    pub possible_dust_attack: bool,
 }
 
 impl From<coord_coins::Coin> for Coin {
@@ -42,6 +45,7 @@ impl From<coord_coins::Coin> for Coin {
             confirmation_height: coin.confirmation.as_ref().map(|c| c.height),
             confirmation_time: coin.confirmation.as_ref().map(|c| c.time),
             frozen: coin.frozen,
+            possible_dust_attack: coin.possible_dust_attack,
         }
     }
 }

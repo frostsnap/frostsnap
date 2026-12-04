@@ -1192,6 +1192,15 @@ pub(crate) mod test {
                 .unwrap();
         }
 
+        fn is_listed_as_dust_attack(&mut self, coin: OutPoint) -> bool {
+            self.wallet
+                .list_coins(self.master_appkey)
+                .into_iter()
+                .find(|listed| listed.outpoint == coin)
+                .expect("the coin is unspent, so it is listed")
+                .possible_dust_attack
+        }
+
         fn is_listed_frozen(&mut self, coin: OutPoint) -> bool {
             self.wallet
                 .list_coins(self.master_appkey)
@@ -3622,5 +3631,156 @@ pub(crate) mod test {
         let (after, after_if_unfrozen) = figures(&mut f);
         assert!(after < 100_000, "the frozen coin is held back: {after}");
         assert_eq!(after_if_unfrozen, before);
+    }
+
+    /// A dust attack pays an address that is already public, so the bait is a small coin on an
+    /// address that has received before. The address's large first coin isn't small, so it isn't
+    /// flagged.
+    #[test]
+    fn a_small_coin_on_a_reused_address_is_a_possible_dust_attack() {
+        let mut f = Fixture::new();
+        let first = f.fund(0, 100_000, 100);
+        let dust = f.fund(0, 546, 101);
+
+        assert!(f.is_listed_as_dust_attack(dust));
+        assert!(!f.is_listed_as_dust_attack(first));
+    }
+
+    /// Like Sparrow, the rule doesn't look at which coin came first. Once an address is reused,
+    /// every small coin on it looks the same from outside.
+    #[test]
+    fn every_small_coin_on_a_reused_address_is_flagged() {
+        let mut f = Fixture::new();
+        let first = f.fund(0, 800, 100);
+        let second = f.fund(0, 546, 101);
+
+        assert!(f.is_listed_as_dust_attack(first));
+        assert!(f.is_listed_as_dust_attack(second));
+    }
+
+    /// A change address that has received twice is reused too.
+    #[test]
+    fn a_small_coin_on_a_reused_change_address_is_flagged() {
+        let mut f = Fixture::new();
+        f.fund_keychain(BitcoinAccountKeychain::internal(), 0, 100_000, 100);
+        let dust = f.fund_keychain(BitcoinAccountKeychain::internal(), 0, 546, 101);
+
+        assert!(f.is_listed_as_dust_attack(dust));
+    }
+
+    /// Bait usually arrives unconfirmed, and is flagged from the moment the wallet sees it.
+    #[test]
+    fn an_unconfirmed_small_coin_on_a_reused_address_is_flagged() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let dust = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            // Someone else's coin: a null prevout would make this a coinbase.
+            input: vec![TxIn {
+                previous_output: OutPoint {
+                    txid: bitcoin::Txid::from_byte_array([7; 32]),
+                    vout: 0,
+                },
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(546),
+                script_pubkey: crate::bitcoin::peek_spk(
+                    f.master_appkey,
+                    BitcoinBip32Path::external(NormalIndex::ZERO),
+                ),
+            }],
+        };
+        let coin = OutPoint {
+            txid: dust.compute_txid(),
+            vout: 0,
+        };
+        f.wallet.broadcast_success(dust);
+
+        assert!(f.is_listed_as_dust_attack(coin));
+    }
+
+    /// The address was public the moment its first coin arrived, and spending that coin does not
+    /// make it private again.
+    #[test]
+    fn an_address_whose_first_coin_is_spent_still_counts_as_reused() {
+        let mut f = Fixture::new();
+        let first = f.fund(0, 100_000, 100);
+        let plan = f.plan_from([first], Some(10_000), 1.0).unwrap();
+        let tx = f
+            .wallet
+            .commit_send(&plan, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        f.wallet.broadcast_success(tx);
+        let dust = f.fund(0, 546, 101);
+
+        assert!(f.is_listed_as_dust_attack(dust));
+    }
+
+    #[test]
+    fn the_dust_threshold_is_one_thousand_sats_inclusive() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let at = f.fund(0, 1_000, 101);
+        let above = f.fund(0, 1_001, 102);
+
+        assert!(f.is_listed_as_dust_attack(at));
+        assert!(!f.is_listed_as_dust_attack(above));
+    }
+
+    /// A tiny first payment to a fresh address is just a small payment.
+    #[test]
+    fn a_small_coin_on_a_fresh_address_is_not_flagged() {
+        let mut f = Fixture::new();
+        f.fund(0, 100_000, 100);
+        let small = f.fund(1, 546, 101);
+
+        assert!(!f.is_listed_as_dust_attack(small));
+    }
+
+    /// Small change the wallet paid itself, on an address that received before, came from the
+    /// wallet's own coins, so nobody outside chose to send it.
+    #[test]
+    fn the_wallets_own_small_change_on_a_reused_address_is_not_flagged() {
+        let mut f = Fixture::new();
+        let spent = f.fund_keychain(BitcoinAccountKeychain::internal(), 0, 20_000, 100);
+        f.spend_paying_unannounced_change(spent, 0, 600, 101);
+        let change = f
+            .wallet
+            .list_coins(f.master_appkey)
+            .into_iter()
+            .find(|coin| coin.value == 600)
+            .expect("the change is listed")
+            .outpoint;
+
+        assert!(!f.is_listed_as_dust_attack(change));
+    }
+
+    /// A small payment from another wallet in the app is flagged like any other. Counting the
+    /// app's other wallets as "ours" would depend on which of them were opened since launch.
+    #[test]
+    fn a_small_payment_from_another_wallet_in_the_app_is_flagged() {
+        let mut f = Fixture::new();
+        let this_wallet = f.master_appkey;
+        let other_wallet =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        f.wallet.list_addresses(other_wallet);
+        f.master_appkey = other_wallet;
+        let other_coin = f.fund(0, 50_000, 100);
+        f.master_appkey = this_wallet;
+        f.fund_keychain(BitcoinAccountKeychain::internal(), 0, 100_000, 101);
+        // Spends the other wallet's coin and pays this wallet's used change address.
+        f.spend_paying_unannounced_change(other_coin, 0, 600, 102);
+        let dust = f
+            .wallet
+            .list_coins(this_wallet)
+            .into_iter()
+            .find(|coin| coin.value == 600)
+            .expect("the payment is listed")
+            .outpoint;
+
+        assert!(f.is_listed_as_dust_attack(dust));
     }
 }
