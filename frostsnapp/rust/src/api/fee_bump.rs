@@ -27,13 +27,15 @@ impl FeeBumpPlan {
         self.0.fee()
     }
 
-    /// The rate the bump gets the transaction confirmed at, in sat/vB.
+    /// The rate the bump gets the transaction confirmed at, in sat/vB. For a child, the rate of
+    /// the transaction and the child together.
     #[frb(sync)]
     pub fn feerate(&self) -> f64 {
         self.0.feerate()
     }
 
-    /// What the transaction pays before the bump.
+    /// What the transaction pays before the bump, with every pending transaction it spends from
+    /// when the bump is a child.
     #[frb(sync, type_64bit_int)]
     pub fn previous_fee(&self) -> u64 {
         self.0.before().fee
@@ -66,12 +68,14 @@ impl FeeBumpPlan {
 pub struct FeeBumpOptions {
     pub increase_fee: bool,
     pub cancel: bool,
+    pub cpfp: bool,
 }
 
 impl FeeBumpOptions {
     const NONE: Self = Self {
         increase_fee: false,
         cancel: false,
+        cpfp: false,
     };
 }
 
@@ -119,6 +123,7 @@ impl SuperWallet {
         FeeBumpOptions {
             increase_fee: options.increase_fee.is_ok(),
             cancel: options.cancel.is_ok(),
+            cpfp: options.cpfp.is_ok(),
         }
     }
 
@@ -157,6 +162,25 @@ impl SuperWallet {
             .lock()
             .unwrap()
             .plan_cancel(master_appkey, txid, feerate, max_inputs.map(|n| n as usize))
+            .map(FeeBumpPlan)?)
+    }
+
+    /// Plan a child of `txid` that spends one of its outputs of ours back to this wallet, with a
+    /// fee that gets the two confirmed at `feerate` sat/vB.
+    #[frb(sync)]
+    pub fn plan_cpfp(
+        &self,
+        master_appkey: MasterAppkey,
+        txid: String,
+        feerate: f64,
+        max_inputs: Option<u32>,
+    ) -> Result<FeeBumpPlan, FeeBumpPlanError> {
+        let txid = parse_txid(&txid)?;
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .plan_cpfp(master_appkey, txid, feerate, max_inputs.map(|n| n as usize))
             .map(FeeBumpPlan)?)
     }
 
