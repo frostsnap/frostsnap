@@ -555,7 +555,9 @@ impl FrostCoordinator {
             });
         }
 
-        // Check restorations
+        // Check restorations. One that has the share on a device, or kept for it, is found before
+        // any that would only have the share by its key or the access structure it names, so
+        // the order their random ids sort in doesn't decide which restoration is found.
         for restoration in self.restoration.restorations.values() {
             let mut device_ids = restoration
                 .access_structure
@@ -588,7 +590,10 @@ impl FrostCoordinator {
                     },
                 });
             }
+        }
 
+        // Check virtual shares
+        for restoration in self.restoration.restorations.values() {
             let on_key = restoration
                 .access_structure
                 .shared_key
