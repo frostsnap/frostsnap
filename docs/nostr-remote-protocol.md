@@ -295,9 +295,14 @@ All binary inner-event payloads (kinds `40`, `7800`, `9001`, `9002` and `9003`) 
 | `RemoteSignRandomness`, `SessionHash` | 32 raw bytes. |
 | `core::device::KeyPurpose` | `0x00` is `Test`. `0x01 <net>` is `Bitcoin(bitcoin::Network)`, where `<net>` is `0x00` Bitcoin, `0x01` Testnet, `0x02` Testnet4, `0x03` Signet or `0x04` Regtest. `0x02` is `Nostr`. |
 | `nostr::keygen::DeviceKind` | `0x00` is `Frostsnap` and `0x01` is `AppKey`. |
+| `nostr::keygen::ThirdPartySigner` | `manufacturer: String` followed by `model: String`. Each field MUST be 1 to 32 bytes of printable ASCII (`0x20` to `0x7e`) with no space at either end. |
 
 `decode_bincode` calls `bincode::decode_from_slice` and ignores any bytes after a valid value.
-Encoders MUST NOT emit trailing bytes.
+On `7100ee45`, encoders MUST NOT emit trailing bytes. `nostr-phase0-fixes` defines extensions,
+which a sender writes after a message's own bytes for fields that older members don't know. A
+member that doesn't know an extension decodes the message as before and skips the extension.
+Encoders MUST NOT emit trailing bytes other than an extension this spec defines. A receiver that
+can't decode an extension MUST ignore the extension and still process the message.
 
 ### Profiles
 
@@ -388,6 +393,7 @@ pub struct DeviceRegistration {
     pub device_id: DeviceId,  // 33 bytes
     pub name: String,
     pub kind: DeviceKind,     // 0x00 Frostsnap | 0x01 AppKey
+    // nostr-phase0-fixes: a third-party signer travels in the Register extension.
 }
 
 pub struct SubchannelInvite {
@@ -410,6 +416,16 @@ pub struct SubchannelInvite {
   coordinator-ID collisions (F8), and the retry doesn't filter on the author (F7).
   `nostr-phase0-fixes` adds the device checks, retries only the initiator's starts, and keeps the
   `Register` with the newest `created_at`, taking the lower event ID when two share a second.
+  - **Extension.** On `nostr-phase0-fixes`, a `Register` can carry each device's third-party signer
+    after the message, as a `Vec<Option<ThirdPartySigner>>` with one entry per device, in the order
+    of `devices`. A sender writes the extension only when a device is a signer from another
+    manufacturer, so a `Register` without one keeps its old bytes. Such a device keeps `kind` set to
+    `Frostsnap`, since older members know only `Frostsnap` and `AppKey`, and the device isn't an app
+    key. A receiver ignores an extension that doesn't decode or doesn't have one entry per device,
+    and drops an entry whose fields break the `ThirdPartySigner` rules. A signer is shown to people
+    and nothing else. Receivers MUST NOT decide what a device may do from the signer. A receiver
+    reads the extension wherever it reads a `Register`, including a `Register` it fetches for a
+    `StartKeygen`.
 - **`StartKeygen` (`0x02`).**
   - The host selects an ordered list of coordinators (`Vec<SelectedCoordinator>`), generates a
     fresh random 16-byte `protocol_secret`, and encrypts the secret separately for each selected
@@ -1050,6 +1066,7 @@ pub struct SharePost {
     pub device_kind: DeviceKind,
     pub share_image: ShareImage,         // 32-byte ShareIndex + 33-byte Point
     pub needs_consolidation: bool,
+    // nostr-phase0-fixes: a third-party signer travels in the Share extension.
 }
 ```
 
@@ -1092,6 +1109,12 @@ pub struct SharePost {
     `Finish` and drops the share along with the `Finish`. A `Finish` resolves against those
     remembered shares and the pool, so it can name a share that a newer share from the same device
     replaced.
+  - **Extension.** On `nostr-phase0-fixes`, a `Share` can carry the device's third-party signer
+    after the message, as one `ThirdPartySigner`. A sender writes the extension only when the
+    device is a signer from another manufacturer, so other shares keep their old bytes. As with
+    `Register`, such a device keeps `device_kind` set to `Frostsnap`. A receiver ignores an
+    extension that doesn't decode and drops a signer whose fields break the `ThirdPartySigner`
+    rules. The signer is only shown to people.
 - **`Finish` (`0x02`).** Only the leader can finish, and the lobby ignores a `Finish` from anyone
   else. `nostr-phase0-fixes` also ignores a leader's `Finish` or `CancelLobby` no newer than the
   lobby's creation event, which comes from another lobby with the same leader. `Finish` is terminal
@@ -1572,11 +1595,13 @@ shipping.
 
 ### 6. Interoperability
 
-- **Other signers (OpenFROST and Signer Protocol v1).** `DeviceKind` allows only `Frostsnap` and
-  `AppKey`, which hides each device's maker and model from remote coordinators. Lobbies can't show
-  maker diversity or warn when one maker holds `threshold` or more shares. Maintainers could extend
-  `DeviceKind` with `ExternalSigner { maker: String, model: String }`, using Signer Protocol v1's
-  32-byte ASCII bounds, and accept vendor-neutral `frost://` invite URIs next to `frostsnap://`
+- **Other signers (OpenFROST and Signer Protocol v1).** On `7100ee45`, `DeviceKind` allows only
+  `Frostsnap` and `AppKey`, which hides each device's manufacturer and model from remote
+  coordinators, so lobbies can't show manufacturer diversity or warn when one manufacturer holds
+  `threshold` or more shares. `nostr-phase0-fixes` carries a third-party signer's manufacturer and
+  model, with Signer Protocol v1's 32-byte ASCII bounds, in an extension after `Register` and
+  `Share` (sections 4 and 6), so lobbies can show them, though nothing warns about one manufacturer
+  yet. Maintainers could also accept vendor-neutral `frost://` invite URIs next to `frostsnap://`
   before freezing the wire format.
 - **`WireSignTask::Nostr` hash check (Phase 1 blocker).** Before `KeyPurpose::Nostr` signing is
   turned on (stock firmware answers with `Standby` today), `WireSignTask::check` MUST verify the
