@@ -1,0 +1,381 @@
+//! Replacing a pending transaction under BIP125.
+
+use super::{
+    is_change, pending, signed_vsize, sized, BumpRefusal, FeeAndSize, FeeBumpError, FeeBumpKind,
+    FeeBumpPlan, PlannedInput, PlannedOutput, SatPerKvb, DUST,
+};
+use crate::bitcoin::wallet::CoordSuperWallet;
+use anyhow::{anyhow, Result};
+use bdk_chain::bitcoin::{
+    absolute::LockTime, transaction::Version, OutPoint, Sequence, Transaction, TxOut, Txid,
+};
+use frostsnap_core::{tweak::BitcoinBip32Path, MasterAppkey};
+use std::{cmp::Reverse, collections::HashSet, sync::Arc};
+
+/// What a node asks a replacement to pay for its own size on top of the fee it displaces (BIP125
+/// rule 4). Recent Bitcoin Core releases lowered the default to 100 sat/kvB, and older nodes
+/// still ask 1000. Paying the higher one relays through both.
+const INCREMENTAL_RELAY: SatPerKvb = SatPerKvb(1_000);
+
+/// The most a standard transaction may weigh, in vB (400,000 WU).
+const MAX_STANDARD_VSIZE: u64 = 100_000;
+
+/// The most a version 3 transaction may weigh, in vB, and the most one with a pending parent may
+/// weigh (BIP431).
+const V3_MAX_VSIZE: u64 = 10_000;
+const V3_CHILD_MAX_VSIZE: u64 = 1_000;
+
+/// A pending transaction this wallet can replace, with what a replacement needs from it.
+pub(super) struct Replaceable {
+    txid: Txid,
+    tx: Arc<Transaction>,
+    paid: FeeAndSize,
+    /// Every input, each a coin of this wallet.
+    inputs: Vec<PlannedInput>,
+    /// How large nodes let a replacement grow.
+    max_vsize: u64,
+}
+
+/// What a replacement pays besides the fee.
+struct Payments {
+    /// Every payment of the original, in its order.
+    kept: Vec<TxOut>,
+    /// Where change sits among the outputs.
+    change_at: usize,
+    /// The original's change address, kept so the replacement pays change to the same one.
+    change_path: Option<BitcoinBip32Path>,
+}
+
+impl Payments {
+    fn outputs(&self, change: Option<u64>) -> Vec<PlannedOutput> {
+        let mut outputs = self
+            .kept
+            .iter()
+            .cloned()
+            .map(PlannedOutput::Keep)
+            .collect::<Vec<_>>();
+        if let Some(value) = change {
+            let path = self.change_path;
+            outputs.insert(self.change_at, PlannedOutput::Change { value, path });
+        }
+        outputs
+    }
+
+    fn value(&self) -> u64 {
+        self.kept.iter().map(|txout| txout.value.to_sat()).sum()
+    }
+}
+
+impl Replaceable {
+    /// The outputs a replacement spending `inputs` pays at `rate`: the payments and change when
+    /// the change clears dust, the payments alone when it doesn't, or how many sats are missing
+    /// when even that is short.
+    fn fund(
+        &self,
+        master_appkey: MasterAppkey,
+        rate: SatPerKvb,
+        inputs: &[PlannedInput],
+        payments: &Payments,
+    ) -> Result<Vec<PlannedOutput>, u64> {
+        let in_value: u64 = inputs.iter().map(|input| input.txout.value.to_sat()).sum();
+        let fee_paying = |outputs: &[PlannedOutput]| {
+            let txouts = sized(master_appkey, outputs);
+            let vsize = signed_vsize(self.tx.version, self.tx.lock_time, inputs.len(), &txouts);
+            payments.value() + self.required_fee(rate, vsize)
+        };
+
+        let needed = fee_paying(&payments.outputs(Some(0)));
+        if let Some(change) = in_value.checked_sub(needed).filter(|&c| c >= DUST) {
+            return Ok(payments.outputs(Some(change)));
+        }
+        if payments.kept.is_empty() {
+            return Err(needed + DUST - in_value);
+        }
+        let outputs = payments.outputs(None);
+        let needed = fee_paying(&outputs);
+        if in_value >= needed {
+            Ok(outputs)
+        } else {
+            Err(needed - in_value)
+        }
+    }
+
+    /// The inputs and outputs of a replacement at `rate`: the original's own inputs, and as few of
+    /// `extra`, largest first, as it takes to pay the fee.
+    ///
+    /// A coin joins only if it brings the replacement closer to paid, so one worth less than what
+    /// spending it adds to the fee is never spent, and a shortfall reports the least any choice
+    /// leaves. The device cap counts only against a coin that would help.
+    fn fund_adding(
+        &self,
+        master_appkey: MasterAppkey,
+        rate: SatPerKvb,
+        payments: &Payments,
+        extra: Vec<PlannedInput>,
+        max_inputs: usize,
+    ) -> Result<(Vec<PlannedInput>, Vec<PlannedOutput>), FeeBumpError> {
+        let mut inputs = self.inputs.clone();
+        let mut missing = match self.fund(master_appkey, rate, &inputs, payments) {
+            Ok(outputs) => return Ok((inputs, outputs)),
+            Err(short) => short,
+        };
+        for coin in extra {
+            inputs.push(coin);
+            let funded = self.fund(master_appkey, rate, &inputs, payments);
+            if matches!(funded, Err(short) if short >= missing) {
+                inputs.pop();
+                continue;
+            }
+            if inputs.len() > max_inputs {
+                return Err(FeeBumpError::NeedsMoreInputs { max_inputs });
+            }
+            match funded {
+                Ok(outputs) => return Ok((inputs, outputs)),
+                Err(short) => missing = short,
+            }
+        }
+        Err(FeeBumpError::InsufficientFunds { missing })
+    }
+
+    /// The least a replacement of `vsize` may pay at `rate`. A node wants the rate, and on top of
+    /// the fee it displaces, the incremental relay rate for the replacement's own size.
+    fn required_fee(&self, rate: SatPerKvb, vsize: u64) -> u64 {
+        rate.fee(vsize)
+            .max(self.paid.fee + INCREMENTAL_RELAY.fee(vsize))
+    }
+
+    /// A node also wants the replacement's rate above the original's. A rate that isn't can't be
+    /// what the user meant, so it is refused rather than raised.
+    fn check_rate(&self, rate: SatPerKvb) -> Result<(), FeeBumpError> {
+        if self.paid.is_beaten_by(rate) {
+            Ok(())
+        } else {
+            Err(FeeBumpError::FeerateTooLow {
+                paying: self.paid.feerate(),
+            })
+        }
+    }
+
+    /// Nodes refuse a transaction past its size limit, however much it pays.
+    fn check_size(&self, plan: &FeeBumpPlan) -> Result<(), FeeBumpError> {
+        let (vsize, max_vsize) = (plan.vsize, self.max_vsize);
+        if vsize > max_vsize {
+            return Err(FeeBumpError::TooLarge { vsize, max_vsize });
+        }
+        Ok(())
+    }
+
+    fn check_input_cap(&self, max_inputs: usize) -> Result<(), FeeBumpError> {
+        let inputs = self.inputs.len();
+        if inputs > max_inputs {
+            return Err(FeeBumpError::TooManyInputs { inputs, max_inputs });
+        }
+        Ok(())
+    }
+
+    fn plan(
+        &self,
+        master_appkey: MasterAppkey,
+        kind: FeeBumpKind,
+        inputs: Vec<PlannedInput>,
+        outputs: Vec<PlannedOutput>,
+    ) -> Result<FeeBumpPlan> {
+        let added = inputs.len() - self.inputs.len();
+        // An original whose every input is final ignores its locktime, and a replacement's inputs
+        // signal replaceability, which makes a locktime count. Keeping one the original ignored
+        // could leave the replacement unminable, so it keeps only one the original enforced.
+        let lock_time = if self
+            .tx
+            .input
+            .iter()
+            .all(|txin| txin.sequence == Sequence::MAX)
+        {
+            LockTime::ZERO
+        } else {
+            self.tx.lock_time
+        };
+        let plan = FeeBumpPlan::new(
+            master_appkey,
+            kind,
+            self.txid,
+            (self.tx.version, lock_time),
+            inputs,
+            added,
+            outputs,
+            self.paid,
+        )?;
+        self.check_size(&plan)?;
+        Ok(plan)
+    }
+}
+
+impl CoordSuperWallet {
+    /// `txid` as a transaction this wallet can replace: pending, every input ours, signalling
+    /// replaceability, and with nothing pending that spends it.
+    pub(super) fn replaceable(
+        &mut self,
+        master_appkey: MasterAppkey,
+        txid: Txid,
+    ) -> Result<Replaceable, BumpRefusal> {
+        self.lazily_initialize_key(master_appkey);
+        let live = self.live_txs();
+        let tx = pending(&live, txid)?;
+        let inputs = tx
+            .input
+            .iter()
+            .map(|txin| {
+                let outpoint = txin.previous_output;
+                let txout = self.get_txout(outpoint).ok_or(BumpRefusal::ForeignInput)?;
+                let path = self
+                    .spk_path(master_appkey, txout.script_pubkey.clone())
+                    .ok_or(BumpRefusal::ForeignInput)?;
+                Ok(PlannedInput {
+                    path,
+                    outpoint,
+                    txout,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !tx.is_explicitly_rbf() && tx.version != Version(3) {
+            return Err(BumpRefusal::DoesNotSignal);
+        }
+        let spent_by_live = self
+            .tx_graph
+            .graph()
+            .tx_spends(txid)
+            .any(|(_, spenders)| spenders.iter().any(|spender| live.contains_key(spender)));
+        if spent_by_live {
+            return Err(BumpRefusal::HasDescendants);
+        }
+        let in_value: u64 = inputs.iter().map(|input| input.txout.value.to_sat()).sum();
+        let out_value: u64 = tx.output.iter().map(|txout| txout.value.to_sat()).sum();
+        let fee = in_value
+            .checked_sub(out_value)
+            .ok_or(BumpRefusal::FeeUnknown)?;
+        let vsize = tx.vsize() as u64;
+        let has_pending_parent = inputs
+            .iter()
+            .any(|input| matches!(live.get(&input.outpoint.txid), Some((_, false))));
+        let max_vsize = match (tx.version == Version(3), has_pending_parent) {
+            (false, _) => MAX_STANDARD_VSIZE,
+            (true, false) => V3_MAX_VSIZE,
+            (true, true) => V3_CHILD_MAX_VSIZE,
+        };
+        Ok(Replaceable {
+            txid,
+            tx,
+            paid: FeeAndSize { fee, vsize },
+            inputs,
+            max_vsize,
+        })
+    }
+
+    /// Plan a replacement of `txid` that pays every recipient exactly what it paid and the miner
+    /// at `feerate` sat/vB.
+    ///
+    /// The fee comes out of change first. When the change can't cover it, the wallet's largest
+    /// confirmed coins join until they do, since BIP125 lets a replacement add an unconfirmed
+    /// coin only if the original spent it. Change that would be dust goes to the fee. No payment
+    /// is ever lowered or dropped to pay the fee, because the recipient was promised that amount.
+    pub fn plan_increase_fee(
+        &mut self,
+        master_appkey: MasterAppkey,
+        txid: Txid,
+        feerate: f64,
+        max_inputs: Option<usize>,
+    ) -> Result<FeeBumpPlan> {
+        let original = self
+            .replaceable(master_appkey, txid)
+            .map_err(FeeBumpError::from)?;
+        // Refusals no feerate lifts come first, so none is reported as the feerate's.
+        let max_inputs = max_inputs.unwrap_or(usize::MAX);
+        original.check_input_cap(max_inputs)?;
+        let rate = SatPerKvb::from_sat_per_vb(feerate);
+        original.check_rate(rate)?;
+        let payments = self.payments(master_appkey, &original);
+
+        let mut extra = self
+            .unspent_coins(master_appkey)
+            .into_iter()
+            .filter_map(|(coin, confirmed)| confirmed.then_some(coin))
+            .collect::<Vec<_>>();
+        extra.sort_by_key(|coin| Reverse(coin.txout.value));
+        let (inputs, outputs) =
+            original.fund_adding(master_appkey, rate, &payments, extra, max_inputs)?;
+        original.plan(master_appkey, FeeBumpKind::IncreaseFee, inputs, outputs)
+    }
+
+    /// The original's outputs as a replacement keeps them: every payment as it was, and the
+    /// change to take the fee from. Change is the one output on this key's change keychain.
+    /// With two or more, one could be a payment the user sent to a change address, and nothing
+    /// says which, so none is taken for change and every one is kept as it was.
+    fn payments(&self, master_appkey: MasterAppkey, original: &Replaceable) -> Payments {
+        let internal = original
+            .tx
+            .output
+            .iter()
+            .enumerate()
+            .filter_map(|(vout, txout)| {
+                let path = self.spk_path(master_appkey, txout.script_pubkey.clone())?;
+                is_change(&path).then_some((vout, path))
+            })
+            .collect::<Vec<_>>();
+        let change = match internal[..] {
+            [only] => Some(only),
+            _ => None,
+        };
+        // A new change output goes last. A send puts change first, but last moves none of the
+        // outputs the original is known by.
+        let (change_at, change_path) = match change {
+            Some((vout, path)) => (vout, Some(path)),
+            None => (original.tx.output.len(), None),
+        };
+        let kept = original
+            .tx
+            .output
+            .iter()
+            .enumerate()
+            .filter(|&(vout, _)| vout != change_at)
+            .map(|(_, txout)| txout.clone())
+            .collect();
+        Payments {
+            kept,
+            change_at,
+            change_path,
+        }
+    }
+
+    /// The commit-time check for a replacement: the original is still replaceable, the plan still
+    /// fits its size limit, and every coin the plan adds is still a confirmed, unspent coin of
+    /// this wallet.
+    pub(super) fn check_replacement_inputs(&mut self, plan: &FeeBumpPlan) -> Result<()> {
+        let original = self
+            .replaceable(plan.master_appkey, plan.target)
+            .map_err(FeeBumpError::from)?;
+        let own = original.inputs.len();
+        if plan.inputs.get(..own) != Some(&original.inputs[..]) {
+            return Err(anyhow!(
+                "the plan no longer spends what the original spends"
+            ));
+        }
+        // Whether the original has a pending parent, and so how large a version 3 replacement
+        // may grow, can change too.
+        original.check_size(plan)?;
+        let added = &plan.inputs[own..];
+        let confirmed = self
+            .unspent_coins(plan.master_appkey)
+            .into_iter()
+            .filter_map(|(coin, confirmed)| confirmed.then_some(coin.outpoint))
+            .collect::<HashSet<OutPoint>>();
+        if let Some(gone) = added
+            .iter()
+            .find(|coin| !confirmed.contains(&coin.outpoint))
+        {
+            return Err(anyhow!(
+                "{} is no longer a confirmed coin this wallet can spend",
+                gone.outpoint
+            ));
+        }
+        Ok(())
+    }
+}
