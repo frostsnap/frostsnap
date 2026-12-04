@@ -151,6 +151,22 @@ fn ceremony_blocking_upgrade(
     })
 }
 
+/// Names the type of `value`, such as a protocol built around a closure, so it can be found on
+/// the UI stack later.
+fn type_of<T>(_value: &T) -> std::marker::PhantomData<T> {
+    std::marker::PhantomData
+}
+
+/// Cancels the protocol on the UI stack whose type [`type_of`] named.
+fn cancel_protocol_of<T: UiProtocol>(
+    ui_stack: &Mutex<UiStack>,
+    _type: std::marker::PhantomData<T>,
+) {
+    if let Some(protocol) = ui_stack.lock().unwrap().get_mut::<T>() {
+        protocol.cancel();
+    }
+}
+
 fn best_nonce_stream(coordinator: &FrostCoordinator, id: DeviceId) -> u32 {
     coordinator
         .nonces_available(id)
@@ -1406,6 +1422,86 @@ impl FfiCoordinator {
 
             self.emit_key_state();
         }
+    }
+
+    /// Has a device save the backup it was just given for a remote recovery lobby, and keeps the
+    /// device's name, so the share it posts survives a cancel, a restart or an unplug before the
+    /// lobby finishes. Fails when the device doesn't confirm the save.
+    // XXX: Cannot be called during another UI protocol
+    pub fn tell_device_to_save_physical_backup_for_remote(
+        &self,
+        phase: PhysicalBackupPhase,
+        device_name: String,
+    ) -> Result<()> {
+        // The waiter goes on the stack before the save goes out, so a fast answer can't reach
+        // the open backup entry first and leave the waiter with nothing to hear.
+        let (waiter_protocol, waiter) = WaitForToUserMessage::new([phase.from], move |to_user| {
+            matches!(
+                &to_user,
+                CoordinatorToUserMessage::Restoration(
+                    ToUserRestoration::RemotePhysicalBackupSaved {
+                        device_id,
+                        share_index,
+                    }
+                ) if *device_id == phase.from && *share_index == phase.backup.share_image.index
+            )
+        });
+        let waiter_type = type_of(&waiter_protocol);
+        self.start_protocol(waiter_protocol);
+        {
+            // Checked once the waiter is on the stack, so an unplug either shows up here or
+            // reaches the waiter. `coordinator` stays held from the check until the save is
+            // queued, so the worker can't handle an unplug in between. A device unplugged after
+            // it entered the backup lost the backup, and a save it can't carry out would make the
+            // device fail. Locks `coordinator`, then `ui_stack`, then `device_list`.
+            let mut coord = self.coordinator.lock().unwrap();
+            let holds_backup = self
+                .ui_stack
+                .lock()
+                .unwrap()
+                .get_mut::<EnterPhysicalBackup>()
+                .is_some_and(|entry| entry.holds_entered_backup(phase.from))
+                && self
+                    .device_list
+                    .lock()
+                    .unwrap()
+                    .get_device(phase.from)
+                    .is_some();
+            if !holds_backup {
+                drop(coord);
+                cancel_protocol_of(&self.ui_stack, waiter_type);
+                return Err(anyhow!(
+                    "The device was unplugged, so it no longer holds the backup. Enter the backup again."
+                ));
+            }
+            let messages = coord
+                .MUTATE_NO_PERSIST()
+                .tell_device_to_save_physical_backup_for_remote(phase);
+            self.usb_sender.send_from_core(messages);
+        }
+
+        if !waiter.recv().expect("unreachable") {
+            return Err(anyhow!(
+                "The device didn't save the backup. Plug it in and try again."
+            ));
+        }
+        {
+            let mut db = self.db.lock().unwrap();
+            self.commit_device_name_locally(&mut db, phase.from, &device_name);
+        }
+        if let Some(entry) = self
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+        {
+            entry.backup_saved(phase.from);
+        }
+        self.device_list.lock().unwrap().set_recovery_mode(
+            phase.from,
+            api::device_list::RecoveryMode::On { pending: vec![] },
+        );
+        Ok(())
     }
 
     /// This is for telling a device that a physical backup it just entered is ready to be used

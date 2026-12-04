@@ -106,6 +106,7 @@ class FakeProtocol extends RecoveryProtocol {
   final created = <RestorationId>[];
   final cancelled = <RestorationId>[];
   final saves = <RestorationId>[];
+  final remoteSaves = <String>[];
   Completer<RestorePhysicalBackupError?>? check;
   Completer<void>? save;
 
@@ -165,6 +166,16 @@ class FakeProtocol extends RecoveryProtocol {
   @override
   Future<void> cancelRestoration(RestorationId restorationId) async =>
       cancelled.add(restorationId);
+
+  @override
+  Future<void> tellDeviceToSavePhysicalBackupForRemote({
+    required PhysicalBackupPhase phase,
+    required String deviceName,
+  }) {
+    remoteSaves.add(deviceName);
+    save = Completer();
+    return save!.future;
+  }
 }
 
 class Harness {
@@ -529,6 +540,51 @@ void main() {
       expect(ctrl.outcome, isA<RecoveryFlowDismissed>());
       expect(h.protocol.backupEvents!.hasListener, isFalse);
       ctrl.dispose();
+    });
+  });
+
+  group('remote lobby save', () {
+    Future<(Harness, Future<void>)> enterBackup() async {
+      final h = Harness(
+        context: const RecoveryContext.remoteLobby(),
+        initialStage: const RecoveryFlowStage.enterDeviceName(),
+      );
+      h.controller.submitDeviceName('frosty');
+      h.protocol.backupEvents!.add(
+        EnterPhysicalBackupState(
+          deviceId: deviceId(1),
+          entered: StubPhysicalBackupPhase(),
+          saved: false,
+        ),
+      );
+      await pumpEventQueue();
+      final saving = h.controller.completeBackupEntry();
+      await pumpEventQueue();
+      return (h, saving);
+    }
+
+    test('the device saves the backup before the share goes out', () async {
+      final (h, saving) = await enterBackup();
+      expect(h.protocol.remoteSaves, ['frosty']);
+      expect(h.controller.outcome, isNull, reason: 'no share before the save');
+
+      h.protocol.save!.complete();
+      await saving;
+      final outcome = h.controller.outcome;
+      expect(outcome, isA<RecoveryFlowRemoteShare>());
+      final result = (outcome as RecoveryFlowRemoteShare).result;
+      expect((result as RemoteShareResultPhysicalBackup).deviceName, 'frosty');
+      h.controller.dispose();
+    });
+
+    test('a save that fails posts no share and shows why', () async {
+      final (h, saving) = await enterBackup();
+      h.protocol.save!.completeError(StateError('device went away'));
+      await saving;
+
+      expect(h.controller.outcome, isNull);
+      expect(h.controller.stage, isA<ErrorStage>());
+      h.controller.dispose();
     });
   });
 

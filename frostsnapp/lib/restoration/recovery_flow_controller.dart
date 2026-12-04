@@ -60,6 +60,14 @@ class RecoveryProtocol {
 
   Future<void> cancelRestoration(RestorationId restorationId) =>
       coord.cancelRestoration(restorationId: restorationId);
+
+  Future<void> tellDeviceToSavePhysicalBackupForRemote({
+    required PhysicalBackupPhase phase,
+    required String deviceName,
+  }) => coord.tellDeviceToSavePhysicalBackupForRemote(
+    phase: phase,
+    deviceName: deviceName,
+  );
 }
 
 /// Resolves the key of an existing wallet, or returns null once it has told
@@ -594,9 +602,15 @@ class RecoveryFlowController extends ChangeNotifier {
           );
 
         case RemoteLobbyContext():
-          // No coordinator write and no local validation — the lobby fold
-          // verifies share compatibility at Finish. The device stays in
-          // recovery mode holding the backup until post-finalize consolidation.
+          // The lobby checks the share at Finish, so nothing is checked here. The device holds
+          // the backup only in memory until it saves it, and a cancel, a restart or an unplug
+          // would lose a share already posted. It saves the backup before the share goes out,
+          // and consolidates it once the lobby recovers the key.
+          await _protocol.tellDeviceToSavePhysicalBackupForRemote(
+            phase: phase,
+            deviceName: deviceName,
+          );
+          if (!current()) return;
           _end(
             RecoveryFlowRemoteShare(
               RemoteShareResultPhysicalBackup(

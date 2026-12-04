@@ -51,6 +51,12 @@ class _FakeProtocol extends RecoveryProtocol {
   @override
   Stream<EnterPhysicalBackupState> enterPhysicalBackup(DeviceId device) =>
       const Stream<EnterPhysicalBackupState>.empty();
+
+  @override
+  Future<void> tellDeviceToSavePhysicalBackupForRemote({
+    required PhysicalBackupPhase phase,
+    required String deviceName,
+  }) async {}
 }
 
 class _StubRecoverShare implements RecoverShare {

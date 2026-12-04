@@ -222,6 +222,17 @@ impl super::coordinator::Coordinator {
             .tell_device_to_save_physical_backup(*phase, restoration_id, device_name)
     }
 
+    /// Has a device save the backup it was just given for a remote recovery lobby, before the
+    /// app posts its share. Fails when the device doesn't confirm the save.
+    pub fn tell_device_to_save_physical_backup_for_remote(
+        &self,
+        phase: &PhysicalBackupPhase,
+        device_name: String,
+    ) -> Result<()> {
+        self.0
+            .tell_device_to_save_physical_backup_for_remote(*phase, device_name)
+    }
+
     pub fn tell_device_to_consolidate_physical_backup(
         &self,
         access_structure_ref: AccessStructureRef,

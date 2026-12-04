@@ -15,6 +15,8 @@ pub struct EnterPhysicalBackup {
     connected: bool,
     entered: Option<restoration::PhysicalBackupPhase>,
     saved: bool,
+    /// Set once another protocol took the device's save. A closed entry sends no more states.
+    closed: bool,
     abort: Option<String>,
 }
 
@@ -29,11 +31,34 @@ impl EnterPhysicalBackup {
             connected: false,
             entered: None,
             saved: false,
+            closed: false,
             abort: None,
         }
     }
 
+    /// Whether `device_id` entered a backup here that it still holds: the entry wasn't aborted, as
+    /// on an unplug, which powers the device off and loses the backup.
+    pub fn holds_entered_backup(&self, device_id: DeviceId) -> bool {
+        device_id == self.chosen_device && self.entered.is_some() && self.abort.is_none()
+    }
+
+    /// Records that the chosen device saved its backup, when another protocol waited for the
+    /// device's answer and took the message. Without this the entry stays open, and aborting it
+    /// later sends every device a cancel. The caller acts on the save itself, and the entry sends
+    /// no more states. A saved state makes the sink take the device list and the coordinator, and
+    /// until the worker's next cleanup the entry can hear of a device or an abort from a caller
+    /// that holds either lock.
+    pub fn backup_saved(&mut self, device_id: DeviceId) {
+        if device_id == self.chosen_device {
+            self.saved = true;
+            self.closed = true;
+        }
+    }
+
     pub fn emit_state(&self) {
+        if self.closed {
+            return;
+        }
         self.sink.send(EnterPhysicalBackupState {
             device_id: self.chosen_device,
             entered: self.entered,
@@ -116,7 +141,8 @@ impl UiProtocol for EnterPhysicalBackup {
                 true
             }
             CoordinatorToUserMessage::Restoration(
-                restoration::ToUserRestoration::PhysicalBackupSaved { device_id, .. },
+                restoration::ToUserRestoration::PhysicalBackupSaved { device_id, .. }
+                | restoration::ToUserRestoration::RemotePhysicalBackupSaved { device_id, .. },
             ) if device_id == self.chosen_device => {
                 self.saved = true;
                 self.emit_state();
@@ -154,6 +180,79 @@ mod tests {
         assert_eq!(
             states.lock().unwrap().last().cloned().flatten().as_deref(),
             Some("Saving failed")
+        );
+    }
+
+    #[test]
+    fn a_save_another_protocol_waited_for_completes_the_entry() {
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let seen = states.clone();
+        let sink = ().inspect(move |state: &EnterPhysicalBackupState| {
+            seen.lock().unwrap().push(state.saved)
+        });
+        let mut entry = EnterPhysicalBackup::new(sink, DeviceId([2; 33]));
+
+        entry.backup_saved(DeviceId([3; 33]));
+        assert!(entry.is_complete().is_none(), "another device's save");
+
+        entry.backup_saved(DeviceId([2; 33]));
+        assert!(matches!(
+            entry.is_complete(),
+            Some(crate::Completion::Success)
+        ));
+        assert!(
+            states.lock().unwrap().is_empty(),
+            "the sink isn't called under the stack's lock"
+        );
+        entry.connected(DeviceId([3; 33]), crate::DeviceMode::Ready);
+        entry.disconnected(DeviceId([2; 33]));
+        entry.abort_with("Saving failed");
+        assert!(
+            states.lock().unwrap().is_empty(),
+            "a saved entry calls no sink when it hears of a device or an abort"
+        );
+        assert!(matches!(
+            entry.is_complete(),
+            Some(crate::Completion::Success)
+        ));
+    }
+
+    #[test]
+    fn an_entry_holds_its_backup_until_the_device_is_unplugged() {
+        use frostsnap_core::coordinator::restoration::PhysicalBackupPhase;
+        use frostsnap_core::message::EnteredPhysicalBackup;
+        use frostsnap_core::schnorr_fun::frost::ShareImage;
+        use frostsnap_core::schnorr_fun::fun::{marker::*, Point};
+
+        let device = DeviceId([2; 33]);
+        let mut entry = EnterPhysicalBackup::new((), device);
+        entry.connected(device, crate::DeviceMode::Ready);
+        assert!(!entry.holds_entered_backup(device), "nothing entered yet");
+
+        let phase = PhysicalBackupPhase {
+            backup: EnteredPhysicalBackup {
+                enter_physical_id: entry.enter_physical_id,
+                share_image: ShareImage {
+                    index: frostsnap_core::schnorr_fun::frost::ShareIndex::from(
+                        core::num::NonZeroU32::new(1).unwrap(),
+                    ),
+                    image: Point::<Normal, Public, Zero>::zero(),
+                },
+            },
+            from: device,
+        };
+        assert!(
+            entry.process_to_user_message(CoordinatorToUserMessage::Restoration(
+                restoration::ToUserRestoration::PhysicalBackupEntered(Box::new(phase)),
+            ))
+        );
+        assert!(entry.holds_entered_backup(device));
+        assert!(!entry.holds_entered_backup(DeviceId([3; 33])));
+
+        entry.disconnected(device);
+        assert!(
+            !entry.holds_entered_backup(device),
+            "an unplug loses the backup"
         );
     }
 }
