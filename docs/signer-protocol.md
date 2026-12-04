@@ -221,7 +221,10 @@ app too old for any signer and one too old for the signer's protocol version.
 `frostsnap_comms::DeviceName`. A third-party signer's name MUST follow the announcement's rule, with
 14 bytes as the limit. It MUST be printable ASCII with no space at either end
 (`validate_signer_name`). The app ignores a name that breaks the rule, and doesn't register the
-signer under that name. Names the app gives meet it already: its name field takes only letters,
+signer under that name. It checks the name as the signer sent it (`name_as_sent`), so it ignores a
+name over 14 bytes rather than cut it to fit, the way decoding cuts a long name from Frostsnap
+firmware. It also ignores a `SetName` sent outside `EncapsV0`, because that form can't be checked
+before the cut. Names the app gives meet the rule already: its name field takes only letters,
 digits, spaces, `_`, `-` and apostrophes, and trims the ends.
 
 The app lists a signer once it asks for a name or gives its name. It registers a signer only once it

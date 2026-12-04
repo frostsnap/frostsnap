@@ -10,7 +10,7 @@ use crate::{FramedSerialPort, PortDesc, Serial};
 use anyhow::anyhow;
 use frostsnap_comms::genuine_check;
 use frostsnap_comms::signer_protocol::{
-    validate_signer_name, SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS,
+    name_as_sent, validate_signer_name, SignerAnnouncement, SUPPORTED_SIGNER_PROTOCOLS,
 };
 use frostsnap_comms::DeviceName;
 use frostsnap_comms::{CommsMisc, Downstream, ReceiveSerial};
@@ -531,6 +531,7 @@ impl UsbSerialManager {
                 self.disconnect(port_name, device_changes);
             }
             ReceiveSerial::Message(message) => {
+                let sent_name = name_as_sent(&message.body);
                 match message.body.decode() {
                     Err(e) => {
                         event!(
@@ -643,12 +644,20 @@ impl UsbSerialManager {
                                 };
                                 // A third-party signer's name is shown beside what it announced
                                 // and in messages to the user, so it follows the same rule.
+                                // Decoding cut it to fit, so it's checked as the signer sent it:
+                                // a name too long is refused, not registered cut.
                                 if device_port.identity.is_third_party() {
-                                    if let Err(e) = validate_signer_name(&name_string) {
+                                    let checked = match &sent_name {
+                                        Some(sent) => {
+                                            validate_signer_name(sent).map_err(|e| e.to_string())
+                                        }
+                                        None => Err("it wasn't sent as EncapsV0".to_string()),
+                                    };
+                                    if let Err(error) = checked {
                                         event!(
                                             Level::WARN,
                                             from = message.from.to_string(),
-                                            error = e.to_string(),
+                                            error,
                                             "ignoring a signer's name that can't be shown"
                                         );
                                         return;

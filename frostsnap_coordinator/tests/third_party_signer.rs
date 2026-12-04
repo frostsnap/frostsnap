@@ -10,6 +10,7 @@ use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
 use frostsnap_coordinator::frostsnap_comms::{
     genuine_check, CommsMisc, CoordinatorSendBody, CoordinatorSendMessage,
     CoordinatorUpgradeMessage, DeviceName, DeviceSendBody, GenuineChallenge, Sha256Digest,
+    WireDeviceSendBody, BINCODE_CONFIG,
 };
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
 use frostsnap_coordinator::frostsnap_core::DeviceId;
@@ -1036,4 +1037,71 @@ fn a_signer_name_that_cant_be_shown_is_refused() {
         DeviceSendBody::SetName { name: spaced },
     );
     assert!(name_change(&poll(&mut manager), device));
+}
+
+/// `SetName` as wire bytes, so the name can be too long for a `DeviceName`. `EncapsV0` is the form a
+/// signer must send. The bare form is older Frostsnap firmware's.
+fn set_name_bytes(name: &str, encapsulated: bool) -> Vec<u8> {
+    const SET_NAME: u32 = 3; // in both DeviceSendBody and WireDeviceSendBody
+    const ENCAPS_V0: u32 = 7;
+    let set_name = bincode::encode_to_vec((SET_NAME, name), BINCODE_CONFIG).unwrap();
+    if encapsulated {
+        bincode::encode_to_vec((ENCAPS_V0, set_name), BINCODE_CONFIG).unwrap()
+    } else {
+        set_name
+    }
+}
+
+/// Decoding cuts a name too long for a `DeviceName` to fit, and Frostsnap firmware's names keep
+/// that cut. A third-party signer's name is checked as it was sent, so a long one is refused rather
+/// than registered under a name the signer never gave. A name sent outside `EncapsV0` can't be
+/// checked that way, so it's refused as well.
+#[test]
+fn a_signer_name_too_long_is_refused_not_cut() {
+    let ports = FakePorts::default();
+    let (signer_id, device) = (new_id(), new_id());
+    ports.plug(
+        signer_port("signer"),
+        vec![signer(signer_id, acme(SIGNER_PROTOCOL_V1))],
+    );
+    ports.plug(frostsnap_port("frostsnap"), vec![frostsnap(device)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    let set_bob = WireDeviceSendBody::from(DeviceSendBody::SetName { name: bob() });
+    assert_eq!(
+        set_name_bytes("Bob", true),
+        bincode::encode_to_vec(set_bob, BINCODE_CONFIG).unwrap()
+    );
+
+    for (name, encapsulated) in [
+        ("Vault Master 3000", true),
+        ("Vault Master 3000", false),
+        ("Bob", false),
+    ] {
+        ports.say_bytes("signer", signer_id, &set_name_bytes(name, encapsulated));
+        let changes = poll(&mut manager);
+        assert!(
+            !name_change(&changes, signer_id),
+            "{name:?}, encapsulated {encapsulated}: {changes:?}"
+        );
+    }
+    assert!(registered(
+        &name_it(&ports, &mut manager, "signer", signer_id, "Bob"),
+        signer_id
+    ));
+
+    ports.say_bytes(
+        "frostsnap",
+        device,
+        &set_name_bytes("Vault Master 3000", true),
+    );
+    let changes = poll(&mut manager);
+    assert!(
+        changes.iter().any(|c| matches!(
+            c,
+            DeviceChange::NameChange { id, name } if *id == device && name == "Vault Master 3"
+        )),
+        "{changes:?}"
+    );
 }

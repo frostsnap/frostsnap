@@ -130,6 +130,16 @@ impl FakePorts {
         self.state(port).lock().unwrap().push_message(from, body);
     }
 
+    /// Has `from` on `port` send a body given as its wire bytes next, for one the typed messages
+    /// can't hold.
+    pub fn say_bytes(&self, port: &str, from: DeviceId, body: &[u8]) {
+        const MESSAGE_FRAME: u8 = 0x01; // ReceiveSerial::Message
+        let mut frame = vec![MESSAGE_FRAME];
+        frame.extend(bincode::encode_to_vec(from, BINCODE_CONFIG).unwrap());
+        frame.extend_from_slice(body);
+        self.state(port).lock().unwrap().to_read.extend(frame);
+    }
+
     fn state(&self, port: &str) -> SharedPortState {
         self.ports.lock().unwrap()[port].1.clone()
     }

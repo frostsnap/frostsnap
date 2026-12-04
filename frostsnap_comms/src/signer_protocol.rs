@@ -2,7 +2,7 @@
 //! is. `docs/signer-protocol.md` is the written form; the tests below pin its bytes.
 
 use crate::firmware_version::FirmwareFeatures;
-use crate::DEVICE_NAME_MAX_LENGTH;
+use crate::{EncapsBody, WireDeviceSendBody, BINCODE_CONFIG, DEVICE_NAME_MAX_LENGTH};
 use alloc::string::String;
 
 /// A version of the signer protocol. It numbers the protocol from here on; Frostsnap firmware is
@@ -98,6 +98,26 @@ impl SignerAnnouncement {
 /// it and in messages to the user. At most [`DEVICE_NAME_MAX_LENGTH`] bytes.
 pub fn validate_signer_name(name: &str) -> Result<(), AnnouncementError> {
     check_shown_text("name", name, DEVICE_NAME_MAX_LENGTH)
+}
+
+/// `DeviceSendBody::SetName`'s bincode index. The tests pin it with the rest of the protocol's
+/// bytes.
+const SET_NAME_INDEX: u32 = 3;
+
+/// The name in a `SetName` body as it was sent. Decoding a [`DeviceName`](crate::DeviceName) cuts a
+/// long name to fit, which Frostsnap firmware's names have always relied on, so a third-party
+/// signer's name is read here, before the cut, to be checked with [`validate_signer_name`]. `None`
+/// unless the body is a `SetName` sent as `EncapsV0`, the only form the signer protocol allows.
+pub fn name_as_sent(body: &WireDeviceSendBody) -> Option<String> {
+    let WireDeviceSendBody::EncapsV0(EncapsBody(bytes)) = body else {
+        return None;
+    };
+    let (index, index_len): (u32, _) = bincode::decode_from_slice(bytes, BINCODE_CONFIG).ok()?;
+    if index != SET_NAME_INDEX {
+        return None;
+    }
+    let (name, _) = bincode::decode_from_slice(&bytes[index_len..], BINCODE_CONFIG).ok()?;
+    Some(name)
 }
 
 fn check_shown_text(
@@ -438,6 +458,36 @@ mod test {
                 "{bad:?}"
             );
         }
+    }
+
+    /// Decoding cuts a name too long for a `DeviceName`, and Frostsnap firmware's names keep that
+    /// cut. A signer's name is read before the cut, so the app can refuse a long one.
+    #[test]
+    fn a_name_is_read_as_sent() {
+        let long = "Vault Master 3000";
+        let mut set_name = vec![0x03, long.len() as u8]; // DeviceSendBody::SetName, then the name
+        set_name.extend(long.as_bytes());
+        let sent = WireDeviceSendBody::EncapsV0(EncapsBody(set_name));
+        assert_eq!(name_as_sent(&sent).as_deref(), Some(long));
+        assert_eq!(
+            validate_signer_name(long),
+            Err(AnnouncementError::TooLong("name"))
+        );
+        assert!(matches!(
+            sent.decode(),
+            Ok(DeviceSendBody::SetName { name }) if name.as_str() == "Vault Master 3"
+        ));
+
+        let bob = DeviceName::try_from("Bob").unwrap();
+        let set_bob = DeviceSendBody::SetName { name: bob.clone() };
+        assert_eq!(
+            name_as_sent(&WireDeviceSendBody::from(set_bob)).as_deref(),
+            Some("Bob")
+        );
+        let not_encapsulated = WireDeviceSendBody::SetName { name: bob };
+        assert_eq!(name_as_sent(&not_encapsulated), None);
+        let need_name = WireDeviceSendBody::from(DeviceSendBody::NeedName);
+        assert_eq!(name_as_sent(&need_name), None);
     }
 
     #[test]
