@@ -700,9 +700,10 @@ pub struct RemoteSignRandomness(pub [u8; 32]);
 Any channel member may publish a `Request`, with no `e` tags.
 
 - `sign_task` is a `core::WireSignTask`.
-  - `0x00` `Test { message: String }` works with any `KeyPurpose`. It signs under the application
-    key `m/0` with no further tweak, and the signed message is `"frostsnap-test"` zero-padded to 33
-    bytes followed by the UTF-8 bytes of `message`.
+  - `0x00` `Test { message: String }` works with any `KeyPurpose`. It signs under the x-only key of
+    `m/0/1`, the application key's child at `AppTweakKind::TestMessage = 1`, with no further tweak.
+    The signed message is `"frostsnap-test"` zero-padded to 33 bytes followed by the UTF-8 bytes of
+    `message`.
   - `0x01` `Nostr { event: Box<core::nostr::UnsignedEvent> }` requires `KeyPurpose::Nostr`. Its
     `UnsignedEvent` is encoded through serde (`#[bincode(with_serde)]`) with the layout below. On
     `7100ee45`, `WireSignTask::check` checks only the purpose. It signs the wire `event.hash_bytes`
