@@ -1,0 +1,129 @@
+//! Why a bump can't be offered or planned, in words the app shows as they are.
+
+use std::fmt;
+
+/// Why a transaction can't be bumped a given way, whatever the feerate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BumpRefusal {
+    /// The wallet holds no pending transaction with this txid. It never saw one, or one has
+    /// replaced it.
+    NotFound,
+    Confirmed,
+    /// An input isn't this wallet's, so this wallet can't sign a replacement alone.
+    ForeignInput,
+    /// No input signals BIP125 and it isn't version 3, so nodes keep the original.
+    DoesNotSignal,
+    /// A later transaction spends one of its outputs. Replacing it would drop that one too, so
+    /// the later transaction is the one to bump.
+    HasDescendants,
+    /// It spends a coin the wallet can't value, or pays out more than it spends, so what it pays
+    /// is unknown.
+    FeeUnknown,
+}
+
+impl fmt::Display for BumpRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            BumpRefusal::NotFound => "This transaction isn't pending in this wallet anymore.",
+            BumpRefusal::Confirmed => "This transaction is already confirmed.",
+            BumpRefusal::ForeignInput => {
+                "This transaction spends a coin from another wallet, so this wallet can't \
+                 replace it alone."
+            }
+            BumpRefusal::DoesNotSignal => {
+                "This transaction didn't signal replace-by-fee, so the network won't accept a \
+                 replacement."
+            }
+            BumpRefusal::HasDescendants => {
+                "A later transaction spends this transaction's coins, and replacing this one \
+                 would cancel the later transaction too."
+            }
+            BumpRefusal::FeeUnknown => {
+                "This wallet can't tell what fee this transaction pays, because it doesn't know \
+                 every coin the transaction spends."
+            }
+        })
+    }
+}
+
+/// Why a bump couldn't be planned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FeeBumpError {
+    Refused(BumpRefusal),
+    /// The rate isn't above what the transaction already pays, in sat/vB.
+    FeerateTooLow {
+        paying: f64,
+    },
+    /// The change and the wallet's confirmed coins are `missing` sats short of the higher fee.
+    InsufficientFunds {
+        missing: u64,
+    },
+    /// The transaction spends more coins than the devices can sign at once.
+    TooManyInputs {
+        inputs: usize,
+        max_inputs: usize,
+    },
+    /// Paying the fee needs more coins than the devices can sign at once.
+    NeedsMoreInputs {
+        max_inputs: usize,
+    },
+    /// A replacement would be `vsize` vB, over the `max_vsize` nodes allow it.
+    TooLarge {
+        vsize: u64,
+        max_vsize: u64,
+    },
+}
+
+impl FeeBumpError {
+    /// Whether a different feerate could plan what this one refused.
+    pub fn rate_dependent(&self) -> bool {
+        match self {
+            FeeBumpError::FeerateTooLow { .. }
+            | FeeBumpError::InsufficientFunds { .. }
+            | FeeBumpError::NeedsMoreInputs { .. }
+            | FeeBumpError::TooLarge { .. } => true,
+            FeeBumpError::Refused(_) | FeeBumpError::TooManyInputs { .. } => false,
+        }
+    }
+}
+
+impl fmt::Display for FeeBumpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            FeeBumpError::Refused(refusal) => refusal.fmt(f),
+            FeeBumpError::FeerateTooLow { paying } => write!(
+                f,
+                "This transaction already pays {paying:.1} sat/vB. Pick a higher feerate."
+            ),
+            FeeBumpError::InsufficientFunds { missing } => write!(
+                f,
+                "The change and your confirmed coins are {missing} sat short of this fee. Pick \
+                 a lower feerate."
+            ),
+            FeeBumpError::TooManyInputs { inputs, max_inputs } => write!(
+                f,
+                "This transaction spends {inputs} coin{}, and your devices can only sign \
+                 {max_inputs} at a time right now.",
+                if inputs == 1 { "" } else { "s" }
+            ),
+            FeeBumpError::NeedsMoreInputs { max_inputs } => write!(
+                f,
+                "Paying this fee needs more coins than the {max_inputs} your devices can sign at \
+                 a time right now. Pick a lower feerate."
+            ),
+            FeeBumpError::TooLarge { vsize, max_vsize } => write!(
+                f,
+                "The replacement would be {vsize} vB, and the network takes this transaction \
+                 only up to {max_vsize} vB. Pick a lower feerate."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FeeBumpError {}
+
+impl From<BumpRefusal> for FeeBumpError {
+    fn from(refusal: BumpRefusal) -> Self {
+        FeeBumpError::Refused(refusal)
+    }
+}

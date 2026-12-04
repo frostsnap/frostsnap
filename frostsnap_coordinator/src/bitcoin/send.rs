@@ -779,8 +779,9 @@ impl CoordSuperWallet {
         SendPlan::new(master_appkey, coins, vec![], Some(change_value), fee)
     }
 
-    /// Turn a [`SendPlan`] into a signable template. This is the wallet's single change-address
-    /// allocation point: the lowest revealed-unused index not in `reserved_change`, revealing
+    /// Turn a [`SendPlan`] into a signable template. Its change comes from
+    /// [`Self::allocate_change`], the wallet's single change-address allocation point: the
+    /// lowest revealed-unused index not in `reserved_change`, revealing
     /// fresh only when nothing passes. `reserved_change` is the caller's view of in-flight
     /// reservations (see [`FrostCoordinator::reserved_change_indices`]); the wallet stores
     /// nothing. A fresh reveal cannot collide with it, since reservations come from committed
@@ -823,36 +824,12 @@ impl CoordSuperWallet {
         }
 
         if let Some(value) = plan.change_value {
-            let internal = (plan.master_appkey, BitcoinAccountKeychain::internal());
-            let reserved: BTreeSet<u32> = reserved_change.into_iter().collect();
-            let mut db = self.db.lock().unwrap();
-            let index = self.tx_graph.mutate(&mut db, |tx_graph| {
-                let unreserved = tx_graph
-                    .index
-                    .unused_keychain_spks(internal)
-                    .map(|(index, _)| index)
-                    .find(|index| !reserved.contains(index));
-                Ok(match unreserved {
-                    Some(index) => (index, keychain_txout::ChangeSet::default()),
-                    None => {
-                        let ((index, _spk), changeset) = tx_graph
-                            .index
-                            .reveal_next_spk(internal)
-                            .expect("keychain initialized: we are spending from this wallet");
-                        (index, changeset)
-                    }
-                })
-            })?;
-
+            let bip32_path = self.allocate_change(plan.master_appkey, reserved_change)?;
             template.push_owned_output(
                 Amount::from_sat(value),
                 LocalSpk {
                     master_appkey: plan.master_appkey,
-                    bip32_path: BitcoinBip32Path {
-                        account_keychain: BitcoinAccountKeychain::internal(),
-                        index: NormalIndex::new(index)
-                            .expect("bdk never reveals a change spk past BIP32_MAX_INDEX"),
-                    },
+                    bip32_path,
                 },
             );
         }
@@ -879,6 +856,43 @@ impl CoordSuperWallet {
         }
 
         Ok(template)
+    }
+
+    /// The change address a new transaction pays back to: the lowest revealed-unused internal
+    /// index not in `reserved_change`, revealing fresh only when nothing passes. Every change
+    /// output the wallet builds, a send's or a fee bump's, takes its address here, so two
+    /// in-flight transactions never pay change to one address. [`Self::commit_send`] says where
+    /// `reserved_change` comes from.
+    pub(super) fn allocate_change(
+        &mut self,
+        master_appkey: MasterAppkey,
+        reserved_change: impl IntoIterator<Item = u32>,
+    ) -> Result<BitcoinBip32Path> {
+        let internal = (master_appkey, BitcoinAccountKeychain::internal());
+        let reserved: BTreeSet<u32> = reserved_change.into_iter().collect();
+        let mut db = self.db.lock().unwrap();
+        let index = self.tx_graph.mutate(&mut db, |tx_graph| {
+            let unreserved = tx_graph
+                .index
+                .unused_keychain_spks(internal)
+                .map(|(index, _)| index)
+                .find(|index| !reserved.contains(index));
+            Ok(match unreserved {
+                Some(index) => (index, keychain_txout::ChangeSet::default()),
+                None => {
+                    let ((index, _spk), changeset) = tx_graph
+                        .index
+                        .reveal_next_spk(internal)
+                        .expect("keychain initialized: we are spending from this wallet");
+                    (index, changeset)
+                }
+            })
+        })?;
+        Ok(BitcoinBip32Path {
+            account_keychain: BitcoinAccountKeychain::internal(),
+            index: NormalIndex::new(index)
+                .expect("bdk never reveals a change spk past BIP32_MAX_INDEX"),
+        })
     }
 }
 #[cfg(test)]
