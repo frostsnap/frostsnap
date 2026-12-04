@@ -1230,6 +1230,11 @@ void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
     },
     child: Text('Save PSBT'),
   );
+  final copyButton = CopyTapTarget(
+    data: psbtToBase64(psbt: psbt),
+    builder: (context, onCopy, _) =>
+        TextButton(onPressed: onCopy, child: Text('Copy PSBT')),
+  );
   final doneButton = FilledButton(
     onPressed: () => Navigator.pop(context),
     child: Text('Done'),
@@ -1251,6 +1256,7 @@ void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
               spacing: 16,
               children: [
                 AspectRatio(aspectRatio: 1, child: animatedQr),
+                copyButton,
                 saveButton,
                 doneButton,
               ],
