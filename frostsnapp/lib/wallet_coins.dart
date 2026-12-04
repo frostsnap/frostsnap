@@ -45,6 +45,10 @@ class CoinTile extends StatelessWidget {
   /// A line under the tags saying why the row is the way it is.
   final String? note;
 
+  /// Freezes the coin. Given, a possible dust attack that isn't frozen yet says what the flag
+  /// means and offers a Freeze button, so acting on the warning takes one tap.
+  final VoidCallback? onFreeze;
+
   const CoinTile({
     super.key,
     required this.coin,
@@ -54,6 +58,7 @@ class CoinTile extends StatelessWidget {
     this.onTap,
     this.enabled = true,
     this.note,
+    this.onFreeze,
   });
 
   @override
@@ -62,6 +67,7 @@ class CoinTile extends StatelessWidget {
     final keychain = coin.isChange
         ? 'Change #${coin.derivationIndex}'
         : 'Receive #${coin.derivationIndex}';
+    final onFreeze = this.onFreeze;
     return ListTile(
       enabled: enabled,
       onTap: onTap,
@@ -94,9 +100,29 @@ class CoinTile extends StatelessWidget {
                   icon: Icons.lock_rounded,
                   strong: true,
                 ),
+              if (coin.possibleDustAttack)
+                _CoinTag(
+                  label: 'Possible dust attack',
+                  icon: Icons.warning_amber_rounded,
+                  warning: true,
+                ),
             ],
           ),
           if (note case final note?) Text(note),
+          if (coin.possibleDustAttack && !coin.frozen && onFreeze != null) ...[
+            Text(
+              'Someone may have sent this tiny coin to trace your wallet. '
+              'Freeze it to keep it out of your payments.',
+            ),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: FilledButton.tonalIcon(
+                onPressed: onFreeze,
+                icon: const Icon(Icons.lock_rounded),
+                label: const Text('Freeze'),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -110,17 +136,25 @@ class _CoinTag extends StatelessWidget {
   /// Drawn in the accent container, for the one tag that changes what the wallet will do.
   final bool strong;
 
-  const _CoinTag({required this.label, this.icon, this.strong = false});
+  /// Drawn in the app's caution amber, for a tag that asks the user to look at the coin.
+  final bool warning;
+
+  const _CoinTag({
+    required this.label,
+    this.icon,
+    this.strong = false,
+    this.warning = false,
+  });
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final background = strong
-        ? theme.colorScheme.tertiaryContainer
-        : theme.colorScheme.surfaceContainerHighest;
-    final foreground = strong
-        ? theme.colorScheme.onTertiaryContainer
-        : theme.colorScheme.onSurfaceVariant;
+    final colors = theme.colorScheme;
+    final (background, foreground) = warning
+        ? (tintSurfaceContainer(context, tint: cautionColor), cautionColor)
+        : strong
+        ? (colors.tertiaryContainer, colors.onTertiaryContainer)
+        : (colors.surfaceContainerHighest, colors.onSurfaceVariant);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
@@ -141,6 +175,28 @@ class _CoinTag extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// The More menu's line under Coins. It names the coins that may be part of a dust attack until
+/// they're frozen, because people who never open the Coins page would otherwise miss the flag.
+class CoinsMenuSubtitle extends StatelessWidget {
+  final List<Coin> coins;
+
+  const CoinsMenuSubtitle({super.key, required this.coins});
+
+  @override
+  Widget build(BuildContext context) {
+    final flagged = coins
+        .where((coin) => coin.possibleDustAttack && !coin.frozen)
+        .length;
+    if (flagged == 0) {
+      return const Text('View coins and freeze any you want kept apart');
+    }
+    return Text(
+      '${flagged == 1 ? '1 coin' : '$flagged coins'} may be part of a dust attack',
+      style: TextStyle(color: cautionColor),
     );
   }
 }
@@ -179,6 +235,7 @@ class CoinsPage extends StatelessWidget {
                         coin: coins[index],
                         tipHeight: tipHeight,
                         trailing: _FreezeButton(coin: coins[index]),
+                        onFreeze: () => _setFrozen(context, coins[index], true),
                       ),
                     ),
             ),
@@ -256,6 +313,24 @@ class _NoCoins extends StatelessWidget {
   }
 }
 
+/// Freezes or unfreezes `coin`. The wallet's tx stream redraws every view of the coins after.
+void _setFrozen(BuildContext context, Coin coin, bool frozen) {
+  final walletCtx = WalletContext.of(context)!;
+  try {
+    walletCtx.superWallet.setCoinFrozen(
+      masterAppkey: walletCtx.masterAppkey,
+      outpoint: coin.outpoint,
+      frozen: frozen,
+    );
+  } catch (e) {
+    showErrorSnackbar(
+      context,
+      '${frozen ? 'Freezing' : 'Unfreezing'} the coin failed. '
+      '${displayExceptionMessage(e)}',
+    );
+  }
+}
+
 class _FreezeButton extends StatelessWidget {
   final Coin coin;
 
@@ -263,27 +338,12 @@ class _FreezeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final walletCtx = WalletContext.of(context)!;
     return IconButton(
       isSelected: coin.frozen,
       icon: const Icon(Icons.lock_open_rounded),
       selectedIcon: const Icon(Icons.lock_rounded),
       tooltip: coin.frozen ? 'Unfreeze coin' : 'Freeze coin',
-      onPressed: () {
-        try {
-          walletCtx.superWallet.setCoinFrozen(
-            masterAppkey: walletCtx.masterAppkey,
-            outpoint: coin.outpoint,
-            frozen: !coin.frozen,
-          );
-        } catch (e) {
-          showErrorSnackbar(
-            context,
-            '${coin.frozen ? 'Unfreezing' : 'Freezing'} the coin failed. '
-            '${displayExceptionMessage(e)}',
-          );
-        }
-      },
+      onPressed: () => _setFrozen(context, coin, !coin.frozen),
     );
   }
 }

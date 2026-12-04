@@ -207,7 +207,7 @@ class _WalletMoreState extends State<WalletMore> {
             tileColor: tileColor,
             shape: tileShape,
             title: Text('Coins (${coins.length})'),
-            subtitle: Text('View coins and freeze any you want kept apart'),
+            subtitle: CoinsMenuSubtitle(coins: coins),
             leading: Icon(Icons.toll_rounded),
             onTap: () {
               // The coin list takes this menu's place rather than opening on top of it, so only
