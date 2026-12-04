@@ -359,10 +359,10 @@ class RecoveryFlowController extends ChangeNotifier {
         _nonceStream?.close();
         _nonceStream = null;
       case EnterBackupStage():
-        // Once the save or consolidation goes out, the device's reply ends
-        // the entry. Before that, leaving would strand the device on its entry
-        // screen, and a later unplug would abort the entry and cancel every
-        // device.
+        // Leaving before the save or consolidation goes out ends the entry.
+        // Otherwise the device would stay on its entry screen, and a later
+        // unplug would abort the entry and cancel every device. Once the save
+        // goes out, a leave's Cancel would race the save on the device.
         if (!_backupStoreSent) _protocol.leavePhysicalBackup(targetDevice.id);
         _pendingBackupEntry = null;
         _savingBackup = false;
