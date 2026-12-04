@@ -9,6 +9,7 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/fee_bump.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -124,6 +125,12 @@ class _FakeSettings implements Settings {
 }
 
 class _FakeSuperWallet implements SuperWallet {
+  @override
+  Future<FeeBumpOptions> feeBumpOptions({
+    required MasterAppkey masterAppkey,
+    required String txid,
+  }) async => const FeeBumpOptions(increaseFee: false);
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }

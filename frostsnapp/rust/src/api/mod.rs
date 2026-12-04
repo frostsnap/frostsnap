@@ -6,6 +6,7 @@ pub mod camera;
 pub mod coins;
 pub mod coordinator;
 pub mod device_list;
+pub mod fee_bump;
 pub mod firmware;
 pub mod init;
 pub mod keygen;

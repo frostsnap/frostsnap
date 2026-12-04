@@ -19,11 +19,13 @@ import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
+import 'package:frostsnap/src/rust/api/fee_bump.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_fee_bump.dart';
 import 'package:glowy_borders/glowy_borders.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -395,7 +397,34 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
 
   onTxStateData(TxState data) {
     final tx = data.txs.firstWhereOrNull((tx) => tx.txid == txDetails.tx.txid);
-    if (tx != null && mounted) setState(() => txDetails.update(tx));
+    if (!mounted) return;
+    if (tx != null) setState(() => txDetails.update(tx));
+    _refreshBumpOptions();
+  }
+
+  /// Which fee bumps the wallet allows on this transaction. Asked again on every wallet update,
+  /// since a sync can confirm or replace the transaction.
+  FeeBumpOptions? bumpOptions;
+
+  /// Answers can arrive out of order, and only the latest question's answer counts.
+  int bumpOptionsAsked = 0;
+
+  Future<void> _refreshBumpOptions() async {
+    final walletCtx = WalletContext.of(context)!;
+    final asked = ++bumpOptionsAsked;
+    final options = await walletCtx.superWallet.feeBumpOptions(
+      masterAppkey: walletCtx.masterAppkey,
+      txid: txDetails.tx.txid,
+    );
+    if (mounted && asked == bumpOptionsAsked) {
+      setState(() => bumpOptions = options);
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _refreshBumpOptions();
   }
 
   bool isFirstRun = true;
@@ -971,6 +1000,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
 
   Widget buildActionsRow(BuildContext context) {
     final psbt = this.psbt;
+    final bumpOptions = this.bumpOptions;
     return Padding(
       padding: const EdgeInsets.all(16.0),
       child: Align(
@@ -985,6 +1015,12 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
                 avatar: Icon(Icons.description),
                 label: Text('Show PSBT'),
                 onPressed: () => showExportPsbtDialog(context, psbt),
+              ),
+            if (bumpOptions != null)
+              ...feeBumpChips(
+                context,
+                txid: txDetails.tx.txid,
+                options: bumpOptions,
               ),
             if (!txDetails.isConfirmed && signingDone)
               ActionChip(
