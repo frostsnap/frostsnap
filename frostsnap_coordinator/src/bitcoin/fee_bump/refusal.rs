@@ -21,6 +21,15 @@ pub enum BumpRefusal {
     FeeUnknown,
     /// It pays nobody outside this wallet, so there is no payment to cancel.
     NothingToCancel,
+    /// None of its outputs is an unspent coin of this wallet, so there is nothing for a child to
+    /// spend.
+    NoCoinToSpend,
+    /// It is version 3 (BIP431), which nodes allow only one pending parent or one pending child,
+    /// and it already has one.
+    VersionThreeLimit,
+    /// It ends a chain of pending transactions as long or as large as nodes accept, so they
+    /// would refuse a child.
+    ChainTooLong,
 }
 
 impl fmt::Display for BumpRefusal {
@@ -43,6 +52,17 @@ impl fmt::Display for BumpRefusal {
             BumpRefusal::FeeUnknown => {
                 "This wallet can't tell what fee this transaction pays, because it doesn't know \
                  every coin the transaction spends."
+            }
+            BumpRefusal::NoCoinToSpend => {
+                "None of this transaction's outputs is an unspent coin of this wallet."
+            }
+            BumpRefusal::VersionThreeLimit => {
+                "This is a version 3 transaction that already has another pending transaction \
+                 linked to it, and the network allows only one."
+            }
+            BumpRefusal::ChainTooLong => {
+                "This transaction ends a chain of pending transactions as long as the network \
+                 accepts, so a transaction spending it would be refused."
             }
             BumpRefusal::NothingToCancel => {
                 "This transaction only moves coins within this wallet, so there's no payment to \

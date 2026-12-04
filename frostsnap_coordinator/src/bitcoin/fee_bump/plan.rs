@@ -1,6 +1,6 @@
 //! A planned bump: what it spends, what it pays, and what it improves on.
 
-use super::{signed_vsize, sized, FeeAndSize};
+use super::{signed_vsize, sized, FeeAndSize, SatPerKvb};
 use anyhow::{anyhow, Result};
 use bdk_chain::bitcoin::{absolute::LockTime, transaction::Version, OutPoint, TxOut, Txid};
 use frostsnap_core::{tweak::BitcoinBip32Path, MasterAppkey};
@@ -12,6 +12,8 @@ pub enum FeeBumpKind {
     IncreaseFee,
     /// Replace the transaction with one that pays everything back to this wallet.
     Cancel,
+    /// Spend one of the transaction's outputs with a child that pays for both.
+    Cpfp,
 }
 
 /// A coin a bump spends, pinned by its identity and what it carried when planned.
@@ -55,10 +57,14 @@ pub struct FeeBumpPlan {
     pub(super) lock_time: LockTime,
     pub(super) inputs: Vec<PlannedInput>,
     pub(super) outputs: Vec<PlannedOutput>,
-    /// The original's own inputs come first, so everything after them was added.
+    /// A replacement's own inputs come first, so everything after them was added. A child adds
+    /// none.
     pub(super) added_inputs: usize,
     pub(super) fee: u64,
     pub(super) vsize: u64,
+    /// The rate a child was priced at. Which ancestors it pays for depends on the rate, so a
+    /// commit needs it to price the package again.
+    pub(super) child_rate: Option<SatPerKvb>,
     /// What the bump improves on.
     pub(super) before: FeeAndSize,
 }
@@ -98,6 +104,7 @@ impl FeeBumpPlan {
             outputs,
             added_inputs,
             fee,
+            child_rate: None,
             before,
         })
     }
@@ -119,16 +126,25 @@ impl FeeBumpPlan {
         self.vsize
     }
 
-    /// The rate the bump gets the transaction confirmed at, in sat/vB.
+    /// The rate the bump gets the transaction confirmed at, in sat/vB: a replacement's own, or
+    /// for a child, the rate of the whole package with it.
     pub fn feerate(&self) -> f64 {
-        FeeAndSize {
+        let own = FeeAndSize {
             fee: self.fee,
             vsize: self.vsize,
+        };
+        match self.kind {
+            FeeBumpKind::IncreaseFee | FeeBumpKind::Cancel => own.feerate(),
+            FeeBumpKind::Cpfp => FeeAndSize {
+                fee: self.before.fee + own.fee,
+                vsize: self.before.vsize + own.vsize,
+            }
+            .feerate(),
         }
-        .feerate()
     }
 
-    /// What the transaction pays before the bump.
+    /// What the transaction pays before the bump. For a child, that is the transaction and every
+    /// pending transaction it spends from, since a miner takes the child only with all of them.
     pub fn before(&self) -> FeeAndSize {
         self.before
     }
