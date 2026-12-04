@@ -416,6 +416,28 @@ fn an_id_that_isnt_a_public_key_is_not_acked() {
     }
 }
 
+/// Keygen uses a Frostsnap device's id the same way, so an `Announce` from an id that isn't a valid
+/// public key is refused too, even on a port with Frostsnap's USB ids.
+#[test]
+fn a_frostsnap_announcement_from_an_id_that_isnt_a_public_key_is_ignored() {
+    let bad = ids_that_arent_public_keys();
+    let ports = FakePorts::default();
+    for (i, id) in bad.iter().enumerate() {
+        ports.plug(
+            frostsnap_port(&format!("frostsnap-{i}")),
+            vec![frostsnap(*id)],
+        );
+    }
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+
+    let changes = poll(&mut manager);
+    assert!(changes.is_empty(), "{changes:?}");
+    for (i, id) in bad.into_iter().enumerate() {
+        assert_eq!(acks(&ports, &format!("frostsnap-{i}")), 0, "{id}");
+        assert_eq!(manager.identity_for_device(id), None, "{id}");
+    }
+}
+
 /// An app that doesn't speak the signer's version leaves it out, as an older app does, so it never
 /// reaches Ready or gets a request it might misread. The signer's own timeout tells its user.
 #[test]

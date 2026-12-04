@@ -322,12 +322,14 @@ number the signer protocol, starting at v1. They don't renumber Frostsnap's rele
 A third-party signer MUST NOT send `Announce`. The app ignores `Announce` on a port it opened only
 for its product string, so such a port can't be taken for Frostsnap hardware. If the id was
 registered on that same port, the registration ends. A refused announcement from that id on that
-same port also ends the registration.
+same port also ends the registration. The app also ignores `Announce` from an id that isn't a valid
+public key (section 2).
 
-**Known limitation.** Announcements aren't authenticated. A signer using Frostsnap's own USB ids
-could send `Announce` with a Frostsnap digest and be taken for Frostsnap firmware. The genuine
-check is what tells real Frostsnap hardware apart: such a signer would fail it and stay
-"Unverified".
+**Known limitation.** Announcements aren't authenticated. A signer using Frostsnap's own USB ids,
+or one chained behind a Frostsnap device, could send `Announce` with a Frostsnap digest and be
+taken for Frostsnap firmware. The app would then treat it as a Frostsnap device in every way, its
+`DisconnectDownstream` included. The genuine check is what tells real Frostsnap hardware apart:
+such a signer would fail it and stay "Unverified".
 
 ### Frostsnap-only messages
 

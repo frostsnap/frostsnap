@@ -695,13 +695,20 @@ impl UsbSerialManager {
                                 }
                             }
                             DeviceSendBody::Announce { firmware_digest } => {
-                                if !self.frostsnap_id_ports.contains(port_name) {
+                                let rejection = if !self.frostsnap_id_ports.contains(port_name) {
+                                    Some("the port doesn't have Frostsnap's USB ids")
+                                } else if !is_public_key(message.from) {
+                                    Some("id is not a valid public key")
+                                } else {
+                                    None
+                                };
+                                if let Some(reason) = rejection {
                                     event!(
                                         Level::WARN,
                                         port = port_name,
                                         from = message.from.to_string(),
-                                        "ignoring a Frostsnap announcement on a port without \
-                                         Frostsnap's USB ids"
+                                        reason,
+                                        "ignoring a Frostsnap announcement"
                                     );
                                     self.forget_device_on(port_name, message.from, device_changes);
                                     return;
