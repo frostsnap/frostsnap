@@ -4,6 +4,7 @@ import 'package:flutter/material.dart' hide ConnectionState;
 import 'package:flutter/services.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/nostr_chat/channel_setup.dart';
+import 'package:frostsnap/nostr_chat/composer_send.dart';
 import 'package:frostsnap/nostr_chat/group_info_page.dart';
 import 'package:frostsnap/nostr_chat/member_detail_sheet.dart';
 import 'package:frostsnap/nostr_chat/nostr_profile.dart';
@@ -19,7 +20,6 @@ import 'package:frostsnap/src/rust/api/signing.dart'
     show
         RemoteSignSessionId,
         SigningDetails,
-        UnsignedTx,
         SigningDetails_Message,
         SigningDetails_Transaction,
         wireSignTaskBitcoinTransaction,
@@ -431,8 +431,13 @@ class _ChatPageBodyState extends State<ChatPageBody> {
   ReplyTarget? _replyingTo;
   ({AccessStructureRef asRef, String testMessage, List<DeviceId> devices})?
   _pendingSignRequest;
-  ({AccessStructureRef asRef, UnsignedTx unsignedTx, List<DeviceId> devices})?
-  _pendingTxSignRequest;
+  late final _composerSend = ComposerSendSlot(
+    hold: (send) => coord.proposeRemoteSign(
+      accessStructureRef: send.asRef,
+      unsignedTx: send.unsignedTx,
+    ),
+    release: _releaseProposal,
+  );
   ({int index, String address})? _pendingReceiveAttachment;
 
   NostrContext? _nostrContext;
@@ -1867,7 +1872,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     final info = walletCtx.superWallet.nextAddress(
       masterAppkey: walletCtx.masterAppkey,
     );
-    _dropPendingTx();
+    _composerSend.drop();
     setState(() {
       _pendingSignRequest = null;
       _pendingReceiveAttachment = (
@@ -1964,49 +1969,49 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           masterAppkey: walletCtx.masterAppkey,
           scrollController: scrollController,
           remoteSigning: true,
-          onTxReady: (unsignedTx, selectedDevices) {
-            // The proposal holds its change index and coins from now on, so a second proposal
-            // made before anyone offers can't take the same ones.
-            _dropPendingTx();
-            unawaited(
-              coord
-                  .proposeRemoteSign(
-                    accessStructureRef: asRef,
-                    unsignedTx: unsignedTx,
-                  )
-                  .catchError((Object e) {
-                    if (mounted) {
-                      showErrorSnackbar(
-                        context,
-                        "Couldn't hold the coins for this proposal. $e",
-                      );
-                    }
-                  }),
-            );
-            setState(() {
-              _pendingSignRequest = null;
-              _pendingReceiveAttachment = null;
-              _pendingTxSignRequest = (
-                asRef: asRef,
-                unsignedTx: unsignedTx,
-                devices: selectedDevices,
-              );
-            });
-            _inputFocusNode.requestFocus();
-          },
+          onTxReady: (unsignedTx, selectedDevices) => _proposeSend((
+            asRef: asRef,
+            unsignedTx: unsignedTx,
+            devices: selectedDevices,
+          )),
         ),
       ),
     );
   }
 
-  /// Drops the transaction waiting in the composer and lets go of what its proposal held.
-  void _dropPendingTx() {
-    final pendingTx = _pendingTxSignRequest;
-    if (pendingTx == null) return;
-    _pendingTxSignRequest = null;
-    _forgetRemoteSigning(
-      wireSignTaskBitcoinTransaction(unsignedTx: pendingTx.unsignedTx),
-    );
+  /// Puts a send in the composer once its proposal holds the transaction's change index and
+  /// coins, so a second proposal made before anyone offers can't take the same ones.
+  void _proposeSend(ComposerSend send) {
+    // The send sheet can outlive the page, and a closed page holds nothing.
+    if (!mounted) return;
+    Object? failure;
+    try {
+      _composerSend.propose(send);
+    } catch (e) {
+      failure = e;
+    }
+    setState(() {
+      _pendingSignRequest = null;
+      _pendingReceiveAttachment = null;
+    });
+    if (failure != null) {
+      showErrorSnackbar(
+        context,
+        "Couldn't hold the coins for this send. $failure",
+      );
+      return;
+    }
+    _inputFocusNode.requestFocus();
+  }
+
+  /// Lets go of a send's proposal and nothing else. An offer we made on someone else's request
+  /// for the same transaction keeps its nonces.
+  void _releaseProposal(ComposerSend send) {
+    try {
+      coord.forgetRemoteProposal(unsignedTx: send.unsignedTx);
+    } catch (e) {
+      debugPrint('Failed to release a send proposal: $e');
+    }
   }
 
   void _forgetRemoteSigning(WireSignTask signTask) {
@@ -2020,28 +2025,29 @@ class _ChatPageBodyState extends State<ChatPageBody> {
   }
 
   Future<void> _sendMessage() async {
+    bool nothingToSend() =>
+        _messageController.text.trim().isEmpty &&
+        _pendingSignRequest == null &&
+        _composerSend.send == null &&
+        _pendingReceiveAttachment == null;
+    if (nothingToSend() || _client == null) return;
+
+    final nsec = await NostrContext.of(context).ensureIdentity(context);
+    // The composer is read only now, since it can change while the identity opens. A send
+    // dropped meanwhile can't go out with its coins no longer held, and a second press that
+    // finds the composer emptied by the first sends nothing.
+    if (nsec == null || !mounted || nothingToSend()) return;
     final content = _messageController.text.trim();
     // Single-attachment invariant: at most one of these is non-null;
     // producers enforce mutual exclusion when they set their own.
     final pending = _pendingSignRequest;
-    final pendingTx = _pendingTxSignRequest;
+    final pendingTx = _composerSend.take();
     final pendingReceive = _pendingReceiveAttachment;
-    if (content.isEmpty &&
-        pending == null &&
-        pendingTx == null &&
-        pendingReceive == null) {
-      return;
-    }
-    if (_client == null) return;
-
-    final nsec = await NostrContext.of(context).ensureIdentity(context);
-    if (nsec == null || !mounted) return;
     final replyToId = _replyingTo?.eventId;
     _messageController.clear();
     setState(() {
       _replyingTo = null;
       _pendingSignRequest = null;
-      _pendingTxSignRequest = null;
       _pendingReceiveAttachment = null;
     });
 
@@ -2055,9 +2061,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
           );
         } catch (_) {
           // The request never went out, so nothing may hold its coins any longer.
-          _forgetRemoteSigning(
-            wireSignTaskBitcoinTransaction(unsignedTx: pendingTx.unsignedTx),
-          );
+          _releaseProposal(pendingTx);
           rethrow;
         }
         if (pendingTx.devices.isNotEmpty) {
@@ -2233,6 +2237,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     _subscription?.cancel();
     _txSubscription?.cancel();
     _handle?.close();
+    _composerSend.dispose();
     _messageController.dispose();
     _scrollController.dispose();
     _inputFocusNode.dispose();
@@ -2329,11 +2334,12 @@ class _ChatPageBodyState extends State<ChatPageBody> {
   Widget _buildMessageInput() {
     final theme = Theme.of(context);
     final isConnected = _connectionState is ConnectionState_Connected;
+    final pendingTx = _composerSend.send;
 
     final hasAttachment =
         _replyingTo != null ||
         _pendingSignRequest != null ||
-        _pendingTxSignRequest != null ||
+        pendingTx != null ||
         _pendingReceiveAttachment != null;
 
     return Container(
@@ -2460,7 +2466,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                   ],
                 ),
               ),
-            if (_pendingTxSignRequest != null)
+            if (pendingTx != null)
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -2499,9 +2505,9 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                             ),
                           ),
                           Text(
-                            _pendingTxSignRequest!.devices.isNotEmpty
-                                ? 'Signing with ${_pendingTxSignRequest!.devices.map((d) => coord.getDeviceName(id: d) ?? "device").join(", ")}'
-                                : _pendingTxSignRequest!.unsignedTx.txid(),
+                            pendingTx.devices.isNotEmpty
+                                ? 'Signing with ${pendingTx.devices.map((d) => coord.getDeviceName(id: d) ?? "device").join(", ")}'
+                                : pendingTx.unsignedTx.txid(),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.bodySmall?.copyWith(
@@ -2513,7 +2519,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
                     ),
                     IconButton(
                       icon: const Icon(Icons.close, size: 18),
-                      onPressed: () => setState(_dropPendingTx),
+                      onPressed: () => setState(_composerSend.drop),
                       padding: EdgeInsets.zero,
                       constraints: const BoxConstraints(),
                     ),

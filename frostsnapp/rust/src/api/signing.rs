@@ -67,6 +67,12 @@ pub fn wire_sign_task_test(message: String) -> WireSignTask {
     WireSignTask::Test { message }
 }
 
+/// A transaction is proposed once, so its txid names the proposal.
+fn proposal_id(unsigned_tx: &UnsignedTx) -> RemoteSignSessionId {
+    let txid = unsigned_tx.template_tx().txid();
+    RemoteSignSessionId(bitcoin::hashes::Hash::to_byte_array(txid))
+}
+
 pub(crate) fn signing_details_for_key(
     sign_task: &WireSignTask,
     master_appkey: MasterAppkey,
@@ -925,20 +931,33 @@ impl Coordinator {
     }
 
     /// Holds the change index and coins of a transaction we're about to propose for remote
-    /// signing, from before anyone offers to sign it.
+    /// signing, from before anyone offers to sign it. The hold is written before the call
+    /// returns, so the wallet's next send already finds the coins held.
+    #[frb(sync)]
     pub fn propose_remote_sign(
         &self,
         access_structure_ref: AccessStructureRef,
         unsigned_tx: &UnsignedTx,
     ) -> Result<()> {
-        let template = unsigned_tx.template_tx().clone();
-        // A transaction is proposed once, so its txid names the proposal.
-        let id = RemoteSignSessionId(bitcoin::hashes::Hash::to_byte_array(template.txid()));
-        let task = WireSignTask::BitcoinTransaction(template);
+        let id = proposal_id(unsigned_tx);
+        let task = WireSignTask::BitcoinTransaction(unsigned_tx.template_tx().clone());
         let mut coordinator = self.0.coordinator.lock().unwrap();
         let mut db = self.0.db.lock().unwrap();
         coordinator.staged_mutate(&mut *db, |coordinator| {
             coordinator.propose_remote_sign(id, access_structure_ref, task);
+            Ok(())
+        })
+    }
+
+    /// Lets go of our proposal of `unsigned_tx` when its request never went out. An offer we
+    /// made on someone else's request for the same transaction keeps its reservation.
+    #[frb(sync)]
+    pub fn forget_remote_proposal(&self, unsigned_tx: &UnsignedTx) -> Result<()> {
+        let id = proposal_id(unsigned_tx);
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let mut db = self.0.db.lock().unwrap();
+        coordinator.staged_mutate(&mut *db, |coordinator| {
+            coordinator.forget_remote_proposal(id);
             Ok(())
         })
     }
