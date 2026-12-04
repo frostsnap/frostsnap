@@ -4,6 +4,7 @@ import 'dart:ui';
 
 import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
+import 'package:frostsnap/beside_or_below.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
@@ -386,19 +387,28 @@ class _ReceiverPageState extends State<ReceivePage> {
     final header = ListTile(
       shape: tileShape,
       contentPadding: tilePadding.copyWith(right: 8),
-      title: Text('Share Address'),
-      trailing: TextButton.icon(
-        onPressed: _address == null || isChange
-            ? null
-            : () => openAddressPicker(context, _address!),
-        label: Text(
-          '${isChange ? 'Change' : 'Address'} #${_address?.index}',
-          style: monospaceTextStyle.copyWith(
-            decoration: isUsed ? TextDecoration.lineThrough : null,
-            decorationThickness: isUsed ? 3.0 : null,
+      // Half the usual padding, so the address button's 48 px tap target keeps
+      // the tile 56 px high, as it was when the button was the trailing widget.
+      minVerticalPadding: 4,
+      // As a ListTile's trailing widget the address button couldn't wrap, and at
+      // large text sizes the whole card failed to draw. Now it goes under the
+      // title when it doesn't fit beside it.
+      title: BesideOrBelow(
+        spacing: 16,
+        start: Text('Share Address'),
+        end: TextButton.icon(
+          onPressed: _address == null || isChange
+              ? null
+              : () => openAddressPicker(context, _address!),
+          label: Text(
+            '${isChange ? 'Change' : 'Address'} #${_address?.index}',
+            style: monospaceTextStyle.copyWith(
+              decoration: isUsed ? TextDecoration.lineThrough : null,
+              decorationThickness: isUsed ? 3.0 : null,
+            ),
           ),
+          icon: Icon(Icons.arrow_drop_down_rounded),
         ),
-        icon: Icon(Icons.arrow_drop_down_rounded),
       ),
       onTap: switch (focus) {
         ReceivePageFocus.share => null,
