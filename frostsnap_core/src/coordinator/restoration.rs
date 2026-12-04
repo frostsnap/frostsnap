@@ -1455,16 +1455,21 @@ impl fmt::Display for RestorePhysicalBackupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RestorePhysicalBackupError::UnknownRestorationId => {
-                write!(f, "Coordinator didn't have the restoration id")
-            }
-            RestorePhysicalBackupError::AlreadyGotThisShare => {
                 write!(
                     f,
-                    "The key on this device has already been added to the restoration"
+                    "This restore has ended. Close this screen and start a new restore."
                 )
             }
+            RestorePhysicalBackupError::AlreadyGotThisShare => {
+                write!(f, "This key is already part of this restore.")
+            }
             RestorePhysicalBackupError::ShareBelongsElsewhere { location } => {
-                write!(f, "This key share already belongs to {} '{}' and cannot be added to this restoration", location.key_purpose.key_type_noun(), location.key_name)
+                write!(
+                    f,
+                    "This key belongs to the {} '{}', so this restore can't use the key.",
+                    location.key_purpose.key_type_noun(),
+                    location.key_name
+                )
             }
         }
     }
@@ -1476,21 +1481,24 @@ impl fmt::Display for RestoreRecoverShareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RestoreRecoverShareError::UnknownRestorationId => {
-                write!(f, "Coordinator didn't have the restoration id")
-            }
-            RestoreRecoverShareError::AcccessStructureMismatch => {
-                write!(f, "Access structure doesn't match one of the other shares")
-            }
-            RestoreRecoverShareError::AlreadyGotThisShare => {
                 write!(
                     f,
-                    "The key share on this device has already been added to the restoration"
+                    "This restore has ended. Close this screen and start a new restore."
                 )
+            }
+            RestoreRecoverShareError::AcccessStructureMismatch => {
+                write!(
+                    f,
+                    "This key doesn't go with the keys added so far, so this restore can't use the key."
+                )
+            }
+            RestoreRecoverShareError::AlreadyGotThisShare => {
+                write!(f, "The key on this device is already part of this restore.")
             }
             RestoreRecoverShareError::ShareBelongsElsewhere { location } => {
                 write!(
                     f,
-                    "This key share belongs to key '{}' and cannot be added to this restoration",
+                    "This key belongs to '{}', so this restore can't use the key.",
                     location.key_name
                 )
             }
@@ -1526,13 +1534,16 @@ impl fmt::Display for RecoverShareError {
         let noun = self.key_purpose.key_type_noun();
         match &self.kind {
             RecoverShareErrorKind::AlreadyGotThisShare => {
-                write!(f, "This {} already has this key share", noun)
+                write!(f, "This device is already part of this {noun}.")
             }
-            RecoverShareErrorKind::NoSuchAccessStructure => {
-                write!(f, "Could not find this {} to add the key share to", noun)
-            }
+            // Raised both when the key is gone and when only its set of devices is, and in the
+            // first case `noun` is a fallback, so the text names neither.
+            RecoverShareErrorKind::NoSuchAccessStructure => write!(
+                f,
+                "The app can't find where this key belongs, so the key can't be added."
+            ),
             RecoverShareErrorKind::ShareImageIsWrong => {
-                write!(f, "This key share doesn't belong to this {}", noun)
+                write!(f, "This key doesn't belong to this {noun}.")
             }
             RecoverShareErrorKind::DecryptionError => {
                 write!(f, "The application provided the wrong decryption key so we couldn't verify the key share for this {}.", noun)
@@ -1540,8 +1551,7 @@ impl fmt::Display for RecoverShareError {
             RecoverShareErrorKind::AccessStructureMismatch => {
                 write!(
                     f,
-                    "The key share is for a different access structure of this {}",
-                    noun
+                    "This key doesn't go with the other keys of this {noun}, so it can't be added."
                 )
             }
         }
