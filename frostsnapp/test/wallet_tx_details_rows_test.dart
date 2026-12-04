@@ -7,6 +7,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
+import 'package:frostsnap/src/rust/api/fee_bump.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -132,6 +133,13 @@ class _FakeSettings implements Settings {
 class _FakeSuperWallet implements SuperWallet {
   @override
   BitcoinNetwork get network => BitcoinNetwork.signet;
+
+  /// These tests aren't about fee bumps, so the answer never comes and no bump is offered.
+  @override
+  Future<FeeBumpOptions> feeBumpOptions({
+    required MasterAppkey masterAppkey,
+    required String txid,
+  }) => Completer<FeeBumpOptions>().future;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
