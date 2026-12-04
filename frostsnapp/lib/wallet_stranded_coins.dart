@@ -491,47 +491,43 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
           ),
         if (plan == null && noSignableInputs)
           ListTile(
-            leading: summaryRowLabel(context, 'No coins can be merged'),
+            title: summaryRowLabel(context, 'No coins can be merged'),
             trailing: nonceLimitWarning,
           ),
         if (plan != null) ...[
           ListTile(
             onTap: () => _plan(repick: true),
-            leading: summaryRowLabel(
-              context,
-              capped
-                  ? 'Merging $coins of $totalCoins coins'
-                  : 'Consolidating $coins coin${coins == 1 ? '' : 's'}',
+            title: labelAndAmount(
+              label: summaryRowLabel(
+                context,
+                capped
+                    ? 'Merging $coins of $totalCoins coins'
+                    : 'Consolidating $coins coin${coins == 1 ? '' : 's'}',
+              ),
+              amount: SatoshiText(value: plan.inputTotal()),
             ),
-            title: SatoshiText(value: plan.inputTotal()),
             trailing: capped ? nonceLimitWarning : null,
           ),
           ListTile(
             onTap: () => _plan(repick: true),
-            leading: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              spacing: 4.0,
-              children: [
-                summaryRowLabel(context, 'Fee'),
-                Flexible(
-                  child: summaryRowChip(
-                    context,
-                    '${feerate?.toStringAsFixed(1) ?? '~'} sat/vB',
-                  ),
-                ),
-              ],
-            ),
-            title: SatoshiText(
-              value: plan.fee(),
-              style: TextStyle(color: theme.colorScheme.secondary),
+            title: labelAndAmount(
+              label: summaryRowLabelWithChip(
+                context,
+                'Fee',
+                chip: '${feerate?.toStringAsFixed(1) ?? '~'} sat/vB',
+              ),
+              amount: SatoshiText(
+                value: plan.fee(),
+                style: TextStyle(color: theme.colorScheme.secondary),
+              ),
             ),
           ),
           ListTile(
             onTap: () => _plan(repick: true),
-            leading: summaryRowLabel(context, 'Returning to this wallet'),
-            title: SatoshiText(value: plan.changeValue()),
+            title: labelAndAmount(
+              label: summaryRowLabel(context, 'Returning to this wallet'),
+              amount: SatoshiText(value: plan.changeValue()),
+            ),
           ),
           SizedBox(height: 24.0),
         ],
