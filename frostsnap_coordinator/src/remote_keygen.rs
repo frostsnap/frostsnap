@@ -32,15 +32,21 @@ pub struct RemoteKeyGen {
 }
 
 impl RemoteKeyGen {
+    /// Like [`crate::keygen::KeyGen::new`], a ceremony whose local devices aren't all in
+    /// `currently_connected` aborts at once. A device unplugged before the protocol existed never
+    /// reaches [`UiProtocol::disconnected`], so without the check the ceremony would wait for it
+    /// forever. The abort also fires `on_local_disconnect`, so the caller cleans up the same way
+    /// it does for an unplug during the ceremony.
     pub fn new(
         sink: impl Sink<KeyGenState> + 'static,
         keygen_id: KeygenId,
         threshold: u16,
         all_devices: Vec<DeviceId>,
         local_devices: BTreeSet<DeviceId>,
+        currently_connected: BTreeSet<DeviceId>,
         on_local_disconnect: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self {
+        let mut self_ = Self {
             sink: Box::new(sink),
             state: KeyGenState {
                 threshold: threshold.into(),
@@ -50,7 +56,12 @@ impl RemoteKeyGen {
             },
             local_devices,
             on_local_disconnect: Box::new(on_local_disconnect),
+        };
+        if !currently_connected.is_superset(&self_.local_devices) {
+            self_.abort("A selected device was disconnected".into());
+            (self_.on_local_disconnect)();
         }
+        self_
     }
 
     pub fn emit_state(&self) {
@@ -159,5 +170,72 @@ impl UiProtocol for RemoteKeyGen {
 
     fn as_mut_any(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn device(i: u32) -> DeviceId {
+        let k = Scalar::<Secret, NonZero>::from(core::num::NonZeroU32::new(i).unwrap());
+        DeviceId::new(g!(k * G).normalize())
+    }
+
+    /// Starts a ceremony for local devices 1 and 2 with `connected` plugged in, and returns its
+    /// protocol, the states it sent and how often it asked the caller to clean up.
+    fn start(
+        connected: &[DeviceId],
+    ) -> (RemoteKeyGen, Arc<Mutex<Vec<KeyGenState>>>, Arc<AtomicUsize>) {
+        let states = Arc::new(Mutex::new(Vec::<KeyGenState>::new()));
+        let seen = states.clone();
+        let cleanups = Arc::new(AtomicUsize::new(0));
+        let counted = cleanups.clone();
+        let keygen = RemoteKeyGen::new(
+            ().inspect(move |state: &KeyGenState| seen.lock().unwrap().push(state.clone())),
+            KeygenId([1; 16]),
+            2,
+            vec![device(1), device(2), device(3)],
+            [device(1), device(2)].into(),
+            connected.iter().copied().collect(),
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        (keygen, states, cleanups)
+    }
+
+    #[test]
+    fn a_ceremony_with_an_unplugged_local_device_aborts_at_start() {
+        let (keygen, states, cleanups) = start(&[device(1), device(3)]);
+
+        assert_eq!(
+            keygen.state.aborted.as_deref(),
+            Some("A selected device was disconnected")
+        );
+        assert_eq!(
+            states.lock().unwrap().last().unwrap().aborted.as_deref(),
+            Some("A selected device was disconnected")
+        );
+        assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            keygen.is_complete(),
+            Some(Completion::Abort {
+                send_cancel_to_all_devices: false
+            })
+        ));
+    }
+
+    #[test]
+    fn a_ceremony_with_every_local_device_plugged_in_starts() {
+        // Device 3 belongs to another member, so this app never sees it.
+        let (keygen, states, cleanups) = start(&[device(1), device(2)]);
+
+        assert!(keygen.is_complete().is_none());
+        assert!(states.lock().unwrap().is_empty());
+        assert_eq!(cleanups.load(Ordering::SeqCst), 0);
     }
 }
