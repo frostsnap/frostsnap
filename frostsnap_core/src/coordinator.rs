@@ -622,7 +622,8 @@ impl FrostCoordinator {
         let message_kind = message.kind();
         match message {
             DeviceToCoordinatorMessage::Signing(
-                crate::message::signing::DeviceSigning::NonceResponse { segments },
+                crate::message::signing::DeviceSigning::NonceResponse { segments }
+                | crate::message::signing::DeviceSigning::NonceResponse2 { segments, .. },
             ) => {
                 let mut outgoing = vec![];
                 // Whether a segment can be taken in doesn't depend on the others, so a bad one

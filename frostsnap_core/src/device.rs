@@ -265,6 +265,49 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
         DeviceId::new(self.keypair().public_key())
     }
 
+    /// Reconciles the device's nonce streams with the coordinator's `streams`, and answers with
+    /// the nonces it makes. The answer echoes `request_id`.
+    fn open_nonce_streams(
+        &mut self,
+        streams: Vec<CoordNonceStreamState>,
+        request_id: Option<u64>,
+        rng: &mut impl rand_core::RngCore,
+    ) -> Vec<DeviceSend> {
+        let mut tasks = vec![];
+        // we need to order prioritize streams that already exist since not getting a
+        // response to this message the coordinator will think that everything is ok.
+        let (existing, new): (Vec<_>, Vec<_>) = streams
+            .iter()
+            .partition(|stream| self.nonce_slots.get(stream.stream_id).is_some());
+        let ordered_streams = existing
+            .into_iter()
+            .chain::<Vec<CoordNonceStreamState>>(new)
+            // If we take more than the total available we risk overwriting slots
+            .take(self.nonce_slots.total_slots());
+        for coord_stream_state in ordered_streams {
+            let slot = self
+                .nonce_slots
+                .get_or_create(coord_stream_state.stream_id, rng);
+            if let Some(task) =
+                slot.reconcile_coord_nonce_stream_state(coord_stream_state, self.nonce_batch_size)
+            {
+                tasks.push(task);
+            }
+        }
+
+        // If there are no tasks, send empty response immediately
+        // Otherwise, send tasks for async processing
+        if tasks.is_empty() {
+            let response = signing::DeviceSigning::nonce_response(request_id, vec![]);
+            vec![DeviceSend::ToCoordinator(Box::new(response.into()))]
+        } else {
+            let batch = device_nonces::NonceJobBatch::new(tasks, request_id);
+            vec![DeviceSend::ToUser(Box::new(
+                DeviceToUserMessage::NonceJobs(batch),
+            ))]
+        }
+    }
+
     pub fn recv_coordinator_message(
         &mut self,
         message: CoordinatorToDeviceMessage,
@@ -272,45 +315,13 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
     ) -> MessageResult<Vec<DeviceSend>> {
         use CoordinatorToDeviceMessage::*;
         match message.clone() {
-            Signing(signing::CoordinatorSigning::OpenNonceStreams(open_nonce_stream)) => {
-                let mut tasks = vec![];
-                // we need to order prioritize streams that already exist since not getting a
-                // response to this message the coordinator will think that everything is ok.
-                let (existing, new): (Vec<_>, Vec<_>) = open_nonce_stream
-                    .streams
-                    .iter()
-                    .partition(|stream| self.nonce_slots.get(stream.stream_id).is_some());
-                let ordered_streams = existing
-                    .into_iter()
-                    .chain::<Vec<CoordNonceStreamState>>(new)
-                    // If we take more than the total available we risk overwriting slots
-                    .take(self.nonce_slots.total_slots());
-                for coord_stream_state in ordered_streams {
-                    let slot = self
-                        .nonce_slots
-                        .get_or_create(coord_stream_state.stream_id, rng);
-                    if let Some(task) = slot.reconcile_coord_nonce_stream_state(
-                        coord_stream_state,
-                        self.nonce_batch_size,
-                    ) {
-                        tasks.push(task);
-                    }
-                }
-
-                // If there are no tasks, send empty response immediately
-                // Otherwise, send tasks for async processing
-                if tasks.is_empty() {
-                    Ok(vec![DeviceSend::ToCoordinator(Box::new(
-                        DeviceToCoordinatorMessage::Signing(
-                            signing::DeviceSigning::NonceResponse { segments: vec![] },
-                        ),
-                    ))])
-                } else {
-                    Ok(vec![DeviceSend::ToUser(Box::new(
-                        DeviceToUserMessage::NonceJobs(device_nonces::NonceJobBatch::new(tasks)),
-                    ))])
-                }
+            Signing(signing::CoordinatorSigning::OpenNonceStreams(open)) => {
+                Ok(self.open_nonce_streams(open.streams, None, rng))
             }
+            Signing(signing::CoordinatorSigning::OpenNonceStreams2 {
+                request_id,
+                streams,
+            }) => Ok(self.open_nonce_streams(streams, Some(request_id), rng)),
             KeyGen(keygen_msg) => self.recv_keygen_message(keygen_msg, &message, rng),
             Signing(signing::CoordinatorSigning::RequestSign(request_sign)) => {
                 let self::RequestSign {

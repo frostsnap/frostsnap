@@ -1,5 +1,6 @@
 use crate::{
     device::DeviceSecretDerivation,
+    message::signing::DeviceSigning,
     nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment},
     SignSessionId, Versioned,
 };
@@ -95,13 +96,16 @@ impl NonceJob {
 pub struct NonceJobBatch {
     tasks: Vec<NonceJob>,
     current_task_index: usize,
+    /// The id of the request the batch answers, if it had one
+    request_id: Option<u64>,
 }
 
 impl NonceJobBatch {
-    pub fn new(tasks: Vec<NonceJob>) -> Self {
+    pub fn new(tasks: Vec<NonceJob>, request_id: Option<u64>) -> Self {
         Self {
             tasks,
             current_task_index: 0,
+            request_id,
         }
     }
 
@@ -131,6 +135,11 @@ impl NonceJobBatch {
             self.tasks.len()
         );
         self.tasks.into_iter().map(|t| t.into_segment()).collect()
+    }
+
+    /// The answer to the request, once the batch is complete. It echoes the request's id.
+    pub fn into_response(self) -> DeviceSigning {
+        DeviceSigning::nonce_response(self.request_id, self.into_segments())
     }
 }
 
