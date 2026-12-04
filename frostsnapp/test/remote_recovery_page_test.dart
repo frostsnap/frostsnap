@@ -126,14 +126,24 @@ class _FakeHandle extends _Fake implements RemoteRecoveryLobbyHandle {
 
   bool posting = false;
 
+  /// When set, the post fails with this once it lands.
+  Object? postFailure;
+
+  /// When set, the post starts only once this completes, the way the Rust post task starts a
+  /// moment after the call.
+  Completer<void>? postStarts;
+
   @override
   Future<EventId> postShare({
     required SharePost post,
     HeldShare2? heldShare,
   }) async {
+    await postStarts?.future;
     posting = true;
     await postLanded.future;
     posting = false;
+    final failure = postFailure;
+    if (failure != null) throw failure;
     posted = true;
     return _eid(1);
   }
@@ -252,6 +262,142 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.textContaining("can't be saved"), findsNothing);
+      expect(find.text('Save wallet'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    "a post that fails after the finish shows why the wallet can't be saved",
+    (tester) async {
+      final handle = _FakeHandle()
+        ..postFailure = StateError('no relay accepted the post');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RemoteRecoveryPage.joined(
+              coord: _FakeCoordinator(),
+              nostrClient: _FakeNostrClient(),
+              handle: handle,
+              encryptionKey: SymmetricKey(field0: U8Array32(Uint8List(32))),
+              pickShare: (_) async =>
+                  RemoteShareResultDeviceShare(share: _FakeRecoverShare()),
+            ),
+          ),
+        ),
+      );
+      handle.states.add(
+        RecoveryLobbySnapshot(
+          state: _state(finished: false),
+          members: const [],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Load key share'));
+      await tester.pump();
+      handle.states.add(
+        RecoveryLobbySnapshot(state: _state(finished: true), members: const []),
+      );
+      await tester.pump();
+      expect(find.textContaining("can't be saved"), findsNothing);
+
+      handle.postLanded.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining("can't be saved"), findsWidgets);
+      expect(find.text('Save wallet'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'save stays hidden from picking a new share until its post settles',
+    (tester) async {
+      // An earlier post of ours counts, so a finish shows Save at once.
+      final handle = _FakeHandle()..posted = true;
+      final picked = Completer<RemoteShareResult?>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RemoteRecoveryPage.joined(
+              coord: _FakeCoordinator(),
+              nostrClient: _FakeNostrClient(),
+              handle: handle,
+              encryptionKey: SymmetricKey(field0: U8Array32(Uint8List(32))),
+              pickShare: (_) => picked.future,
+            ),
+          ),
+        ),
+      );
+      handle.states.add(
+        RecoveryLobbySnapshot(
+          state: _state(finished: false),
+          members: const [],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Load key share'));
+      await tester.pump();
+      // The leader finishes while the user is still picking a share.
+      handle.states.add(
+        RecoveryLobbySnapshot(state: _state(finished: true), members: const []),
+      );
+      await tester.pump();
+      expect(find.text('Save wallet'), findsOneWidget);
+
+      picked.complete(RemoteShareResultDeviceShare(share: _FakeRecoverShare()));
+      await tester.pump();
+      expect(find.text('Save wallet'), findsNothing);
+
+      handle.postLanded.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Save wallet'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'a finish that lands before a picked share starts posting keeps save hidden',
+    (tester) async {
+      // An earlier post of ours counts, but the user has just picked a new share.
+      final handle = _FakeHandle()
+        ..posted = true
+        ..postStarts = Completer<void>();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RemoteRecoveryPage.joined(
+              coord: _FakeCoordinator(),
+              nostrClient: _FakeNostrClient(),
+              handle: handle,
+              encryptionKey: SymmetricKey(field0: U8Array32(Uint8List(32))),
+              pickShare: (_) async =>
+                  RemoteShareResultDeviceShare(share: _FakeRecoverShare()),
+            ),
+          ),
+        ),
+      );
+      handle.states.add(
+        RecoveryLobbySnapshot(
+          state: _state(finished: false),
+          members: const [],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Load key share'));
+      await tester.pump();
+      handle.states.add(
+        RecoveryLobbySnapshot(state: _state(finished: true), members: const []),
+      );
+      await tester.pump();
+      expect(find.text('Save wallet'), findsNothing);
+
+      handle.postStarts!.complete();
+      await tester.pump();
+      expect(find.text('Save wallet'), findsNothing);
+
+      handle.postLanded.complete();
+      await tester.pumpAndSettle();
       expect(find.text('Save wallet'), findsOneWidget);
     },
   );

@@ -164,6 +164,10 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   List<SharePost>? _sharesToSave;
   String? _saveBlockedReason;
 
+  /// Shares picked on this page whose posts haven't settled. The Rust side counts a post only
+  /// once its task starts, a moment after the pick, so the page counts it from the pick.
+  int _postsPending = 0;
+
   @override
   void initState() {
     super.initState();
@@ -312,6 +316,8 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   /// Works out, without saving anything, which of our shares the finished
   /// recovery would be saved with or why it must not be saved.
   void _checkSave() {
+    // A share picked a moment ago changes which shares count, so the check waits for its post.
+    if (_postsPending > 0) return;
     try {
       _sharesToSave = _handle!.sharesToSave();
     } catch (e) {
@@ -352,6 +358,7 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
   }
 
   Future<void> _persist() async {
+    if (_postsPending > 0) return;
     setState(() {
       _persisting = true;
       _error = null;
@@ -472,6 +479,13 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
             ),
           );
     if (result == null || !mounted) return;
+    // The device holds the picked share from now on, so a save result worked out for its
+    // earlier post no longer holds. Save stays hidden until the new post settles.
+    setState(() {
+      _postsPending += 1;
+      _sharesToSave = null;
+      _saveBlockedReason = null;
+    });
     try {
       final post = sharePostFromRemoteResult(
         result,
@@ -488,17 +502,21 @@ class _RemoteRecoveryPageState extends State<RemoteRecoveryPage> {
       setState(() {
         _error = null;
         _postedThisSession = true;
-        // The leader may have finished while this share was being posted. Check again now
-        // that the post counts.
-        if (_snapshot?.state.finished != null && _recoveredRef == null) {
-          _sharesToSave = null;
-          _saveBlockedReason = null;
-          _checkSave();
-        }
       });
     } catch (e) {
       if (!mounted) return;
       setState(() => _error = '$e');
+    } finally {
+      _postsPending -= 1;
+    }
+    // The leader may have finished while this share was being posted, and a post that failed
+    // still replaced the device's older one. Check again now that the post has settled.
+    if (_snapshot?.state.finished != null && _recoveredRef == null) {
+      setState(() {
+        _sharesToSave = null;
+        _saveBlockedReason = null;
+        _checkSave();
+      });
     }
   }
 

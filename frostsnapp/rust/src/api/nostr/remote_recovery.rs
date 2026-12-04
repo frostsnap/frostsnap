@@ -278,12 +278,66 @@ pub struct RemoteRecoveryLobbyHandle {
     cancel_reason: Arc<Mutex<Option<RecoveryCancelReason>>>,
     closed: Arc<AtomicBool>,
     state_changed: Arc<Notify>,
-    /// Shares this app posted to this lobby during this session, keyed by the post's event id.
-    /// Only these count as ours when saving, so an old post of ours replayed into a new lobby
-    /// can't make us save a wallet we never chose to recover.
-    posted: Mutex<HashMap<EventId, LocalShareBinding>>,
-    /// Share posts that haven't come back from the relays yet.
-    posts_in_flight: std::sync::atomic::AtomicUsize,
+    /// The share posts of this session. Only these count as ours when saving, so an old post of
+    /// ours replayed into a new lobby can't make us save a wallet we never chose to recover.
+    posted: Mutex<OurShares>,
+    /// Lets one share post out at a time, so the order posts start in is also the order the
+    /// lobby stamps them in, and a device's newest post here is its newest post in the lobby.
+    post_turn: tokio::sync::Mutex<()>,
+}
+
+/// This app's share posts during a session, behind one lock so the save check sees a post
+/// either before it starts or as in flight.
+#[frb(ignore)]
+#[derive(Default)]
+struct OurShares {
+    /// The newest post for each device. A device counts only with the share it was last asked
+    /// to post.
+    newest: BTreeMap<DeviceId, PostedShare>,
+    /// Posts that haven't come back from the relays yet.
+    in_flight: usize,
+    /// How many posts this session started.
+    started: u64,
+}
+
+impl OurShares {
+    /// Records a post as its device's newest before the post goes out, since the device holds
+    /// that share now. Returns the number that tells this post apart from later ones.
+    fn start(&mut self, device_id: DeviceId, binding: LocalShareBinding) -> u64 {
+        let attempt = self.started;
+        self.started += 1;
+        self.in_flight += 1;
+        let newest = PostedShare {
+            attempt,
+            event_id: None,
+            binding,
+        };
+        self.newest.insert(device_id, newest);
+        attempt
+    }
+
+    /// Records how a post ended. It counts only once a relay took it, and only while no later
+    /// post for the same device has started.
+    fn settle(&mut self, device_id: DeviceId, attempt: u64, event_id: Option<EventId>) {
+        self.in_flight -= 1;
+        if let Some(newest) = self.newest.get_mut(&device_id) {
+            if newest.attempt == attempt {
+                newest.event_id = event_id;
+            }
+        }
+    }
+}
+
+/// The newest share this app posted for a device during this session.
+#[frb(ignore)]
+#[derive(Debug)]
+pub(crate) struct PostedShare {
+    /// Tells this post apart from a later post for the same device.
+    pub attempt: u64,
+    /// The post's event id, once a relay took the post. A post no relay took still replaces
+    /// the device's older post, because the device holds the newer share now.
+    pub event_id: Option<EventId>,
+    pub binding: LocalShareBinding,
 }
 
 /// What the device that held a posted share says about the wallet the share belongs to. Every
@@ -326,8 +380,8 @@ impl RemoteRecoveryLobbyHandle {
             cancel_reason: bridge.cancel_reason.clone(),
             closed: Arc::new(AtomicBool::new(false)),
             state_changed: bridge.state_changed.clone(),
-            posted: Mutex::new(HashMap::new()),
-            posts_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            posted: Mutex::new(OurShares::default()),
+            post_turn: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -391,17 +445,20 @@ impl RemoteRecoveryLobbyHandle {
             }
             None => LocalShareBinding::default(),
         };
+        let _turn = self.post_turn.lock().await;
         // While the post is in flight, the save check can't tell yet whether it counts, so it
         // waits instead of refusing. A leader who finishes meanwhile can't block the save.
-        self.posts_in_flight.fetch_add(1, Ordering::SeqCst);
+        let device_id = post.device_id;
+        let attempt = self.posted.lock().unwrap().start(device_id, binding);
         let published = self.inner.post_share(post).await.and_then(|outcome| {
             require_relay_success(&outcome, "post_share")?;
             Ok(outcome.inner_event_id)
         });
-        if let Ok(event_id) = &published {
-            self.posted.lock().unwrap().insert(*event_id, binding);
-        }
-        self.posts_in_flight.fetch_sub(1, Ordering::SeqCst);
+        let event_id = published.as_ref().ok().copied();
+        self.posted
+            .lock()
+            .unwrap()
+            .settle(device_id, attempt, event_id);
         published
     }
 
@@ -450,30 +507,14 @@ impl RemoteRecoveryLobbyHandle {
     /// the wallet must not be saved, so the app can show it before the user is asked to save.
     #[frb(sync)]
     pub fn shares_to_save(&self) -> Result<Vec<SharePost>> {
-        let (local_ras, _) = self.verified_recovery()?;
-        let latest = self
-            .state_broadcast
-            .latest()
-            .ok_or_else(|| anyhow!("no recovery lobby snapshot available"))?;
-        let images: BTreeSet<ShareImage> = local_ras
-            .held_shares
-            .iter()
-            .map(|share| share.held_share.share_image)
-            .collect();
-        let posted = self.posted.lock().unwrap();
-        Ok(latest
-            .state
-            .shares
-            .iter()
-            .filter(|obs| {
-                posted.contains_key(&obs.event_id) && images.contains(&obs.post.share_image)
-            })
-            .map(|obs| obs.post.clone())
-            .collect())
+        Ok(self.verified_recovery()?.posts)
     }
 
-    fn verified_recovery(&self) -> Result<(RecoveringAccessStructure, BTreeSet<DeviceId>)> {
-        if self.posts_in_flight.load(Ordering::SeqCst) > 0 {
+    fn verified_recovery(&self) -> Result<LocalRecovery> {
+        // Every post starts under this lock, so none can start between this check and the read
+        // of our posts below.
+        let posted = self.posted.lock().unwrap();
+        if posted.in_flight > 0 {
             return Err(anyhow!("{POST_IN_FLIGHT}"));
         }
         let slot = self.finished_slot.lock().unwrap();
@@ -490,14 +531,13 @@ impl RemoteRecoveryLobbyHandle {
             .state_broadcast
             .latest()
             .ok_or_else(|| anyhow!("no recovery lobby snapshot available"))?;
-        let posted = self.posted.lock().unwrap();
         verified_local_recovery(
             &slot.ras,
             slot.purpose,
             &latest.state.shares,
             &OurPosts {
                 me,
-                posted: &posted,
+                posted: &posted.newest,
             },
         )
     }
@@ -521,15 +561,15 @@ impl RemoteRecoveryLobbyHandle {
                 purpose: s.purpose,
             })
             .ok_or_else(|| anyhow!("recovery not finished yet"))?;
-        let (local_ras, my_local_devices) = self.verified_recovery()?;
+        let ours = self.verified_recovery()?;
 
         let mut rng = rand::thread_rng();
         coord
             .call_finalize_remote_recovery(
-                &local_ras,
+                &ours.ras,
                 slot.key_name.clone(),
                 slot.purpose,
-                &my_local_devices,
+                &ours.devices,
                 encryption_key,
                 &mut rng,
             )
@@ -541,16 +581,25 @@ impl RemoteRecoveryLobbyHandle {
 #[frb(ignore)]
 pub(crate) struct OurPosts<'a> {
     pub me: PublicKey,
-    pub posted: &'a HashMap<EventId, LocalShareBinding>,
+    pub posted: &'a BTreeMap<DeviceId, PostedShare>,
+}
+
+/// The part of a finished recovery that is ours to save.
+#[frb(ignore)]
+pub(crate) struct LocalRecovery {
+    pub ras: RecoveringAccessStructure,
+    pub devices: BTreeSet<DeviceId>,
+    /// Our posts the wallet is saved with, one for each device in `devices`.
+    pub posts: Vec<SharePost>,
 }
 
 /// Decides which of our shares the recovered wallet is saved with, and refuses to save it when
 /// it can't be ours.
 ///
-/// Only shares we posted to this lobby during this session count, newest first per device, and
-/// only if their image lies on the recovered key. A peer's post never counts, so a peer can
-/// neither claim one of our devices nor stop us from saving by claiming its id first. A member
-/// whose share the leader didn't use still gets its own devices saved.
+/// Only shares we posted to this lobby during this session count, only each device's newest
+/// post, and only if its image lies on the recovered key. A peer's post never counts, so a peer
+/// can neither claim one of our devices nor stop us from saving by claiming its id first. A
+/// member whose share the leader didn't use still gets its own devices saved.
 ///
 /// A device that already held its share knows which wallet the share belongs to. If that
 /// wallet, its threshold or its purpose differs from what was recovered, the recovered key was
@@ -561,7 +610,7 @@ pub(crate) fn verified_local_recovery(
     purpose: KeyPurpose,
     shares: &[ObservedShare],
     ours: &OurPosts<'_>,
-) -> Result<(RecoveringAccessStructure, BTreeSet<DeviceId>)> {
+) -> Result<LocalRecovery> {
     let root_shared_key = slot_ras
         .shared_key
         .as_ref()
@@ -570,20 +619,9 @@ pub(crate) fn verified_local_recovery(
 
     let mut my_local_devices = BTreeSet::new();
     let mut my_verified_shares = Vec::new();
-    let mut seen_devices = BTreeSet::new();
+    let mut my_posts = Vec::new();
 
-    for obs in shares.iter().rev() {
-        if obs.author != ours.me {
-            continue;
-        }
-        let Some(binding) = ours.posted.get(&obs.event_id) else {
-            continue;
-        };
-        // Only a device's newest post counts, even when that post doesn't fit. An older
-        // backup the device was loaded with before must not count in its place.
-        if !seen_devices.insert(obs.post.device_id) {
-            continue;
-        }
+    for (obs, binding) in newest_posts(shares, ours) {
         if root_shared_key.share_image(obs.post.share_image.index) != obs.post.share_image {
             continue;
         }
@@ -597,6 +635,7 @@ pub(crate) fn verified_local_recovery(
         )?;
         my_local_devices.insert(obs.post.device_id);
         my_verified_shares.push(obs.post.to_recover_share());
+        my_posts.push(obs.post.clone());
     }
 
     if my_verified_shares.is_empty() {
@@ -610,7 +649,31 @@ pub(crate) fn verified_local_recovery(
         held_shares: my_verified_shares,
         shared_key: Some(root_shared_key.clone()),
     };
-    Ok((local_ras, my_local_devices))
+    Ok(LocalRecovery {
+        ras: local_ras,
+        devices: my_local_devices,
+        posts: my_posts,
+    })
+}
+
+/// Each device's newest post of ours, as found in `shares`, with what the device said about it.
+/// Only a device's newest post counts, even when it doesn't fit or the lobby never took it in,
+/// so an older backup the device was loaded with before can't count in its place. `shares`
+/// isn't in post order, since a Finish can bring back a share that a newer post replaced.
+fn newest_posts<'a>(
+    shares: &'a [ObservedShare],
+    ours: &OurPosts<'a>,
+) -> Vec<(&'a ObservedShare, &'a LocalShareBinding)> {
+    ours.posted
+        .values()
+        .filter_map(|posted| {
+            let event_id = posted.event_id?;
+            let obs = shares
+                .iter()
+                .find(|obs| obs.event_id == event_id && obs.author == ours.me)?;
+            Some((obs, &posted.binding))
+        })
+        .collect()
 }
 
 fn check_binding(
@@ -789,21 +852,45 @@ mod tests {
         }
     }
 
-    /// Every event in `events` counts as posted by us this session, from a physical backup.
-    fn posted(events: &[u8]) -> HashMap<EventId, LocalShareBinding> {
-        events
-            .iter()
-            .map(|e| (eid(*e), LocalShareBinding::default()))
-            .collect()
+    /// Each event in `events`, found in `shares`, counts as posted by us this session from a
+    /// physical backup. A later event for a device replaces an earlier one, the way
+    /// `post_share` records them.
+    fn posted(shares: &[ObservedShare], events: &[u8]) -> BTreeMap<DeviceId, PostedShare> {
+        let mut posted = BTreeMap::new();
+        for (attempt, event) in (0..).zip(events) {
+            let obs = shares.iter().find(|o| o.event_id == eid(*event)).unwrap();
+            let newest = PostedShare {
+                attempt,
+                event_id: Some(obs.event_id),
+                binding: LocalShareBinding::default(),
+            };
+            posted.insert(obs.post.device_id, newest);
+        }
+        posted
+    }
+
+    /// A single post of ours for `device`, with what the device said about it.
+    fn posted_with(
+        device: DeviceId,
+        event: u8,
+        binding: LocalShareBinding,
+    ) -> BTreeMap<DeviceId, PostedShare> {
+        let newest = PostedShare {
+            attempt: 0,
+            event_id: Some(eid(event)),
+            binding,
+        };
+        BTreeMap::from([(device, newest)])
     }
 
     fn verify(
         ras: &RecoveringAccessStructure,
         shares: &[ObservedShare],
         me: PublicKey,
-        posted: &HashMap<EventId, LocalShareBinding>,
+        posted: &BTreeMap<DeviceId, PostedShare>,
     ) -> Result<(RecoveringAccessStructure, BTreeSet<DeviceId>)> {
         verified_local_recovery(ras, PURPOSE, shares, &OurPosts { me, posted })
+            .map(|ours| (ours.ras, ours.devices))
     }
 
     #[test]
@@ -816,7 +903,7 @@ mod tests {
             obs(1, attacker, did(1), attacker_key.share_image(share_idx(1))),
             obs(2, attacker, did(2), attacker_key.share_image(share_idx(2))),
         ];
-        assert!(verify(&ras, &shares, me, &posted(&[])).is_err());
+        assert!(verify(&ras, &shares, me, &posted(&shares, &[])).is_err());
     }
 
     #[test]
@@ -831,7 +918,7 @@ mod tests {
             obs(2, attacker, did(2), attacker_key.share_image(share_idx(2))),
             obs(3, me, did(3), victim_key.share_image(share_idx(1))),
         ];
-        assert!(verify(&ras, &shares, me, &posted(&[3])).is_err());
+        assert!(verify(&ras, &shares, me, &posted(&shares, &[3])).is_err());
     }
 
     #[test]
@@ -850,7 +937,7 @@ mod tests {
         };
         let shares = vec![attacker_obs, my_obs];
 
-        let (local_ras, devices) = verify(&slot_ras, &shares, me, &posted(&[2])).unwrap();
+        let (local_ras, devices) = verify(&slot_ras, &shares, me, &posted(&shares, &[2])).unwrap();
         assert_eq!(devices, BTreeSet::from([did(3)]));
         let local_map = local_ras.compatible_device_to_share_index().unwrap();
         assert_eq!(local_map.len(), 1);
@@ -878,7 +965,7 @@ mod tests {
         };
         let shares = vec![peer1_obs, peer2_obs, my_obs];
 
-        let (local_ras, devices) = verify(&slot_ras, &shares, me, &posted(&[3])).unwrap();
+        let (local_ras, devices) = verify(&slot_ras, &shares, me, &posted(&shares, &[3])).unwrap();
         assert_eq!(devices, BTreeSet::from([did(3)]));
         let local_map = local_ras.compatible_device_to_share_index().unwrap();
         assert_eq!(local_map.len(), 1);
@@ -914,7 +1001,7 @@ mod tests {
             obs(1, me, did(1), key.share_image(share_idx(1))),
             obs(2, peer, did(2), key.share_image(share_idx(2))),
         ];
-        let (local_ras, verified) = verify(&ras, &shares, me, &posted(&[1])).unwrap();
+        let (local_ras, verified) = verify(&ras, &shares, me, &posted(&shares, &[1])).unwrap();
         assert_eq!(verified, BTreeSet::from([did(1)]));
         let local_map = local_ras.compatible_device_to_share_index().unwrap();
         assert_eq!(local_map.len(), 1);
@@ -932,7 +1019,7 @@ mod tests {
             obs(1, me, did(1), key.share_image(share_idx(1))),
             obs(2, peer, did(2), key.share_image(share_idx(2))),
         ];
-        assert!(verify(&ras, &shares, me, &posted(&[])).is_err());
+        assert!(verify(&ras, &shares, me, &posted(&shares, &[])).is_err());
     }
 
     /// A key built to pass through our share's image is refused when the device holding that
@@ -963,7 +1050,7 @@ mod tests {
             threshold: Some(2),
             purpose: Some(PURPOSE),
         };
-        let posted = HashMap::from([(eid(1), device_knows.clone())]);
+        let posted = posted_with(did(1), 1, device_knows);
 
         assert!(verify(&ras_with_key(rogue_key), &shares, me, &posted).is_err());
         assert!(verify(&ras_with_key(real_key), &shares, me, &posted).is_ok());
@@ -974,7 +1061,7 @@ mod tests {
         let key = test_shared_key(5, 7);
         let me = pk(1);
         let shares = vec![obs(1, me, did(1), key.share_image(share_idx(1)))];
-        let with = |binding: LocalShareBinding| HashMap::from([(eid(1), binding)]);
+        let with = |binding: LocalShareBinding| posted_with(did(1), 1, binding);
 
         let three_of_n = LocalShareBinding {
             threshold: Some(3),
@@ -998,7 +1085,8 @@ mod tests {
             obs(1, me, did(1), key.share_image(share_idx(1))),
             obs(2, me, did(1), key.share_image(share_idx(2))),
         ];
-        let (local_ras, _) = verify(&ras_with_key(key), &shares, me, &posted(&[1, 2])).unwrap();
+        let (local_ras, _) =
+            verify(&ras_with_key(key), &shares, me, &posted(&shares, &[1, 2])).unwrap();
         let local_map = local_ras.compatible_device_to_share_index().unwrap();
         assert_eq!(local_map.get(&did(1)), Some(&share_idx(2)));
     }
@@ -1033,6 +1121,90 @@ mod tests {
             obs(1, me, did(1), key.share_image(share_idx(1))),
             obs(2, me, did(1), other.share_image(share_idx(2))),
         ];
-        assert!(verify(&ras_with_key(key), &shares, me, &posted(&[1, 2])).is_err());
+        assert!(verify(&ras_with_key(key), &shares, me, &posted(&shares, &[1, 2])).is_err());
+    }
+
+    /// A Finish that names a share a newer post replaced puts the older share at the end of the
+    /// lobby's list. The newer post still counts, because we posted it last.
+    #[test]
+    fn persist_verification_keeps_the_newest_post_after_a_finish_brings_back_an_older_one() {
+        let key = test_shared_key(5, 7);
+        let me = pk(1);
+        let newer = obs(2, me, did(1), key.share_image(share_idx(2)));
+        let older = obs(1, me, did(1), key.share_image(share_idx(1)));
+        let shares = vec![newer, older];
+        let (local_ras, devices) =
+            verify(&ras_with_key(key), &shares, me, &posted(&shares, &[1, 2])).unwrap();
+        assert_eq!(devices, BTreeSet::from([did(1)]));
+        let local_map = local_ras.compatible_device_to_share_index().unwrap();
+        assert_eq!(local_map.len(), 1);
+        assert_eq!(local_map.get(&did(1)), Some(&share_idx(2)));
+    }
+
+    /// The older post fits the key and sits last in the lobby's list, but the device now holds
+    /// the newer share, which doesn't fit. Nothing is saved.
+    #[test]
+    fn persist_verification_refuses_an_older_post_that_a_finish_brought_back() {
+        let key = test_shared_key(5, 7);
+        let other = test_shared_key(9, 11);
+        let me = pk(1);
+        let newer = obs(2, me, did(1), other.share_image(share_idx(2)));
+        let older = obs(1, me, did(1), key.share_image(share_idx(1)));
+        let shares = vec![newer, older];
+        assert!(verify(&ras_with_key(key), &shares, me, &posted(&shares, &[1, 2])).is_err());
+    }
+
+    /// Two posts for one device that end in the other order. The later post stays the newest,
+    /// and the earlier post never takes its place.
+    #[test]
+    fn a_later_post_stays_newest_whatever_order_the_posts_end_in() {
+        let mut ours = OurShares::default();
+        let first = ours.start(did(1), LocalShareBinding::default());
+        let second = ours.start(did(1), LocalShareBinding::default());
+        assert_eq!(ours.in_flight, 2);
+        ours.settle(did(1), second, Some(eid(2)));
+        ours.settle(did(1), first, Some(eid(1)));
+        assert_eq!(ours.in_flight, 0);
+        assert_eq!(ours.newest[&did(1)].event_id, Some(eid(2)));
+    }
+
+    /// A newer post no relay took leaves the device without a post that counts, since the
+    /// device holds the newer share.
+    #[test]
+    fn a_failed_newer_post_keeps_the_older_one_from_counting() {
+        let mut ours = OurShares::default();
+        let first = ours.start(did(1), LocalShareBinding::default());
+        ours.settle(did(1), first, Some(eid(1)));
+        let second = ours.start(did(1), LocalShareBinding::default());
+        ours.settle(did(1), second, None);
+        assert_eq!(ours.in_flight, 0);
+        assert_eq!(ours.newest[&did(1)].event_id, None);
+    }
+
+    /// A newer post the lobby never took in, because it came after the Finish or no relay took
+    /// it, still keeps the older post from counting. The device holds the newer share.
+    #[test]
+    fn persist_verification_refuses_an_older_post_when_the_newer_one_is_missing() {
+        let key = test_shared_key(5, 7);
+        let me = pk(1);
+        let shares = vec![obs(1, me, did(1), key.share_image(share_idx(1)))];
+        assert!(verify(
+            &ras_with_key(key.clone()),
+            &shares,
+            me,
+            &posted(&shares, &[1])
+        )
+        .is_ok());
+
+        for newer_event in [Some(eid(2)), None] {
+            let mut ours = posted(&shares, &[1]);
+            let newer = PostedShare {
+                attempt: 1,
+                event_id: newer_event,
+                binding: LocalShareBinding::default(),
+            };
+            ours.insert(did(1), newer);
+            assert!(verify(&ras_with_key(key.clone()), &shares, me, &ours).is_err());
+        }
     }
 }
