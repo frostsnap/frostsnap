@@ -1201,6 +1201,25 @@ impl FfiCoordinator {
         Ok(())
     }
 
+    /// The user left a backup entry on `device_id` before saving it. Ends the entry and tells
+    /// only that device, so other devices carry on. Returns whether an entry was going.
+    pub fn leave_physical_backup_entry(&self, device_id: DeviceId) -> bool {
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        let mut left = false;
+        while let Some(entry) = ui_stack.find_mut(|entry: &EnterPhysicalBackup| {
+            entry.device_id() == device_id && entry.is_complete().is_none()
+        }) {
+            entry.leave();
+            left = true;
+        }
+        if left {
+            // Queued while `ui_stack` is held, so any protocol started next sends its own
+            // requests after this Cancel.
+            self.usb_sender.send_cancel(device_id);
+        }
+        left
+    }
+
     pub fn tell_device_to_check_backup(
         &self,
         device_id: DeviceId,
@@ -1533,9 +1552,11 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
 /// A save or consolidation asks the device for the backup it entered. An unplug or reconnect ends
 /// the entry and drops the backup on the device, which would then panic at the request.
 fn backup_still_entered(ui_stack: &mut UiStack, phase: &PhysicalBackupPhase) -> Result<()> {
+    // Not just the topmost entry: one left for another device stays until the worker's next
+    // poll.
     let entered = ui_stack
-        .get_mut::<EnterPhysicalBackup>()
-        .is_some_and(|entry| entry.holds(phase));
+        .find_mut(|entry: &EnterPhysicalBackup| entry.holds(phase))
+        .is_some();
     if !entered {
         return Err(anyhow!(
             "the device was unplugged or reconnected after the backup was entered, so it needs entering again"
@@ -1808,6 +1829,70 @@ mod test {
             }));
             assert!(result.is_ok(), "{name} took db before coordinator");
         }
+    }
+
+    /// A left entry stays on the stack until the worker's next poll, and the check before a save
+    /// must look past it to the entry that holds the backup.
+    #[test]
+    fn a_left_entry_on_top_doesnt_hide_the_entry_that_holds_the_backup() {
+        use frostsnap_core::schnorr_fun::{
+            frost::ShareImage,
+            fun::{marker::*, Scalar},
+        };
+        let ffi = ffi_coordinator();
+        let saving_device = DeviceId::new(Point::random(&mut rand::thread_rng()));
+        ffi.tell_device_to_enter_physical_backup(saving_device, "Bravo", ())
+            .unwrap();
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        let phase = PhysicalBackupPhase {
+            backup: message::EnteredPhysicalBackup {
+                enter_physical_id: ui_stack
+                    .get_mut::<EnterPhysicalBackup>()
+                    .unwrap()
+                    .enter_physical_id(),
+                share_image: ShareImage {
+                    index: Scalar::<Secret, NonZero>::one().public(),
+                    image: Point::random(&mut rand::thread_rng()).mark_zero(),
+                },
+            },
+            from: saving_device,
+        };
+        ui_stack.process_to_user_message(CoordinatorToUserMessage::Restoration(
+            ToUserRestoration::PhysicalBackupEntered(Box::new(phase)),
+        ));
+        drop(ui_stack);
+
+        let left_device = DeviceId([2; 33]);
+        ffi.tell_device_to_enter_physical_backup(left_device, "Alpha", ())
+            .unwrap();
+        assert!(ffi.leave_physical_backup_entry(left_device));
+
+        assert!(backup_still_entered(&mut ffi.ui_stack.lock().unwrap(), &phase).is_ok());
+    }
+
+    /// Leaving an entry before the save ends it, so a later unplug of its device finds nothing
+    /// to abort, and it leaves every other protocol alone.
+    #[test]
+    fn leaving_a_backup_entry_ends_only_that_entry() {
+        let ffi = ffi_coordinator();
+        let left_device = DeviceId([2; 33]);
+        let other_device = DeviceId([3; 33]);
+        ffi.tell_device_to_enter_physical_backup(left_device, "Alpha", ())
+            .unwrap();
+        ffi.tell_device_to_enter_physical_backup(other_device, "Bravo", ())
+            .unwrap();
+
+        assert!(ffi.leave_physical_backup_entry(left_device));
+        assert!(!ffi.leave_physical_backup_entry(left_device));
+
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        assert!(!ui_stack.clean_finished(), "no Cancel to every device");
+        assert!(ui_stack
+            .find_mut(|entry: &EnterPhysicalBackup| entry.device_id() == left_device)
+            .is_none());
+        assert!(ui_stack
+            .find_mut(|entry: &EnterPhysicalBackup| entry.device_id() == other_device)
+            .is_some());
     }
 
     /// A Rust error from a stream call never reaches the Dart stream, so a name the device can't

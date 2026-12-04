@@ -46,6 +46,11 @@ class RecoveryProtocol {
     deviceName: deviceName,
   );
 
+  /// Both this and [enterPhysicalBackup] run synchronously, so this always
+  /// ends the entry the flow started, never one started after it.
+  void leavePhysicalBackup(DeviceId device) =>
+      coord.leavePhysicalBackupEntry(deviceId: device);
+
   Future<RestorationId> startRestoringWallet({
     required String name,
     required int? threshold,
@@ -308,6 +313,11 @@ class RecoveryFlowController extends ChangeNotifier {
         _nonceStream?.close();
         _nonceStream = null;
       case EnterBackupStage():
+        // Once the save or consolidation goes out, the device's reply ends
+        // the entry. Before that, leaving would strand the device on its entry
+        // screen, and a later unplug would abort the entry and cancel every
+        // device.
+        if (!_backupStoreSent) _protocol.leavePhysicalBackup(targetDevice.id);
         _pendingBackupEntry = null;
         _savingBackup = false;
         _backupStoreSent = false;
@@ -653,7 +663,11 @@ class RecoveryFlowController extends ChangeNotifier {
           );
       }
     } catch (e, stackTrace) {
+      // Checked first, since a later entry of this flow owns the flag by now.
       if (!current()) return;
+      // The coordinator refuses a save or consolidation only before it goes
+      // out, so the entry is still the flow's to end.
+      if (e is AnyhowException) _backupStoreSent = false;
       _popOnError(
         title: 'Failed to save backup',
         message: '$e\n\nStack trace:\n$stackTrace',

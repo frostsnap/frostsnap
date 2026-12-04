@@ -16,6 +16,7 @@ pub struct EnterPhysicalBackup {
     connected: bool,
     entered: Option<restoration::PhysicalBackupPhase>,
     saved: bool,
+    left: bool,
     abort: Option<String>,
 }
 
@@ -35,6 +36,7 @@ impl EnterPhysicalBackup {
             connected: false,
             entered: None,
             saved: false,
+            left: false,
             abort: None,
         }
     }
@@ -43,7 +45,21 @@ impl EnterPhysicalBackup {
     /// nothing has ended the entry since. An unplug or reconnect ends it, and drops the backup on
     /// the device.
     pub fn holds(&self, phase: &restoration::PhysicalBackupPhase) -> bool {
-        self.abort.is_none() && self.entered.as_ref() == Some(phase)
+        !self.left && self.abort.is_none() && self.entered.as_ref() == Some(phase)
+    }
+
+    pub fn enter_physical_id(&self) -> EnterPhysicalId {
+        self.enter_physical_id
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.chosen_device
+    }
+
+    /// The user left the entry before saving. The caller tells the device itself, so the entry
+    /// ends without a Cancel to every device, and never sends its request if it hasn't yet.
+    pub fn leave(&mut self) {
+        self.left = true;
     }
 
     pub fn emit_state(&self) {
@@ -64,6 +80,10 @@ impl UiProtocol for EnterPhysicalBackup {
     fn is_complete(&self) -> Option<crate::Completion> {
         if self.saved {
             Some(crate::Completion::Success)
+        } else if self.left {
+            Some(crate::Completion::Abort {
+                send_cancel_to_all_devices: false,
+            })
         } else if self.abort.is_some() {
             Some(crate::Completion::Abort {
                 send_cancel_to_all_devices: true,
@@ -82,7 +102,7 @@ impl UiProtocol for EnterPhysicalBackup {
     }
 
     fn poll(&mut self) -> Vec<frostsnap_comms::CoordinatorSendMessage> {
-        if !self.sent_req && self.connected {
+        if !self.sent_req && self.connected && !self.left {
             self.sent_req = true;
             // The device saves the name it was previewed once the backup is saved, and drops it
             // on any Cancel or reconnect. Sending it right before the request, in the same queue,
@@ -257,6 +277,50 @@ mod test {
         assert!(!protocol.holds(&entered_phase(&protocol)));
 
         protocol.disconnected(CHOSEN);
+        assert!(!protocol.holds(&phase));
+    }
+
+    /// Leaving ends the entry. Only its own device needs a Cancel, which the caller sends, so
+    /// the entry doesn't cancel every device.
+    #[test]
+    fn leaving_ends_the_entry_without_cancelling_every_device() {
+        let mut protocol = protocol();
+        protocol.connected(CHOSEN, DeviceMode::Blank);
+        protocol.poll();
+        assert!(protocol.is_complete().is_none());
+
+        protocol.leave();
+        assert!(matches!(
+            protocol.is_complete(),
+            Some(crate::Completion::Abort {
+                send_cancel_to_all_devices: false
+            })
+        ));
+    }
+
+    /// An entry left before its first poll never asks the device, or the device would sit on an
+    /// entry screen nothing waits for.
+    #[test]
+    fn an_entry_left_before_its_request_never_sends_it() {
+        let mut protocol = protocol();
+        protocol.connected(CHOSEN, DeviceMode::Blank);
+        protocol.leave();
+        assert!(protocol.poll().is_empty());
+    }
+
+    /// The Cancel sent on leaving drops the backup on the device, so nothing may save its phase.
+    #[test]
+    fn a_left_entry_no_longer_holds_its_phase() {
+        let mut protocol = protocol();
+        protocol.connected(CHOSEN, DeviceMode::Blank);
+        protocol.poll();
+        let phase = entered_phase(&protocol);
+        protocol.process_to_user_message(CoordinatorToUserMessage::Restoration(
+            restoration::ToUserRestoration::PhysicalBackupEntered(Box::new(phase)),
+        ));
+        assert!(protocol.holds(&phase));
+
+        protocol.leave();
         assert!(!protocol.holds(&phase));
     }
 }
