@@ -2,7 +2,8 @@
 //!
 //! A bump replaces the transaction under BIP125. The replacement spends the same coins, so only
 //! one of the two can ever confirm, and nodes take the replacement only if it pays for the
-//! bandwidth the original already used.
+//! bandwidth the original already used. It either pays the same recipients a higher fee or, to
+//! cancel, pays everything back to this wallet.
 //!
 //! Like a send (see [`super::send`]), a bump is planned and then committed. Planning only reads
 //! the wallet, so the fee picker can re-plan at every rate, and committing is where a change
@@ -90,13 +91,20 @@ impl FeeAndSize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FeeBumpOptions {
     pub increase_fee: Result<(), BumpRefusal>,
+    pub cancel: Result<(), BumpRefusal>,
 }
 
 impl CoordSuperWallet {
     /// Which bumps `txid` allows right now. The app shows exactly these.
     pub fn fee_bump_options(&mut self, master_appkey: MasterAppkey, txid: Txid) -> FeeBumpOptions {
+        let replaceable = self.replaceable(master_appkey, txid);
+        let cancel = match &replaceable {
+            Ok(original) => self.check_pays_out(master_appkey, original),
+            Err(refusal) => Err(*refusal),
+        };
         FeeBumpOptions {
-            increase_fee: self.replaceable(master_appkey, txid).map(|_| ()),
+            increase_fee: replaceable.map(|_| ()),
+            cancel,
         }
     }
 
@@ -112,7 +120,9 @@ impl CoordSuperWallet {
     ) -> Result<TransactionTemplate> {
         let master_appkey = plan.master_appkey;
         match plan.kind {
-            FeeBumpKind::IncreaseFee => self.check_replacement_inputs(plan)?,
+            FeeBumpKind::IncreaseFee | FeeBumpKind::Cancel => {
+                self.check_replacement_inputs(plan)?
+            }
         }
 
         let mut template = TransactionTemplate::new();

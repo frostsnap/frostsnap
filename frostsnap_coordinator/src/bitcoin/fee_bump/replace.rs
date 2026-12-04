@@ -345,6 +345,73 @@ impl CoordSuperWallet {
         }
     }
 
+    /// Plan a replacement of `txid` that pays everything it spends, less a fee of `feerate`
+    /// sat/vB, to a fresh change address of this wallet. The payment is canceled if the
+    /// replacement confirms first.
+    pub fn plan_cancel(
+        &mut self,
+        master_appkey: MasterAppkey,
+        txid: Txid,
+        feerate: f64,
+        max_inputs: Option<usize>,
+    ) -> Result<FeeBumpPlan> {
+        let original = self
+            .cancellable(master_appkey, txid)
+            .map_err(FeeBumpError::from)?;
+        original.check_input_cap(max_inputs.unwrap_or(usize::MAX))?;
+        let rate = SatPerKvb::from_sat_per_vb(feerate);
+        original.check_rate(rate)?;
+
+        let back = |value| vec![PlannedOutput::Change { value, path: None }];
+        let txouts = sized(master_appkey, &back(0));
+        let vsize = signed_vsize(
+            original.tx.version,
+            original.tx.lock_time,
+            original.inputs.len(),
+            &txouts,
+        );
+        let fee = original.required_fee(rate, vsize);
+        let value: u64 = original
+            .inputs
+            .iter()
+            .map(|input| input.txout.value.to_sat())
+            .sum();
+        let back_value = value
+            .checked_sub(fee)
+            .filter(|&back| back >= DUST)
+            .ok_or(FeeBumpError::CannotPayFee { value, fee })?;
+        let inputs = original.inputs.clone();
+        original.plan(master_appkey, FeeBumpKind::Cancel, inputs, back(back_value))
+    }
+
+    /// `txid` as a transaction this wallet can cancel: replaceable, and paying somebody else.
+    fn cancellable(
+        &mut self,
+        master_appkey: MasterAppkey,
+        txid: Txid,
+    ) -> Result<Replaceable, BumpRefusal> {
+        let original = self.replaceable(master_appkey, txid)?;
+        self.check_pays_out(master_appkey, &original)?;
+        Ok(original)
+    }
+
+    /// A cancel needs a payment to cancel: an output this wallet doesn't own.
+    pub(super) fn check_pays_out(
+        &self,
+        master_appkey: MasterAppkey,
+        original: &Replaceable,
+    ) -> Result<(), BumpRefusal> {
+        let pays_out = original.tx.output.iter().any(|txout| {
+            self.spk_path(master_appkey, txout.script_pubkey.clone())
+                .is_none()
+        });
+        if pays_out {
+            Ok(())
+        } else {
+            Err(BumpRefusal::NothingToCancel)
+        }
+    }
+
     /// The commit-time check for a replacement: the original is still replaceable, the plan still
     /// fits its size limit, and every coin the plan adds is still a confirmed, unspent coin of
     /// this wallet.

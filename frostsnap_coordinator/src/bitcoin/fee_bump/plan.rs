@@ -10,6 +10,8 @@ use frostsnap_core::{tweak::BitcoinBip32Path, MasterAppkey};
 pub enum FeeBumpKind {
     /// Replace the transaction with one that pays every recipient the same and the miner more.
     IncreaseFee,
+    /// Replace the transaction with one that pays everything back to this wallet.
+    Cancel,
 }
 
 /// A coin a bump spends, pinned by its identity and what it carried when planned.

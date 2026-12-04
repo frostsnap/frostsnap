@@ -19,6 +19,8 @@ pub enum BumpRefusal {
     /// It spends a coin the wallet can't value, or pays out more than it spends, so what it pays
     /// is unknown.
     FeeUnknown,
+    /// It pays nobody outside this wallet, so there is no payment to cancel.
+    NothingToCancel,
 }
 
 impl fmt::Display for BumpRefusal {
@@ -41,6 +43,10 @@ impl fmt::Display for BumpRefusal {
             BumpRefusal::FeeUnknown => {
                 "This wallet can't tell what fee this transaction pays, because it doesn't know \
                  every coin the transaction spends."
+            }
+            BumpRefusal::NothingToCancel => {
+                "This transaction only moves coins within this wallet, so there's no payment to \
+                 cancel."
             }
         })
     }
@@ -72,6 +78,11 @@ pub enum FeeBumpError {
         vsize: u64,
         max_vsize: u64,
     },
+    /// The `value` sats a bump moves can't pay its `fee` and leave an output above dust.
+    CannotPayFee {
+        value: u64,
+        fee: u64,
+    },
 }
 
 impl FeeBumpError {
@@ -81,7 +92,8 @@ impl FeeBumpError {
             FeeBumpError::FeerateTooLow { .. }
             | FeeBumpError::InsufficientFunds { .. }
             | FeeBumpError::NeedsMoreInputs { .. }
-            | FeeBumpError::TooLarge { .. } => true,
+            | FeeBumpError::TooLarge { .. }
+            | FeeBumpError::CannotPayFee { .. } => true,
             FeeBumpError::Refused(_) | FeeBumpError::TooManyInputs { .. } => false,
         }
     }
@@ -115,6 +127,11 @@ impl fmt::Display for FeeBumpError {
                 f,
                 "The replacement would be {vsize} vB, and the network takes this transaction \
                  only up to {max_vsize} vB. Pick a lower feerate."
+            ),
+            FeeBumpError::CannotPayFee { value, fee } => write!(
+                f,
+                "The {value} sat this moves can't pay the {fee} sat fee and leave a usable \
+                 output. Pick a lower feerate."
             ),
         }
     }
