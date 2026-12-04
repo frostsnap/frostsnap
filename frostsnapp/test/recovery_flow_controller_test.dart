@@ -779,7 +779,7 @@ void main() {
       h.controller.dispose();
     });
 
-    test('a save that went out leaves the entry to the device', () async {
+    test('closing once the save went out leaves the entry alone', () async {
       final h = entering();
       h.protocol.backupEvents!.add(
         backupState(entered: StubPhysicalBackupPhase()),
@@ -816,7 +816,7 @@ void main() {
       h.controller.dispose();
     });
 
-    test('a saved backup leaves the entry to the device', () async {
+    test('a saved backup leaves the entry alone', () async {
       final h = entering();
       h.protocol.backupEvents!.add(
         backupState(entered: StubPhysicalBackupPhase()),
