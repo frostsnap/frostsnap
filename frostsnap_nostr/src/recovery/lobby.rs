@@ -59,7 +59,7 @@ const MAX_FINISH_REFS: usize = MAX_SHARES;
 /// step, so only a Finish that names other shares gets near this.
 const MAX_FINISH_WORK: usize = MAX_SEARCH_WORK / 10;
 
-/// Most Share events the lobby remembers by id, beyond the ones a held Finish names.
+/// Most Share events the lobby remembers by id, beyond the ones the newest Finish names.
 const MAX_SHARE_EVENTS: usize = 4 * MAX_SHARES;
 
 // =============================================================================
@@ -714,8 +714,16 @@ struct RecoveryRuntime {
     /// Every Share seen, by event id, so a Finish can name a share that a newer share from the
     /// same device replaced in the pool.
     share_events: HashMap<EventId, ObservedShare>,
+    /// Shares the newest Finish names that `share_events` lacks, because it was full when they
+    /// arrived. A repost that replaces one of them in the pool doesn't lose it, and a newer
+    /// Finish keeps only the ones it names, so this stays bounded across Finishes.
+    finish_shares: HashMap<EventId, ObservedShare>,
     /// The runner has replayed what it loaded at start.
     replayed: bool,
+    /// The newest Finish the lobby took, whether held, queued, being verified or applied. The
+    /// lobby ignores a Finish no newer than this, so of the Finishes a member gets before the
+    /// lobby finishes, the newest wins in any delivery order.
+    newest_finish: Option<FinishOrder>,
     held_finish: Option<HeldFinish>,
     /// A Finish waiting for verification, and whether one is being verified.
     queued_verification: Option<QueuedVerification>,
@@ -725,13 +733,13 @@ struct RecoveryRuntime {
     created_at: Option<nostr_sdk::Timestamp>,
 }
 
+/// A Finish's `(created_at, event id)`, which orders the leader's Finishes.
+type FinishOrder = (nostr_sdk::Timestamp, nostr_sdk::EventId);
+
 /// A Finish from the leader that waits for shares it names.
 struct HeldFinish {
-    order: (nostr_sdk::Timestamp, nostr_sdk::EventId),
+    order: FinishOrder,
     share_refs: Vec<EventId>,
-    /// Shares this Finish names that arrived once the lobby's memory of share events was full.
-    /// They go when the Finish goes, so the memory stays bounded across Finishes.
-    found: HashMap<EventId, ObservedShare>,
     lookup: FinishLookup,
     /// The relay lookup for this Finish, which stops when a newer Finish takes its place.
     lookup_task: Option<tokio::task::AbortHandle>,
@@ -748,12 +756,25 @@ impl Drop for HeldFinish {
 
 /// A Finish whose shares have all arrived and wait for verification off the event loop.
 struct QueuedVerification {
+    order: FinishOrder,
     share_refs: Vec<EventId>,
     named: Vec<ObservedShare>,
 }
 
+impl QueuedVerification {
+    fn verify(self, threshold_hint: Option<u16>, fingerprint: Fingerprint) -> VerifiedFinish {
+        VerifiedFinish {
+            ras: verify_finish(&self.named, threshold_hint, fingerprint),
+            order: self.order,
+            share_refs: self.share_refs,
+            named: self.named,
+        }
+    }
+}
+
 /// What a verification found, for the event loop to apply.
 struct VerifiedFinish {
+    order: FinishOrder,
     share_refs: Vec<EventId>,
     named: Vec<ObservedShare>,
     ras: Option<RecoveringAccessStructure>,
@@ -776,8 +797,9 @@ impl HeldFinish {
     }
 }
 
-/// A Share the lobby has seen, from its memory of share events or from the pool. The memory
-/// stops at `MAX_SHARE_EVENTS`, and the pool still holds what came after.
+/// A Share the lobby has seen, from its memory of share events, the shares it keeps for the
+/// newest Finish, or the pool. The memory stops at `MAX_SHARE_EVENTS`, and the pool still holds
+/// what came after.
 fn known_share<'a>(
     state: &'a RecoveryLobbyState,
     runtime: &'a RecoveryRuntime,
@@ -786,7 +808,7 @@ fn known_share<'a>(
     runtime
         .share_events
         .get(id)
-        .or_else(|| runtime.held_finish.as_ref()?.found.get(id))
+        .or_else(|| runtime.finish_shares.get(id))
         .or_else(|| {
             state
                 .shares
@@ -804,13 +826,27 @@ impl RecoveryRuntime {
     }
 
     /// Remembers a Share by event id. Once the memory is full, a share the held Finish names
-    /// still goes in, with that Finish.
+    /// still goes in `finish_shares`.
     fn remember_share(&mut self, observed: ObservedShare) {
         if self.share_events.len() < MAX_SHARE_EVENTS {
             self.share_events.insert(observed.event_id, observed);
-        } else if let Some(held) = &mut self.held_finish {
-            if held.share_refs.contains(&observed.event_id) {
-                held.found.insert(observed.event_id, observed);
+        } else if self
+            .held_finish
+            .as_ref()
+            .is_some_and(|held| held.share_refs.contains(&observed.event_id))
+        {
+            self.finish_shares.insert(observed.event_id, observed);
+        }
+    }
+
+    /// Fills `finish_shares` for a new Finish. It keeps what the older Finishes kept and adds
+    /// what only the pool holds, as far as the new Finish names those shares.
+    fn keep_finish_shares(&mut self, share_refs: &[EventId], pool: &[ObservedShare]) {
+        self.finish_shares.retain(|id, _| share_refs.contains(id));
+        for pooled in pool {
+            let id = pooled.event_id;
+            if share_refs.contains(&id) && !self.share_events.contains_key(&id) {
+                self.finish_shares.insert(id, pooled.clone());
             }
         }
     }
@@ -978,6 +1014,11 @@ fn process_event(
                 tracing::warn!(%event_id, "Finish from before this lobby; ignoring");
                 return;
             }
+            let order = (inner_event.created_at, inner_event.id);
+            if runtime.newest_finish.is_some_and(|newest| newest >= order) {
+                tracing::warn!(%event_id, "Finish no newer than the newest one; ignoring");
+                return;
+            }
             if let Err(reason) = check_finish_refs(&share_refs, state.metadata.threshold_hint) {
                 tracing::warn!(%event_id, reason, "malformed Finish");
                 // Every failure comes with the state it leaves, so listeners needn't keep the
@@ -986,28 +1027,25 @@ fn process_event(
                 sink.send(RecoveryLobbyEvent::FinishVerificationFailed);
                 return;
             }
+            // This Finish takes the place of every older one. A verification still running for
+            // an older Finish comes back to a lobby that drops its result.
+            runtime.newest_finish = Some(order);
+            runtime.queued_verification = None;
+            runtime.keep_finish_shares(&share_refs, &state.shares);
             let held = HeldFinish {
-                order: (inner_event.created_at, inner_event.id),
+                order,
                 share_refs,
-                found: HashMap::new(),
                 lookup: FinishLookup::NotStarted,
                 lookup_task: None,
                 deadline: None,
             };
+            // The older held Finish goes either way, and its lookup stops.
             if held.missing(state, runtime).is_empty() {
-                queue_verification(state, runtime, &held.share_refs);
-                return;
+                queue_verification(state, runtime, order, &held.share_refs);
+                runtime.held_finish = None;
+            } else {
+                runtime.held_finish = Some(held);
             }
-            // One Finish waits at a time, and a newer one takes its place.
-            if runtime
-                .held_finish
-                .as_ref()
-                .is_some_and(|current| current.order > held.order)
-            {
-                tracing::warn!(%event_id, "Finish older than the held one; ignoring");
-                return;
-            }
-            runtime.held_finish = Some(held);
             update_pending_finish(state, runtime, false);
             sink.send(snapshot(state, members));
         }
@@ -1081,17 +1119,19 @@ fn resolve_held_finish(state: &mut RecoveryLobbyState, runtime: &mut RecoveryRun
         update_pending_finish(state, runtime, gave_up);
         return;
     }
-    let share_refs = held.share_refs.clone();
-    queue_verification(state, runtime, &share_refs);
+    let (order, share_refs) = (held.order, held.share_refs.clone());
+    queue_verification(state, runtime, order, &share_refs);
     runtime.held_finish = None;
     state.pending_finish = None;
 }
 
-/// Queues a Finish whose shares have all arrived. Verification runs off the event loop, and a
-/// newer queued Finish takes the place of an older one.
+/// Queues the newest Finish once every share it names has arrived, for verification off the
+/// event loop. Only the newest Finish is ever held or queued, so the queue never goes back to
+/// an older Finish.
 fn queue_verification(
     state: &RecoveryLobbyState,
     runtime: &mut RecoveryRuntime,
+    order: FinishOrder,
     share_refs: &[EventId],
 ) {
     let named = share_refs
@@ -1099,6 +1139,7 @@ fn queue_verification(
         .filter_map(|id| known_share(state, runtime, id).cloned())
         .collect();
     runtime.queued_verification = Some(QueuedVerification {
+        order,
         share_refs: share_refs.to_vec(),
         named,
     });
@@ -1121,15 +1162,8 @@ fn start_verification(
     let threshold_hint = state.metadata.threshold_hint;
     let verified_tx = verified_tx.clone();
     tokio::spawn(async move {
-        let verified = tokio::task::spawn_blocking(move || {
-            let ras = verify_finish(&queued.named, threshold_hint, fingerprint);
-            VerifiedFinish {
-                share_refs: queued.share_refs,
-                named: queued.named,
-                ras,
-            }
-        })
-        .await;
+        let verified =
+            tokio::task::spawn_blocking(move || queued.verify(threshold_hint, fingerprint)).await;
         if let Ok(verified) = verified {
             let _ = verified_tx.send(verified).await;
         }
@@ -1139,7 +1173,8 @@ fn start_verification(
 /// Finishes the lobby when a verified Finish reconstructs a key, and reports the failure
 /// otherwise. The shares it names join the pool and their authors' posted shares, so the
 /// finished state lists every share the recovery used. A lobby that was cancelled or finished
-/// meanwhile stays as it is.
+/// meanwhile stays as it is, and so does a lobby that took a newer Finish meanwhile, since the
+/// newer Finish gets its own verification.
 fn apply_verification(
     verified: VerifiedFinish,
     state: &mut RecoveryLobbyState,
@@ -1149,6 +1184,9 @@ fn apply_verification(
 ) {
     runtime.verifying = false;
     if state.cancelled || state.finished.is_some() {
+        return;
+    }
+    if runtime.newest_finish != Some(verified.order) {
         return;
     }
     let Some((ras, shared_key)) = verified
@@ -1198,12 +1236,7 @@ fn verify_queued_now(
         if state.cancelled || state.finished.is_some() {
             return;
         }
-        let ras = verify_finish(&queued.named, state.metadata.threshold_hint, fingerprint);
-        let verified = VerifiedFinish {
-            share_refs: queued.share_refs,
-            named: queued.named,
-            ras,
-        };
+        let verified = queued.verify(state.metadata.threshold_hint, fingerprint);
         apply_verification(verified, state, runtime, members, sink);
     }
 }
@@ -1281,7 +1314,7 @@ fn start_finish_lookup(
 
 /// The shares a held Finish's lookup found, tagged with that Finish's order.
 struct FinishLookupResult {
-    order: (nostr_sdk::Timestamp, nostr_sdk::EventId),
+    order: FinishOrder,
     found: Vec<Event>,
 }
 
@@ -2407,8 +2440,19 @@ mod tests {
         }
 
         fn feed(&mut self, event: &Event) {
+            self.deliver(event);
+            self.verify();
+        }
+
+        /// Processes an event and leaves a Finish it queues unverified, like the event loop
+        /// before the verification comes back.
+        fn deliver(&mut self, event: &Event) {
             let sink = self.sink();
             process_event(event, &mut self.state, &mut self.runtime, &[], &sink);
+        }
+
+        fn verify(&mut self) {
+            let sink = self.sink();
             verify_queued_now(
                 &mut self.state,
                 &mut self.runtime,
@@ -2437,13 +2481,7 @@ mod tests {
                 &[],
                 &sink,
             );
-            verify_queued_now(
-                &mut self.state,
-                &mut self.runtime,
-                &[],
-                &sink,
-                zero_fingerprint(),
-            );
+            self.verify();
         }
 
         fn grace_passed(&mut self) {
@@ -2684,6 +2722,261 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_older_finish_with_every_share_loses_to_a_newer_one() {
+        let leader = nostr_sdk::Keys::generate();
+        let s1 = share_on_line(&leader, 1, 1, 100).await;
+        let s2 = share_on_line(&leader, 2, 2, 100).await;
+        let s3 = share_on_line(&leader, 3, 3, 100).await;
+        let older = finish_at(&leader, &[&s1, &s2], 101).await;
+        let older_malformed = finish_at(&leader, &[&s1, &s1], 101).await;
+        let newer = finish_at(&leader, &[&s1, &s3], 102).await;
+        // The newer Finish waits for its last share, or for verification once it has them all.
+        for s3_first in [false, true] {
+            let mut fold = Fold::new(&leader);
+            fold.feed(&s1);
+            fold.feed(&s2);
+            if s3_first {
+                fold.feed(&s3);
+            }
+            fold.deliver(&newer);
+            // Every share the older Finish names is here, and it still loses to the newer one.
+            // An older malformed Finish reports no failure either.
+            fold.deliver(&older);
+            fold.deliver(&older_malformed);
+            fold.verify();
+            if !s3_first {
+                assert!(fold.state.finished.is_none());
+                assert_eq!(fold.runtime.held_finish.as_ref().unwrap().order.1, newer.id);
+                fold.feed(&s3);
+            }
+            assert_eq!(
+                fold.state.finished.as_ref().unwrap().share_refs,
+                vec![s1.id.into(), s3.id.into()]
+            );
+            assert_eq!(fold.failures(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_finish_with_every_share_drops_the_held_older_one() {
+        let leader = nostr_sdk::Keys::generate();
+        let s1 = share_on_line(&leader, 1, 1, 100).await;
+        let s2 = share_on_line(&leader, 2, 2, 100).await;
+        let s3 = share_on_line(&leader, 3, 3, 100).await;
+        let older = finish_at(&leader, &[&s1, &s2], 101).await;
+        let newer = finish_at(&leader, &[&s1, &s3], 102).await;
+        let mut fold = Fold::new(&leader);
+        fold.deliver(&s1);
+        fold.deliver(&older);
+        let lookup = tokio::spawn(std::future::pending::<()>());
+        fold.runtime.held_finish.as_mut().unwrap().lookup_task = Some(lookup.abort_handle());
+        fold.deliver(&s3);
+        fold.deliver(&newer);
+        assert!(fold.runtime.held_finish.is_none());
+        assert_eq!(fold.state.pending_finish, None);
+        // Listeners see the older Finish stop waiting too.
+        assert!(matches!(
+            fold.emitted.lock().unwrap().last(),
+            Some(RecoveryLobbyEvent::StateChanged(snapshot))
+                if snapshot.state.pending_finish.is_none()
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(1), lookup).await;
+        assert!(ended
+            .expect("the older lookup stopped")
+            .unwrap_err()
+            .is_cancelled());
+        // The older Finish's last share arrives while the newer one waits for verification.
+        fold.deliver(&s2);
+        fold.verify();
+        assert_eq!(
+            fold.state.finished.as_ref().unwrap().share_refs,
+            vec![s1.id.into(), s3.id.into()]
+        );
+        assert_eq!(fold.failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_verification_a_newer_finish_overtook_never_finishes_the_lobby() {
+        let leader = nostr_sdk::Keys::generate();
+        let s1 = share_on_line(&leader, 1, 1, 100).await;
+        let s2 = share_on_line(&leader, 2, 2, 100).await;
+        let s3 = share_on_line(&leader, 3, 3, 100).await;
+        let older = finish_at(&leader, &[&s1, &s2], 101).await;
+        let newer = finish_at(&leader, &[&s1, &s3], 102).await;
+        // The newer Finish goes to the queue when its last share came first, and waits for
+        // that share otherwise. The older Finish's result neither finishes the lobby nor reports
+        // a failure.
+        for (s3_first, older_verifies) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut fold = Fold::new(&leader);
+            fold.feed(&s1);
+            fold.feed(&s2);
+            if s3_first {
+                fold.feed(&s3);
+            }
+            fold.deliver(&older);
+            // The event loop starts verifying the older Finish, and the newer one arrives.
+            let in_flight = fold.runtime.queued_verification.take().unwrap();
+            fold.runtime.verifying = true;
+            fold.deliver(&newer);
+            let mut verified =
+                in_flight.verify(fold.state.metadata.threshold_hint, zero_fingerprint());
+            if !older_verifies {
+                verified.ras = None;
+            }
+            let sink = fold.sink();
+            apply_verification(verified, &mut fold.state, &mut fold.runtime, &[], &sink);
+            assert!(fold.state.finished.is_none());
+            assert!(!fold.runtime.verifying);
+            if !s3_first {
+                fold.deliver(&s3);
+            }
+            fold.verify();
+            assert_eq!(
+                fold.state.finished.as_ref().unwrap().share_refs,
+                vec![s1.id.into(), s3.id.into()]
+            );
+            assert_eq!(fold.failures(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_finish_takes_the_queued_older_ones_place() {
+        let leader = nostr_sdk::Keys::generate();
+        let s1 = share_on_line(&leader, 1, 1, 100).await;
+        let s2 = share_on_line(&leader, 2, 2, 100).await;
+        let s3 = share_on_line(&leader, 3, 3, 100).await;
+        let mut fold = Fold::new(&leader);
+        fold.feed(&s1);
+        fold.feed(&s2);
+        // The older Finish is still in the queue when the newer one arrives.
+        fold.deliver(&finish_at(&leader, &[&s1, &s2], 101).await);
+        fold.deliver(&finish_at(&leader, &[&s1, &s3], 102).await);
+        assert!(fold.runtime.queued_verification.is_none());
+        fold.verify();
+        assert!(fold.state.finished.is_none());
+        fold.feed(&s3);
+        assert_eq!(
+            fold.state.finished.as_ref().unwrap().share_refs,
+            vec![s1.id.into(), s3.id.into()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newer_finish_keeps_a_share_kept_past_the_memory_cap() {
+        let (leader, spammer) = (nostr_sdk::Keys::generate(), nostr_sdk::Keys::generate());
+        let mut spam = Vec::new();
+        for i in 0..MAX_SHARE_EVENTS as u64 {
+            spam.push(share_on_line(&spammer, 9, 9, 100 + i).await);
+        }
+        let kept = share_on_line(&leader, 1, 1, 1_000).await;
+        let repost = share_on_line(&leader, 1, 1, 1_001).await;
+        let other = share_on_line(&leader, 2, 2, 1_000).await;
+        let late = share_on_line(&leader, 3, 3, 1_000).await;
+        let older = finish_at(&leader, &[&kept, &other], 2_000).await;
+        let newer = finish_at(&leader, &[&kept, &late], 2_001).await;
+        // Past the memory cap, the repost takes the kept share's place in the pool, so only the
+        // Finishes keep it. The older Finish is held, or being verified, when the newer one
+        // arrives, and it took the kept share as it arrived or from the pool.
+        let sequences: [(&[&Event], bool); 4] = [
+            (&[&older, &kept, &repost], false),
+            (&[&kept, &older, &repost], false),
+            (&[&older, &kept, &repost, &other], true),
+            // The older Finish has every share and goes straight to the queue.
+            (&[&kept, &other, &older, &repost], true),
+        ];
+        for (sequence, older_in_flight) in sequences {
+            let mut fold = Fold::new(&leader);
+            for share in &spam {
+                fold.feed(share);
+            }
+            for event in sequence {
+                fold.deliver(event);
+            }
+            let in_flight = older_in_flight.then(|| {
+                fold.runtime.verifying = true;
+                fold.runtime.queued_verification.take().unwrap()
+            });
+            fold.deliver(&newer);
+            assert_eq!(fold.state.pending_finish.as_ref().unwrap().missing, 1);
+            if let Some(in_flight) = in_flight {
+                let verified =
+                    in_flight.verify(fold.state.metadata.threshold_hint, zero_fingerprint());
+                let sink = fold.sink();
+                apply_verification(verified, &mut fold.state, &mut fold.runtime, &[], &sink);
+            }
+            fold.feed(&late);
+            assert_eq!(
+                fold.state.finished.as_ref().unwrap().share_refs,
+                vec![kept.id.into(), late.id.into()]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_finish_keeps_a_pooled_share_a_repost_replaces() {
+        let (leader, spammer) = (nostr_sdk::Keys::generate(), nostr_sdk::Keys::generate());
+        let mut fold = Fold::new(&leader);
+        for i in 0..MAX_SHARE_EVENTS as u64 {
+            fold.feed(&share_on_line(&spammer, 9, 9, 100 + i).await);
+        }
+        let pooled = share_on_line(&leader, 1, 1, 1_000).await;
+        let repost = share_on_line(&leader, 1, 1, 1_001).await;
+        let late = share_on_line(&leader, 2, 2, 1_000).await;
+        // Past the memory cap, only the pool holds the share when the Finish arrives, so the
+        // Finish's lookup never asks for it.
+        fold.feed(&pooled);
+        fold.feed(&finish_at(&leader, &[&pooled, &late], 2_000).await);
+        fold.feed(&repost);
+        assert_eq!(fold.state.pending_finish.as_ref().unwrap().missing, 1);
+        fold.feed(&late);
+        assert_eq!(
+            fold.state.finished.as_ref().unwrap().share_refs,
+            vec![pooled.id.into(), late.id.into()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeat_of_the_newest_finish_changes_nothing() {
+        let leader = nostr_sdk::Keys::generate();
+        let s1 = share_on_line(&leader, 1, 1, 100).await;
+        let s2 = share_on_line(&leader, 2, 2, 100).await;
+        let finish = finish_at(&leader, &[&s1, &s2], 101).await;
+        let mut fold = Fold::new(&leader);
+        fold.feed(&finish);
+        let lookup = tokio::spawn(std::future::pending::<()>());
+        fold.runtime.held_finish.as_mut().unwrap().lookup_task = Some(lookup.abort_handle());
+        fold.feed(&finish);
+        // The held Finish and its lookup stay as they were.
+        assert!(fold
+            .runtime
+            .held_finish
+            .as_ref()
+            .unwrap()
+            .lookup_task
+            .is_some());
+        lookup.abort();
+    }
+
+    #[tokio::test]
+    async fn a_newer_malformed_finish_leaves_the_held_one_in_place() {
+        let leader = nostr_sdk::Keys::generate();
+        let s1 = share_on_line(&leader, 1, 1, 100).await;
+        let s2 = share_on_line(&leader, 2, 2, 100).await;
+        let mut fold = Fold::new(&leader);
+        fold.feed(&finish_at(&leader, &[&s1, &s2], 101).await);
+        fold.feed(&finish_at(&leader, &[&s1, &s1], 102).await);
+        assert_eq!(fold.failures(), 1);
+        fold.feed(&s1);
+        fold.feed(&s2);
+        assert_eq!(
+            fold.state.finished.as_ref().unwrap().share_refs,
+            vec![s1.id.into(), s2.id.into()]
+        );
+    }
+
+    #[tokio::test]
     async fn leader_cancel_drops_a_held_finish_without_a_failure() {
         let leader = nostr_sdk::Keys::generate();
         let s1 = share_on_line(&leader, 1, 1, 100).await;
@@ -2841,7 +3134,7 @@ mod tests {
             fold.feed(&arrives);
         }
         assert_eq!(fold.runtime.share_events.len(), MAX_SHARE_EVENTS);
-        assert_eq!(fold.runtime.held_finish.as_ref().unwrap().found.len(), 1);
+        assert_eq!(fold.runtime.finish_shares.len(), 1);
     }
 
     #[tokio::test]
