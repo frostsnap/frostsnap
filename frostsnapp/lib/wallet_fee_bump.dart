@@ -26,6 +26,16 @@ enum FeeBump {
         'and a higher fee. Only one of the two can confirm.',
     feeLabel: 'New fee',
     changeLabel: 'Change',
+  ),
+  cancel(
+    title: 'Cancel transaction',
+    icon: Icons.cancel_schedule_send_rounded,
+    description:
+        'Replaces this transaction with one that sends its coins back to '
+        'this wallet and pays a higher fee. The payment is canceled only if '
+        'the replacement confirms before the original.',
+    feeLabel: 'New fee',
+    changeLabel: 'Returning to this wallet',
   );
 
   const FeeBump({
@@ -44,6 +54,7 @@ enum FeeBump {
 
   bool offeredBy(FeeBumpOptions options) => switch (this) {
     FeeBump.increaseFee => options.increaseFee,
+    FeeBump.cancel => options.cancel,
   };
 
   FeeBumpPlan plan(
@@ -53,6 +64,12 @@ enum FeeBump {
     required int? maxInputs,
   }) => switch (this) {
     FeeBump.increaseFee => walletCtx.superWallet.planIncreaseFee(
+      masterAppkey: walletCtx.masterAppkey,
+      txid: txid,
+      feerate: feerate,
+      maxInputs: maxInputs,
+    ),
+    FeeBump.cancel => walletCtx.superWallet.planCancel(
       masterAppkey: walletCtx.masterAppkey,
       txid: txid,
       feerate: feerate,
