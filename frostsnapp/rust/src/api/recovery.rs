@@ -182,6 +182,9 @@ impl super::coordinator::Coordinator {
             .recover_share(access_structure_ref, recover_share, encryption_key)
     }
 
+    /// Sync, so the entry is on the stack once this returns. A later
+    /// [`Self::leave_physical_backup_entry`] then always finds it.
+    #[frb(sync)]
     pub fn tell_device_to_enter_physical_backup(
         &self,
         device_id: DeviceId,
@@ -192,6 +195,13 @@ impl super::coordinator::Coordinator {
             .tell_device_to_enter_physical_backup(device_id, &device_name, SinkWrap(sink))?;
 
         Ok(())
+    }
+
+    /// Ends a backup entry the user left before saving, and tells only its device. Sync, like
+    /// the start, so it can never run before the entry it ends, or after the next one starts.
+    #[frb(sync)]
+    pub fn leave_physical_backup_entry(&self, device_id: DeviceId) {
+        self.0.leave_physical_backup_entry(device_id);
     }
 
     pub fn tell_device_to_check_backup(
