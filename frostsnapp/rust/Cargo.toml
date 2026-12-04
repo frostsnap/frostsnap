@@ -29,6 +29,9 @@ bip21 = {version = "0.5.0", default-features = false}
 futures.workspace = true
 frostsnapp_macros.workspace = true
 
+[dev-dependencies]
+tempfile = "3.8"
+
 [build-dependencies]
 frostsnap_secure_boot.workspace = true
 

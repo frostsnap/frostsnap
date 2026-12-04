@@ -3,9 +3,10 @@ use super::{
 };
 use crate::{
     coordinator::FfiCoordinator,
+    data_dir,
     frb_generated::{RustAutoOpaque, StreamSink},
 };
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use frostsnap_coordinator::{DesktopSerial, UsbSerialManager, ValidatedFirmwareBin};
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
 use std::{
@@ -107,21 +108,7 @@ fn load_internal(
     app_dir: PathBuf,
     usb_serial_manager: UsbSerialManager,
 ) -> Result<(Coordinator, AppCtx)> {
-    let db_file = app_dir.join("frostsnap.sqlite");
-    event!(
-        Level::INFO,
-        path = db_file.display().to_string(),
-        "initializing database"
-    );
-    let db = rusqlite::Connection::open(&db_file).with_context(|| {
-        event!(
-            Level::ERROR,
-            path = db_file.display().to_string(),
-            "failed to load database"
-        );
-        format!("failed to load database from {}", db_file.display())
-    })?;
-    let db = Arc::new(Mutex::new(db));
+    let db = Arc::new(Mutex::new(data_dir::open_db(&app_dir)?));
 
     let coordinator = FfiCoordinator::new(db.clone(), usb_serial_manager, load_genuine_cert_key())?;
     let coordinator = Coordinator(coordinator);
