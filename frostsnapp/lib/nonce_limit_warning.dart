@@ -145,12 +145,14 @@ class NonceLimitExplanation extends StatelessWidget {
       color: theme.colorScheme.onSurfaceVariant,
     );
 
-    Widget amountRow(String label, int value, TextStyle? style) => Row(
-      children: [
-        Expanded(child: Text(label, style: style)),
-        SatoshiText(value: value, style: style),
-      ],
-    );
+    // No spacing, like the Row these rows were. The amount's blank sign column keeps it off the
+    // label.
+    Widget amountRow(String label, int value, TextStyle? style) =>
+        labelAndAmount(
+          label: Text(label, style: style),
+          amount: SatoshiText(value: value, style: style),
+          spacing: 0,
+        );
 
     return AlertDialog(
       constraints: dialogConstraints,
