@@ -129,7 +129,8 @@ class _FakeSuperWallet implements SuperWallet {
   Future<FeeBumpOptions> feeBumpOptions({
     required MasterAppkey masterAppkey,
     required String txid,
-  }) async => const FeeBumpOptions(increaseFee: false, cancel: false);
+  }) async =>
+      const FeeBumpOptions(increaseFee: false, cancel: false, cpfp: false);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

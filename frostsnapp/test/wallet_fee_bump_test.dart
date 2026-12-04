@@ -180,7 +180,7 @@ Widget _harness({required Widget child, SuperWallet? superWallet}) {
   );
 }
 
-const _none = FeeBumpOptions(increaseFee: false, cancel: false);
+const _none = FeeBumpOptions(increaseFee: false, cancel: false, cpfp: false);
 
 Future<StreamController<TxState>> _pumpDetails(
   WidgetTester tester,
@@ -211,13 +211,14 @@ void main() {
     ) async {
       _setSize(tester, size);
       final wallet = _FakeSuperWallet(
-        const FeeBumpOptions(increaseFee: true, cancel: true),
+        const FeeBumpOptions(increaseFee: true, cancel: true, cpfp: true),
       );
       await _pumpDetails(tester, wallet);
 
       expect(wallet.asked, contains('ab' * 32));
       expect(find.text('Increase fee').hitTestable(), findsOneWidget);
       expect(find.text('Cancel transaction').hitTestable(), findsOneWidget);
+      expect(find.text('Speed up').hitTestable(), findsOneWidget);
       expect(find.text('Rebroadcast').hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
@@ -230,6 +231,7 @@ void main() {
 
       expect(find.text('Increase fee'), findsNothing);
       expect(find.text('Cancel transaction'), findsNothing);
+      expect(find.text('Speed up'), findsNothing);
       expect(find.text('View in Explorer').hitTestable(), findsOneWidget);
     });
   }
@@ -238,17 +240,20 @@ void main() {
     _setSize(tester, _phone);
     await _pumpDetails(
       tester,
-      _FakeSuperWallet(const FeeBumpOptions(increaseFee: true, cancel: false)),
+      _FakeSuperWallet(
+        const FeeBumpOptions(increaseFee: true, cancel: false, cpfp: false),
+      ),
     );
 
     expect(find.text('Increase fee'), findsOneWidget);
     expect(find.text('Cancel transaction'), findsNothing);
+    expect(find.text('Speed up'), findsNothing);
   });
 
   testWidgets('a wallet update asks the wallet again', (tester) async {
     _setSize(tester, _phone);
     final wallet = _FakeSuperWallet(
-      const FeeBumpOptions(increaseFee: true, cancel: true),
+      const FeeBumpOptions(increaseFee: true, cancel: true, cpfp: true),
     );
     final txStates = await _pumpDetails(tester, wallet);
     expect(find.text('Increase fee'), findsOneWidget);
@@ -277,7 +282,7 @@ void main() {
     wallet.answers[1].complete(_none);
     await tester.pump();
     wallet.answers[0].complete(
-      const FeeBumpOptions(increaseFee: true, cancel: true),
+      const FeeBumpOptions(increaseFee: true, cancel: true, cpfp: true),
     );
     await tester.pumpAndSettle();
 
@@ -336,6 +341,17 @@ void main() {
       expect(find.text('Returning to this wallet'), findsOneWidget);
       expect(sats(99445), findsOneWidget);
       expect(find.text('Change'), findsNothing);
+    });
+
+    testWidgets('a child says what it adds and the rate of the two', (
+      tester,
+    ) async {
+      await pumpSummary(tester, bump: FeeBump.cpfp, plan: _FakePlan());
+
+      expect(find.textContaining('pay for both'), findsOneWidget);
+      expect(find.text('Added fee'), findsOneWidget);
+      expect(find.text('5.0 sat/vB'), findsOneWidget);
+      expect(find.text('Returning to this wallet'), findsOneWidget);
     });
 
     testWidgets('says when coins join and the change goes', (tester) async {

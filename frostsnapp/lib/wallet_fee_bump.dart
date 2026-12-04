@@ -36,6 +36,15 @@ enum FeeBump {
         'the replacement confirms before the original.',
     feeLabel: 'New fee',
     changeLabel: 'Returning to this wallet',
+  ),
+  cpfp(
+    title: 'Speed up',
+    icon: Icons.fast_forward_rounded,
+    description:
+        'Spends this wallet\'s coin from the transaction with a fee high '
+        'enough to pay for both. Miners take the two together.',
+    feeLabel: 'Added fee',
+    changeLabel: 'Returning to this wallet',
   );
 
   const FeeBump({
@@ -55,6 +64,7 @@ enum FeeBump {
   bool offeredBy(FeeBumpOptions options) => switch (this) {
     FeeBump.increaseFee => options.increaseFee,
     FeeBump.cancel => options.cancel,
+    FeeBump.cpfp => options.cpfp,
   };
 
   FeeBumpPlan plan(
@@ -70,6 +80,12 @@ enum FeeBump {
       maxInputs: maxInputs,
     ),
     FeeBump.cancel => walletCtx.superWallet.planCancel(
+      masterAppkey: walletCtx.masterAppkey,
+      txid: txid,
+      feerate: feerate,
+      maxInputs: maxInputs,
+    ),
+    FeeBump.cpfp => walletCtx.superWallet.planCpfp(
       masterAppkey: walletCtx.masterAppkey,
       txid: txid,
       feerate: feerate,
