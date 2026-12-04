@@ -12,7 +12,10 @@ use frostsnap_coordinator::frostsnap_comms::{
     CoordinatorUpgradeMessage, Destination, DeviceName, DeviceSendBody, GenuineChallenge,
     Sha256Digest, WireDeviceSendBody, BINCODE_CONFIG,
 };
-use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
+use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::{
+    marker::{NonZero, Normal, Public},
+    Point,
+};
 use frostsnap_coordinator::frostsnap_core::DeviceId;
 use frostsnap_coordinator::signer_identity::SignerIdentity;
 use frostsnap_coordinator::{
@@ -362,6 +365,57 @@ fn invalid_announcement_is_not_acked() {
     }
 }
 
+/// Ids that aren't compressed public keys: a zero id, an x off the curve, an x above p and a wrong
+/// prefix.
+fn ids_that_arent_public_keys() -> [DeviceId; 4] {
+    // 5³ + 7 isn't a square mod p, so no point has x = 5.
+    let mut off_curve = [0; 33];
+    off_curve[0] = 0x02;
+    off_curve[32] = 5;
+    // x = 2²⁵⁶ - 1 is above p. Reduced mod p it lands on the curve, so only the range check
+    // refuses the id.
+    let mut x_too_big = [0xff; 33];
+    x_too_big[0] = 0x02;
+    let mut x_reduced = [0; 33];
+    x_reduced[0] = 0x02;
+    x_reduced[28..].copy_from_slice(&[0x01, 0x00, 0x00, 0x03, 0xd0]); // 2²⁵⁶ - 1 - p
+    assert!(Point::<Normal, Public, NonZero>::from_bytes(x_reduced).is_some());
+    // A real point's x, behind the prefix of an uncompressed key.
+    let mut uncompressed_prefix = new_id().0;
+    uncompressed_prefix[0] = 0x04;
+    [[0; 33], off_curve, x_too_big, uncompressed_prefix].map(DeviceId)
+}
+
+/// Keygen encrypts a signer's share to the signer's id, so the id must be a public key. An
+/// announcement from an id that isn't a valid public key is refused like any other bad
+/// announcement.
+#[test]
+fn an_id_that_isnt_a_public_key_is_not_acked() {
+    let bad = ids_that_arent_public_keys();
+    let ports = FakePorts::default();
+    for (i, id) in bad.iter().enumerate() {
+        // Doesn't wait for an ack before asking for a name, so a name request that slips
+        // through would show.
+        let impatient = FakeDevice {
+            id: *id,
+            says_first: vec![
+                DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+                DeviceSendBody::NeedName,
+            ],
+            says_after_ack: vec![DeviceSendBody::NeedName],
+        };
+        ports.plug(signer_port(&format!("signer-{i}")), vec![impatient]);
+    }
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+
+    let changes = poll(&mut manager);
+    assert!(changes.is_empty(), "{changes:?}");
+    for (i, id) in bad.into_iter().enumerate() {
+        assert_eq!(acks(&ports, &format!("signer-{i}")), 0, "{id}");
+        assert_eq!(manager.identity_for_device(id), None, "{id}");
+    }
+}
+
 /// An app that doesn't speak the signer's version leaves it out, as an older app does, so it never
 /// reaches Ready or gets a request it might misread. The signer's own timeout tells its user.
 #[test]
@@ -579,6 +633,7 @@ fn a_refused_signer_chained_behind_frostsnap_blocks_the_upgrade() {
     let firmware_bin = dev_firmware();
     let ports = FakePorts::default();
     let (device, unsupported, invalid) = (new_id(), new_id(), new_id());
+    let not_a_key = ids_that_arent_public_keys()[0];
     let unreadable = SignerAnnouncement {
         maker: "".into(),
         ..acme(SIGNER_PROTOCOL_V1)
@@ -589,15 +644,17 @@ fn a_refused_signer_chained_behind_frostsnap_blocks_the_upgrade() {
             frostsnap(device),
             signer(unsupported, acme(SignerProtocolVersion(2))),
             signer(invalid, unreadable),
+            signer(not_a_key, acme(SIGNER_PROTOCOL_V1)),
         ],
     );
     let mut manager =
         UsbSerialManager::new(Box::new(ports.clone())).with_firmware_bin(firmware_bin);
     poll(&mut manager);
     assert_eq!(manager.identity_for_device(unsupported), None);
+    assert_eq!(manager.identity_for_device(not_a_key), None);
     assert_eq!(
         manager.usb_sender().chained_signers(),
-        ["Acme S1", "an unsupported signer"]
+        ["Acme S1", "Acme S1", "an unsupported signer"]
     );
 
     let (_protocol, states) = upgrade(&manager, &[device], &[device], firmware_bin);

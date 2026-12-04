@@ -125,7 +125,8 @@ in a chain.
 A `Message` frame from a signer is a `frostsnap_comms::DeviceSendMessage<WireDeviceSendBody>`:
 
 - `from` is the signer's `frostsnap_core::DeviceId`, the 33-byte compressed secp256k1 public key of
-  its long-term keypair. Keygen encrypts the signer's share to this key, and the signer certifies
+  its long-term keypair. It MUST be a valid point, which is `02` or `03` followed by the x-coordinate
+  of a point on the curve. Keygen encrypts the signer's share to this key, and the signer certifies
   keygen with it, so a signer MUST keep it while it holds shares.
 - `body` is a `frostsnap_comms::WireDeviceSendBody`. A signer MUST send every body as `EncapsV0`
   (`0x07`), which holds a varint length and then one bincode-encoded
@@ -178,8 +179,9 @@ id `id` is `01 01 01 <id> 05 06 01 00 03 42 6f 62`.
 
 Each string MUST be 1 to 32 bytes (`ANNOUNCE_FIELD_MAX`) of printable ASCII, `0x20` to `0x7e`,
 and MUST NOT start or end with a space. The app neither acks nor registers an announcement that
-breaks these rules, or that names a protocol version the app doesn't support (section 4). It logs
-it, ignores any name the signer sends, and the signer stays unregistered.
+breaks these rules, that comes from an id that isn't a valid public key (section 2), or that names
+a protocol version the app doesn't support (section 4). It logs the refusal, ignores any name the
+signer sends, and the signer stays unregistered.
 
 An announcement starts a new connection, even under an id the app knows. If the app refuses an
 announcement from an id registered on the port it arrived on, that registration ends as if the

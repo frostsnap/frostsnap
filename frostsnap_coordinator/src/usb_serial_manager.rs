@@ -20,6 +20,10 @@ use frostsnap_comms::{
 };
 use frostsnap_comms::{CoordinatorSendMessage, MAGIC_BYTES_PERIOD};
 use frostsnap_core::message::DeviceToCoordinatorMessage;
+use frostsnap_core::schnorr_fun::fun::{
+    marker::{NonZero, Normal, Public},
+    Point,
+};
 use frostsnap_core::{DeviceId, Gist};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -91,15 +95,25 @@ fn has_frostsnap_usb_id(desc: &PortDesc) -> bool {
     (desc.vid, desc.pid) == (USB_VID, USB_PID)
 }
 
-/// Why a signer's announcement is left unacked, if it is: it breaks the field rules, or it names a
-/// protocol version this app doesn't speak. An unsupported signer must never reach Ready or be sent
-/// requests it might misread.
-fn announcement_rejection(announcement: &SignerAnnouncement) -> Option<String> {
+/// Why a signer's announcement is left unacked, if it is: its id isn't a public key, it breaks the
+/// field rules, or it names a protocol version this app doesn't speak. An unsupported signer must
+/// never reach Ready or be sent requests it might misread.
+fn announcement_rejection(from: DeviceId, announcement: &SignerAnnouncement) -> Option<String> {
+    if !is_public_key(from) {
+        return Some("id is not a valid public key".into());
+    }
     if let Err(e) = announcement.validate() {
         return Some(e.to_string());
     }
     (!SUPPORTED_SIGNER_PROTOCOLS.contains(&announcement.protocol))
         .then(|| format!("protocol {} is not supported", announcement.protocol))
+}
+
+/// Whether `id` is a compressed public key, as a device id must be. Keygen encrypts a device's
+/// share to its id and checks its certificate against the id, and `DeviceId::pubkey` turns an id
+/// that isn't a point into a stand-in key.
+fn is_public_key(id: DeviceId) -> bool {
+    Point::<Normal, Public, NonZero>::from_bytes(id.0).is_some()
 }
 
 const COORDINATOR_MAGIC_BYTES_PERDIOD: std::time::Duration =
@@ -752,7 +766,7 @@ impl UsbSerialManager {
                                 {
                                     record.insert(message.from, announcement.clone());
                                 }
-                                match announcement_rejection(&announcement) {
+                                match announcement_rejection(message.from, &announcement) {
                                     None => self.handle_announce(
                                         port_name,
                                         message.from,
