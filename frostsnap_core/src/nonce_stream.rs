@@ -72,9 +72,16 @@ impl NonceStreamSegment {
         if other.nonces.is_empty() {
             return Ok(curr);
         }
+        // A device never hands out a nonce before the first one it hasn't signed with. So ours
+        // before the start of its segment may be used already, as when the app is restored from
+        // an older backup, and the device would refuse a request to sign with one of them.
+        if other.index > curr.index {
+            let our_end = curr.index_after_last().expect("invariant");
+            curr.delete_up_to(other.index.min(our_end));
+        }
 
         let connect = if other.index > curr.index {
-            curr.index + self.nonces.len() as u32 >= other.index
+            curr.index + curr.nonces.len() as u32 >= other.index
         } else {
             other.index + other.nonces.len() as u32 >= curr.index
         };
@@ -88,8 +95,8 @@ impl NonceStreamSegment {
             });
         }
 
-        let new_start = self.index.min(other.index);
-        let mut curr_end = self.index_after_last().expect("invariant") - 1;
+        let new_start = curr.index.min(other.index);
+        let mut curr_end = curr.index_after_last().expect("invariant") - 1;
         let other_end = other.index_after_last().unwrap() - 1;
         let new_end = curr_end.max(other_end);
 
