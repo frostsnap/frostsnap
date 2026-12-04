@@ -90,6 +90,13 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   bool get _myOfferIsSelected =>
       widget.signingState.isParticipantOfferSelected(widget.myPubkey);
 
+  bool get _roundChanged => widget.signingState.roundChanged;
+
+  /// A changed round shows its error until the pinned round completes anyway.
+  bool get _showRoundChanged =>
+      _roundChanged &&
+      !widget.signingState.isCompleteForThreshold(widget.threshold);
+
   List<DeviceId> get _myDevices {
     final indices = _myOfferedShareIndices;
     if (indices.isEmpty) return [];
@@ -124,14 +131,22 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
 
     _tryStartSigningSession();
     _reconcileUnbroadcastShares();
-    _broadcastRetryTimer = Timer.periodic(
-      const Duration(seconds: 15),
-      (_) => _reconcileUnbroadcastShares(),
-    );
+    if (!_roundChanged) {
+      _broadcastRetryTimer = Timer.periodic(
+        const Duration(seconds: 15),
+        (_) => _reconcileUnbroadcastShares(),
+      );
+    }
   }
 
   Future<void> _reconcileUnbroadcastShares() async {
-    if (!mounted || _iHaveSigned || _reconciling || !_myOfferIsSelected) return;
+    if (!mounted ||
+        _roundChanged ||
+        _iHaveSigned ||
+        _reconciling ||
+        !_myOfferIsSelected) {
+      return;
+    }
 
     final offerSubset = widget.signingState.sealedOfferSubset;
     if (offerSubset == null) return;
@@ -145,7 +160,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
     _reconciling = true;
     try {
       for (final entry in completed) {
-        if (!mounted || _iHaveSigned) break;
+        if (!mounted || _roundChanged || _iHaveSigned) break;
         final shareIndex = safePartialShareIndex(entry.$2);
         if (shareIndex != null &&
             widget.signingState.partials[shareIndex]?.author ==
@@ -169,6 +184,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
 
   void _ensureDialogController() {
     if (!mounted ||
+        _roundChanged ||
         !_myOfferIsSelected ||
         _iHaveSigned ||
         actionDialogController != null) {
@@ -203,7 +219,8 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   }
 
   Future<void> _tryStartSigningSession() async {
-    if (!_iHaveOffered ||
+    if (_roundChanged ||
+        !_iHaveOffered ||
         !_myOfferIsSelected ||
         _iHaveSigned ||
         _driver != null ||
@@ -245,7 +262,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
     }
     _startingSession = false;
 
-    if (!mounted) {
+    if (!mounted || _roundChanged) {
       handle.cancel();
       return;
     }
@@ -290,12 +307,31 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   }
 
   void _onSigningRequestChanged() {
-    if (mounted) {
-      setState(() {});
-      _tryStartSigningSession();
-      _reconcileUnbroadcastShares();
-      _ensureDialogController();
+    if (!mounted) return;
+    setState(() {});
+    if (_roundChanged) {
+      _stopSigning();
+      return;
     }
+    _tryStartSigningSession();
+    _reconcileUnbroadcastShares();
+    _ensureDialogController();
+  }
+
+  /// A changed round can't finish, so the page stops for good. No device is asked to sign, no
+  /// share is sent again, and the device prompt closes. Unlike Cancel, this releases no
+  /// reservation. A device that began signing keeps the record of its round, which is how core
+  /// still knows after a restart that the device can't join another round.
+  void _stopSigning() {
+    _broadcastRetryTimer?.cancel();
+    _broadcastRetryTimer = null;
+    final driver = _driver;
+    _driver = null;
+    if (driver != null) unawaited(driver.close());
+    final handle = _handle;
+    _handle = null;
+    if (handle != null && !_remoteSessionComplete) handle.cancel();
+    actionDialogController?.enabled = false;
   }
 
   @override
@@ -478,6 +514,21 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   }
 
   List<Widget> _buildDeviceContent(BuildContext context, ThemeData theme) {
+    if (_showRoundChanged) {
+      return [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: Text(
+            "This signing round can't finish because its signers changed after it was confirmed. The round must start again with a new request.",
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.error,
+            ),
+            textAlign: TextAlign.center,
+          ),
+        ),
+      ];
+    }
+
     if (widget.signingState.sealedData != null && !_myOfferIsSelected) {
       return [
         Padding(
@@ -586,7 +637,7 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final needsAction = _iHaveOffered && !_iHaveSigned;
+    final needsAction = _iHaveOffered && !_iHaveSigned && !_showRoundChanged;
 
     final deviceContent = _buildDeviceContent(context, theme);
 
@@ -611,7 +662,9 @@ class _NostrSigningPageState extends State<NostrSigningPage> {
                     ),
                     child: TextButton(
                       onPressed: () => Navigator.pop(context),
-                      child: Text(_iHaveSigned ? 'Done' : 'Cancel'),
+                      child: Text(
+                        _iHaveSigned || _showRoundChanged ? 'Done' : 'Cancel',
+                      ),
                     ),
                   ),
                 ),

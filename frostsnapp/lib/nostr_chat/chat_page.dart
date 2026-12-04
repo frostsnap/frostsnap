@@ -45,13 +45,16 @@ Future<T> offerWithDevices<T>({
   required Future<ParticipantBinonces> Function(DeviceId) reserve,
   required Future<T> Function(List<ParticipantBinonces>) publish,
   Future<void> Function(RemoteSignSessionId, DeviceId)? release,
+  Set<DeviceId> heldBefore = const {},
 }) async {
   final reserved = <DeviceId>[];
   try {
     final binonces = <ParticipantBinonces>[];
     for (final device in devices) {
       binonces.add(await reserve(device));
-      reserved.add(device);
+      // A reservation the device held before this attempt isn't this attempt's to release. It
+      // may be the record of a round the device began signing.
+      if (!heldBefore.contains(device)) reserved.add(device);
     }
     return await publish(binonces);
   } catch (_) {
@@ -869,11 +872,19 @@ class _ChatPageBodyState extends State<ChatPageBody> {
               randomness: event.randomness,
             );
             final subsetEventIds = event.subset.map((e) => e.eventId).toList();
-            state.setRoundConfirmed(sealed, subsetEventIds);
-            if (!state.isParticipantOfferSelected(_myPubkey)) {
-              final reservationId = RemoteSignSessionId(
-                field0: event.requestId.field0,
-              );
+            final reservationId = RemoteSignSessionId(
+              field0: event.requestId.field0,
+            );
+            state.setRoundConfirmed(
+              sealed,
+              subsetEventIds,
+              signedAnotherRound: coord.signedAnotherRound(
+                id: reservationId,
+                allBinonces: binonces,
+                randomness: event.randomness,
+              ),
+            );
+            if (state.releasesReservationOf(_myPubkey)) {
               if (coord
                   .getCompletedSignatureShares(id: reservationId)
                   .isEmpty) {
@@ -2276,6 +2287,7 @@ class _ChatPageBodyState extends State<ChatPageBody> {
     final reservedDevices = coord.remoteSignDevices(id: reservationId);
     final canSign =
         sealed != null &&
+        !activeRequest.roundChanged &&
         myOfferSelected &&
         myDevice != null &&
         !alreadySigned &&
@@ -3235,6 +3247,11 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
 
     final nsec = await NostrContext.of(context).ensureIdentity(context);
     if (nsec == null || !mounted) return;
+    // A request whose round changed takes no new offer, which would only hold nonces.
+    if (widget.state.roundChanged) {
+      Navigator.pop(context);
+      return;
+    }
 
     final nSelectedByOthers = widget.state.offeredShareCount;
     final willMeetThreshold =
@@ -3247,19 +3264,34 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
         field0: widget.state.request.eventId.field0,
       );
       final signTask = widget.state.request.signTask;
+      // The round can change while an earlier device's nonces or the offer are on their way.
+      // Stopping there gives back what this attempt reserved.
+      void stopIfRoundChanged() {
+        if (widget.state.roundChanged) {
+          throw StateError('This round changed, so it takes no new offer.');
+        }
+      }
+
       final myOfferEventId = await offerWithDevices(
         reservationId: reservationId,
         devices: _selectedDevices.toList(),
-        reserve: (device) => coord.reserveNonces(
-          id: reservationId,
-          accessStructureRef: widget.accessStructureRef,
-          signTask: signTask,
-          deviceId: device,
-        ),
-        publish: (binonces) => widget.handle.sendSignOffer(
-          requestId: widget.state.request.eventId,
-          binonces: binonces,
-        ),
+        heldBefore: coord.remoteSignDevices(id: reservationId).toSet(),
+        reserve: (device) {
+          stopIfRoundChanged();
+          return coord.reserveNonces(
+            id: reservationId,
+            accessStructureRef: widget.accessStructureRef,
+            signTask: signTask,
+            deviceId: device,
+          );
+        },
+        publish: (binonces) {
+          stopIfRoundChanged();
+          return widget.handle.sendSignOffer(
+            requestId: widget.state.request.eventId,
+            binonces: binonces,
+          );
+        },
       );
 
       if (!willMeetThreshold) {
@@ -3274,11 +3306,8 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
 
       // The round may have picked an earlier offer of ours instead of this one. The
       // reservation covers all of our offers, so it's released only when none was picked.
-      if (widget.state.sealedData != null &&
-          !widget.state.isOfferSelected(myOfferEventId) &&
-          !widget.state.isParticipantOfferSelected(
-            widget.nostrContext.myPubkey,
-          )) {
+      if (!widget.state.isOfferSelected(myOfferEventId) &&
+          widget.state.releasesReservationOf(widget.nostrContext.myPubkey)) {
         if (coord.getCompletedSignatureShares(id: reservationId).isEmpty) {
           await coord.cancelRemoteSignSession(id: reservationId);
         }

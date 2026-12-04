@@ -463,25 +463,111 @@ void main() {
           )
           as SigningEvent_Partial;
 
-  test('a different confirmed round drops partials from the old one', () {
+  test('a different confirmed round keeps the first and stops the request', () {
     final me = _pk(1);
+    final peer = _pk(2);
     final roundA = [_eid(11)];
     final roundB = [_eid(12)];
     final state = newRequest(me);
-    state.setRoundConfirmed(
-      _FakeSealedSigningData(signerIndices: const [1]),
-      roundA,
-    );
+    final firstSeal = _FakeSealedSigningData(signerIndices: const [1, 2]);
+    state.setRoundConfirmed(firstSeal, roundA);
     expect(state.addPartial(1, partialFor(me, roundA)), isTrue);
-    expect(state.isCompleteForThreshold(1), isTrue);
+    var notified = 0;
+    state.addListener(() => notified++);
 
     state.setRoundConfirmed(
-      _FakeSealedSigningData(signerIndices: const [1]),
+      _FakeSealedSigningData(signerIndices: const [1, 2]),
       roundB,
     );
-    expect(state.partials, isEmpty);
-    expect(state.isCompleteForThreshold(1), isFalse);
-    expect(state.sealedOfferSubset, roundB);
+    expect(state.roundChanged, isTrue);
+    expect(notified, 1);
+    expect(state.sealedData, same(firstSeal));
+    expect(state.sealedOfferSubset, roundA);
+    expect(state.partials.keys, [
+      1,
+    ], reason: 'the pinned round keeps its partials');
+    expect(
+      state.addPartial(2, partialFor(peer, roundB)),
+      isFalse,
+      reason: 'a partial for the other round never counts',
+    );
+
+    // A third round, or the second again, changes nothing more.
+    state.setRoundConfirmed(_FakeSealedSigningData(), [_eid(13)]);
+    state.setRoundConfirmed(_FakeSealedSigningData(), roundB);
+    expect(notified, 1);
+    expect(state.sealedData, same(firstSeal));
+  });
+
+  test(
+    'an offer the pinned round picked stays when a later tree turns it away',
+    () {
+      final me = _pk(1);
+      final peer = _pk(2);
+      final state = newRequest(peer);
+      state.addOffer(offerFrom(me, _eid(11), 1001));
+      state.addOffer(offerFrom(peer, _eid(12), 1002));
+      state.addOffer(offerFrom(peer, _eid(13), 1003));
+      state.setRoundConfirmed(_FakeSealedSigningData(), [_eid(11), _eid(12)]);
+
+      state.removeOffer(_eid(12));
+      state.removeOffer(_eid(13));
+
+      expect(state.offers.keys, [_eid(11), _eid(12)]);
+      expect(state.isParticipantOfferSelected(peer), isTrue);
+    },
+  );
+
+  test('offers republished under new event ids still change the round', () {
+    final me = _pk(1);
+    final roundA = [_eid(11), _eid(12)];
+    // A second publish of the peer's offer, with the nonces of the first. A member whose tree
+    // kept the first copy can't resolve shares that name this one.
+    final republished = [_eid(11), _eid(14)];
+    final state = newRequest(me);
+    final firstSeal = _FakeSealedSigningData(signerIndices: const [1, 2]);
+    state.setRoundConfirmed(firstSeal, roundA);
+
+    state.setRoundConfirmed(
+      _FakeSealedSigningData(signerIndices: const [1, 2]),
+      republished,
+    );
+    expect(state.roundChanged, isTrue);
+    expect(state.sealedOfferSubset, roundA);
+    expect(state.sealedData, same(firstSeal));
+  });
+
+  test('a changed round keeps every reservation', () {
+    final me = _pk(1);
+    final peer = _pk(2);
+    final state = newRequest(peer);
+    state.addOffer(offerFrom(me, _eid(11), 1001));
+    state.addOffer(offerFrom(peer, _eid(12), 1002));
+    state.addOffer(offerFrom(peer, _eid(13), 1003));
+    expect(state.releasesReservationOf(me), isFalse, reason: 'no round yet');
+
+    // After a restart the first round this app sees left us out, while core remembers our
+    // device signing another round.
+    state.setRoundConfirmed(_FakeSealedSigningData(), [
+      _eid(12),
+      _eid(13),
+    ], signedAnotherRound: true);
+    expect(state.releasesReservationOf(me), isFalse);
+
+    final unchanged = newRequest(peer);
+    unchanged.addOffer(offerFrom(me, _eid(11), 1001));
+    unchanged.setRoundConfirmed(_FakeSealedSigningData(), [_eid(12), _eid(13)]);
+    expect(unchanged.releasesReservationOf(me), isTrue);
+  });
+
+  test('a first round our devices signed differently stops the request', () {
+    final me = _pk(1);
+    final round = [_eid(11)];
+    final state = newRequest(me);
+    final seal = _FakeSealedSigningData(signerIndices: const [1]);
+    state.setRoundConfirmed(seal, round, signedAnotherRound: true);
+    expect(state.roundChanged, isTrue);
+    expect(state.sealedData, same(seal));
   });
 
   test('the same confirmed round seen again keeps its partials', () {
@@ -498,6 +584,7 @@ void main() {
     );
     expect(state.isCompleteForThreshold(1), isTrue);
     expect(state.sealedData, same(firstSeal));
+    expect(state.roundChanged, isFalse);
   });
 
   group('offerWithDevices', () {
@@ -541,6 +628,22 @@ void main() {
         throwsStateError,
       );
       expect(released, [device(2), device(3)]);
+    });
+
+    test('a failed offer keeps a reservation the device held before', () async {
+      final released = <DeviceId>[];
+      await expectLater(
+        offerWithDevices<void>(
+          reservationId: id,
+          devices: [device(2), device(3)],
+          reserve: (_) async => _FakeParticipantBinonces(),
+          publish: (_) async => throw StateError('the round changed'),
+          release: (_, d) async => released.add(d),
+          heldBefore: {device(2)},
+        ),
+        throwsStateError,
+      );
+      expect(released, [device(3)]);
     });
 
     test('a published offer keeps its nonces', () async {

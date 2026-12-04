@@ -60,6 +60,7 @@ class SigningRequestState extends ChangeNotifier {
   final List<({int shareIndex, SigningEvent_Partial partial})>
   _pendingPreSealPartials = [];
   bool _cancelled = false;
+  bool _roundChanged = false;
 
   SealedSigningData? _sealedData;
   List<EventId>? _sealedOfferSubset;
@@ -71,6 +72,12 @@ class SigningRequestState extends ChangeNotifier {
     _cancelled = value;
     notifyListeners();
   }
+
+  /// Set once a second, different round is confirmed for this request, or a round our devices
+  /// can't join because they already signed another one. A device's nonces sign one round only,
+  /// so the request can't finish with our shares. This member never signs it again, and the
+  /// round must start again with a new request.
+  bool get roundChanged => _roundChanged;
 
   SealedSigningData? get sealedData => _sealedData;
   List<EventId>? get sealedOfferSubset => _sealedOfferSubset;
@@ -144,6 +151,14 @@ class SigningRequestState extends ChangeNotifier {
       if (isOfferSelected(offer.eventId)) ..._shareIndicesOf(offer.binonces),
   };
 
+  /// Whether [member]'s nonce reservation for this request can go: the confirmed round picked
+  /// none of [member]'s offers, and the round never changed. A changed round keeps every
+  /// reservation, because one that began signing is how core knows the round after a restart.
+  bool releasesReservationOf(PublicKey member) =>
+      _sealedOfferSubset != null &&
+      !_roundChanged &&
+      !isParticipantOfferSelected(member);
+
   /// Whether any of [pubkey]'s offers was chosen in the confirmed `sealedOfferSubset`.
   bool isParticipantOfferSelected(PublicKey pubkey) =>
       offersBy(pubkey).any((offer) => isOfferSelected(offer.eventId));
@@ -154,7 +169,10 @@ class SigningRequestState extends ChangeNotifier {
   }
 
   /// Drops an offer the round no longer counts, such as one that named another member's share.
+  /// An offer the pinned round picked stays. A tree built after a reconnect can turn it away for
+  /// an older offer it saw first, but the pinned round still signs with it.
   void removeOffer(EventId offerEventId) {
+    if (isOfferSelected(offerEventId)) return;
     if (offers.remove(offerEventId) != null) notifyListeners();
   }
 
@@ -219,36 +237,40 @@ class SigningRequestState extends ChangeNotifier {
     return accepted;
   }
 
+  /// Pins the first round confirmed for this request. The same round seen again, after a
+  /// reconnect for example, changes nothing. A different set of offers never replaces the pinned
+  /// one, because our devices may have signed the pinned round with nonces that sign one round
+  /// only. It sets [roundChanged] instead, even when the offers carry the same nonces under new
+  /// event ids, since a member whose tree kept the other copy can't resolve shares that name
+  /// these. A first round that [signedAnotherRound] says our devices can't join sets it too.
   void setRoundConfirmed(
     SealedSigningData sealed,
     List<EventId> subsetEventIds, {
     Set<int>? signerShareIndices,
+    bool signedAnotherRound = false,
     bool Function(SigningEvent_Partial)? verifyShare,
   }) {
-    final previous = _sealedOfferSubset;
-    // The same round seen again, after a reconnect for example, changes nothing.
-    if (previous != null && _sameOfferSubset(previous, subsetEventIds)) return;
-    // A different subset is a different round. Partials accepted for the old round don't sign
-    // the new one, so each is checked again against the new seal.
-    final toCheck = [
-      for (final entry in partials.entries)
-        (shareIndex: entry.key, partial: entry.value),
-      ..._pendingPreSealPartials,
-    ];
-    partials.clear();
-    _pendingPreSealPartials.clear();
+    final pinned = _sealedOfferSubset;
+    if (pinned != null) {
+      if (_roundChanged || _sameOfferSubset(pinned, subsetEventIds)) return;
+      _roundChanged = true;
+      notifyListeners();
+      return;
+    }
     _sealedData = sealed;
     _sealedOfferSubset = List.unmodifiable(subsetEventIds);
     _sealedSignerShareIndices = Set.unmodifiable(
       signerShareIndices ?? safeSealedSignerShareIndices(sealed),
     );
-    for (final entry in toCheck) {
+    for (final entry in _pendingPreSealPartials) {
       _tryAcceptVerifiedPartial(
         entry.shareIndex,
         entry.partial,
         verifyShare: verifyShare,
       );
     }
+    _pendingPreSealPartials.clear();
+    _roundChanged = signedAnotherRound;
     notifyListeners();
   }
 
@@ -806,6 +828,24 @@ class _SigningStatusStrip extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+
+    if (state.roundChanged) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.error_outline, size: 16, color: theme.colorScheme.error),
+          const SizedBox(width: 8),
+          Flexible(
+            child: Text(
+              'This round must start again',
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
 
     if (!iOffered && onOfferToSign != null) {
       return FilledButton(

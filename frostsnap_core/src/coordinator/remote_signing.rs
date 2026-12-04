@@ -907,6 +907,40 @@ impl FrostCoordinator {
             })
             .collect()
     }
+
+    /// True when a device already signed `id`, or began to, in a round other than the one
+    /// `all_binonces` and `randomness` describe. Its nonces went to that other round, so this
+    /// round can't get a share from the device, and the share it made doesn't verify here. An
+    /// `Open` reservation whose nonces are spent counts too: a log cut between `ConsumeNonces`
+    /// and `UseRemoteSignSession` leaves no record of the round, and the device can sign none.
+    pub fn signed_another_round(
+        &self,
+        id: RemoteSignSessionId,
+        all_binonces: &[ParticipantBinonces],
+        randomness: &RemoteSignRandomness,
+    ) -> bool {
+        self.remote_sign_sessions_by_id(id)
+            .any(|(device_id, session)| {
+                let signed_round = match &session.status {
+                    RemoteSignStatus::Open => {
+                        return !self.reserved_nonces_unspent(device_id, session)
+                    }
+                    RemoteSignStatus::Used {
+                        sign_session_id, ..
+                    }
+                    | RemoteSignStatus::Completed {
+                        sign_session_id, ..
+                    } => *sign_session_id,
+                };
+                let this_round = GroupSignReq::from_binonces(
+                    session.sign_task.clone(),
+                    session.access_structure_ref.access_structure_id,
+                    all_binonces,
+                    randomness,
+                );
+                !matches!(this_round, Ok(round) if round.session_id() == signed_round)
+            })
+    }
 }
 
 #[derive(Debug, Clone)]

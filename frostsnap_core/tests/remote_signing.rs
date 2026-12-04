@@ -1030,6 +1030,41 @@ fn a_log_cut_after_consume_nonces_never_hands_the_nonces_out_again() {
     ));
 }
 
+/// A reservation left `Open` with spent nonces by a log cut can't sign any round, so it counts as
+/// having signed another round.
+#[test]
+fn a_log_cut_reservation_is_reported_against_every_round() {
+    use frostsnap_core::coordinator::{signing::SigningMutation, Mutation};
+
+    let (mut run, offers, id) = offered_two_of_three(65);
+    let dev0 = *run.devices.keys().next().unwrap();
+    let randomness = RemoteSignRandomness([0x65; 32]);
+    let round_a = vec![offers[0].clone(), offers[1].clone()];
+    let round_b = vec![offers[0].clone(), offers[2].clone()];
+    assert!(!run
+        .coordinator
+        .signed_another_round(id, &round_a, &randomness));
+    run.coordinator
+        .sign_with_nonce_reservation(id, dev0, &round_a, &randomness, TEST_ENCRYPTION_KEY)
+        .unwrap();
+
+    let consume = run.coordinator.take_staged_mutations().pop_front().unwrap();
+    assert!(matches!(
+        consume.mutation,
+        Mutation::Signing(SigningMutation::ConsumeNonces { .. })
+    ));
+    run.coordinator_log.push(consume);
+    let mut replayed = run.start_coordinator.clone();
+    for logged in &run.coordinator_log {
+        replayed.apply_mutation(logged.mutation.clone());
+    }
+    run.coordinator = replayed;
+
+    for round in [&round_a, &round_b] {
+        assert!(run.coordinator.signed_another_round(id, round, &randomness));
+    }
+}
+
 /// A log written before `ConsumeNonces` came first can hold a Use without its
 /// `ConsumeNonces`. Replaying it must still spend the nonces, or cancelling the session would
 /// offer them again.
@@ -1354,4 +1389,104 @@ fn proposals_hold_their_change_and_coins_until_the_transaction_is_out() {
         .coordinator
         .get_remote_sign_session(offered, device_id)
         .is_none());
+}
+
+/// A round that a device signed, or began to sign, pins the device to that round. The app asks
+/// before it starts signing a round, so a request whose round changed can't sign again.
+#[test]
+fn a_device_that_signed_one_round_is_reported_against_any_other_round() {
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([81u8; 32]);
+    let mut run = RunSingleCoordinator::start_after_keygen_and_nonces(
+        3,
+        2,
+        &mut env,
+        &mut rng,
+        2,
+        KeyPurpose::Test,
+    );
+    let devices: Vec<_> = run.devices.keys().copied().collect();
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let sign_task = WireSignTask::Test {
+        message: "two rounds".into(),
+    };
+    let id = RemoteSignSessionId::new([0x81; 32]);
+    let randomness = RemoteSignRandomness([0x82; 32]);
+    let offers: Vec<_> = devices
+        .iter()
+        .map(|&d| {
+            run.coordinator
+                .offer_to_sign(id, access_structure_ref, sign_task.clone(), d)
+                .unwrap()
+                .participant_binonces
+        })
+        .collect();
+    let round_a = vec![offers[0].clone(), offers[1].clone()];
+    let round_b = vec![offers[0].clone(), offers[2].clone()];
+
+    // Nothing has signed, so either round can still have every share.
+    assert!(!run
+        .coordinator
+        .signed_another_round(id, &round_a, &randomness));
+    assert!(!run
+        .coordinator
+        .signed_another_round(id, &round_b, &randomness));
+
+    let sign_req = run
+        .coordinator
+        .sign_with_nonce_reservation(id, devices[0], &round_a, &randomness, TEST_ENCRYPTION_KEY)
+        .unwrap();
+    assert!(!run
+        .coordinator
+        .signed_another_round(id, &round_a, &randomness));
+    assert!(
+        run.coordinator
+            .signed_another_round(id, &round_b, &randomness),
+        "a device asked to sign round A has no nonces left for round B"
+    );
+    run.restart_coordinator();
+    assert!(
+        run.coordinator
+            .signed_another_round(id, &round_b, &randomness),
+        "the reservation remembers the round across a restart before the share comes back"
+    );
+
+    run.extend(sign_req);
+    run.run_until_finished(&mut env, &mut rng).unwrap();
+    assert!(matches!(
+        run.coordinator
+            .get_remote_sign_session(id, devices[0])
+            .unwrap()
+            .status,
+        RemoteSignStatus::Completed { .. }
+    ));
+    run.restart_coordinator();
+
+    assert!(!run
+        .coordinator
+        .signed_another_round(id, &round_a, &randomness));
+    assert!(
+        run.coordinator
+            .signed_another_round(id, &round_b, &randomness),
+        "the share cached for round A doesn't sign round B"
+    );
+    assert!(
+        run.coordinator
+            .signed_another_round(id, &round_a, &RemoteSignRandomness([0x83; 32])),
+        "the same offers under other randomness make another round"
+    );
+    assert!(
+        run.coordinator.signed_another_round(id, &[], &randomness),
+        "a round that can't be built is never the round the device signed"
+    );
+    assert!(!run.coordinator.signed_another_round(
+        RemoteSignSessionId::new([0x84; 32]),
+        &round_b,
+        &randomness
+    ));
 }

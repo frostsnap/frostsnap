@@ -1027,6 +1027,27 @@ impl Coordinator {
             .unwrap()
             .can_sign_with_nonce_reservation(&binonces, &randomness, id, device_id)
     }
+
+    /// Whether one of our devices already signed `id`, or began to, in a round other than the
+    /// one `all_binonces` and `randomness` describe. That round's nonces are spent, so this
+    /// round can't finish with the device's share.
+    #[frb(sync)]
+    pub fn signed_another_round(
+        &self,
+        id: RemoteSignSessionId,
+        all_binonces: Vec<RustAutoOpaque<ParticipantBinonces>>,
+        randomness: RemoteSignRandomness,
+    ) -> bool {
+        let binonces: Vec<ParticipantBinonces> = all_binonces
+            .iter()
+            .map(|b| b.blocking_read().clone())
+            .collect();
+        self.0
+            .coordinator
+            .lock()
+            .unwrap()
+            .signed_another_round(id, &binonces, &randomness)
+    }
 }
 
 #[derive(Clone, Debug)]
