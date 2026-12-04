@@ -65,11 +65,13 @@ impl FeeBumpPlan {
 #[derive(Debug, Clone, Copy)]
 pub struct FeeBumpOptions {
     pub increase_fee: bool,
+    pub cancel: bool,
 }
 
 impl FeeBumpOptions {
     const NONE: Self = Self {
         increase_fee: false,
+        cancel: false,
     };
 }
 
@@ -116,6 +118,7 @@ impl SuperWallet {
             .fee_bump_options(master_appkey, txid);
         FeeBumpOptions {
             increase_fee: options.increase_fee.is_ok(),
+            cancel: options.cancel.is_ok(),
         }
     }
 
@@ -135,6 +138,25 @@ impl SuperWallet {
             .lock()
             .unwrap()
             .plan_increase_fee(master_appkey, txid, feerate, max_inputs.map(|n| n as usize))
+            .map(FeeBumpPlan)?)
+    }
+
+    /// Plan replacing `txid` with a transaction that pays everything it spends back to this
+    /// wallet, less a fee of `feerate` sat/vB.
+    #[frb(sync)]
+    pub fn plan_cancel(
+        &self,
+        master_appkey: MasterAppkey,
+        txid: String,
+        feerate: f64,
+        max_inputs: Option<u32>,
+    ) -> Result<FeeBumpPlan, FeeBumpPlanError> {
+        let txid = parse_txid(&txid)?;
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .plan_cancel(master_appkey, txid, feerate, max_inputs.map(|n| n as usize))
             .map(FeeBumpPlan)?)
     }
 
