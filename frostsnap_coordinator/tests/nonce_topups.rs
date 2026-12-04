@@ -5,6 +5,7 @@
 //! nonce work finishes only when a test finishes it, so tests can act while it's still running.
 
 use frostsnap_coordinator::{
+    firmware::FirmwareFeatures,
     frostsnap_core::{
         coordinator::{
             BeginKeygen, CoordinatorSend, CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage,
@@ -108,6 +109,10 @@ struct Rig {
     registered: BTreeSet<DeviceId>,
     /// The port each device is plugged into
     ports: BTreeMap<DeviceId, String>,
+    /// Devices the app asks without a request id, as it asks firmware from before request ids
+    no_request_ids: BTreeSet<DeviceId>,
+    /// The id of the last nonce request each device was sent, if it had one
+    request_ids: BTreeMap<DeviceId, Option<u64>>,
     topups: NonceTopups,
     ui_stack: UiStack,
     wire: VecDeque<Wire>,
@@ -129,6 +134,7 @@ impl Rig {
         let mut rng = StdRng::seed_from_u64(42);
         let mut coordinator = FrostCoordinator::new();
         coordinator.keygen_fingerprint = FINGERPRINT;
+        let mut no_request_ids = BTreeSet::new();
         let devices = batch_sizes
             .iter()
             .map(|&batch_size| {
@@ -138,6 +144,10 @@ impl Rig {
                     batch_size,
                 );
                 device.keygen_fingerprint = FINGERPRINT;
+                // Firmware that makes smaller batches is from before request ids too.
+                if batch_size < NONCE_BATCH_SIZE {
+                    no_request_ids.insert(device.device_id());
+                }
                 (device.device_id(), device)
             })
             .collect::<BTreeMap<_, _>>();
@@ -146,6 +156,8 @@ impl Rig {
             plugged: devices.keys().copied().collect(),
             registered: BTreeSet::new(),
             ports: BTreeMap::new(),
+            no_request_ids,
+            request_ids: BTreeMap::new(),
             devices,
             topups: NonceTopups::default(),
             ui_stack: UiStack::default(),
@@ -184,7 +196,12 @@ impl Rig {
     fn register(&mut self, id: DeviceId, firmware_is_current: bool) {
         self.registered.insert(id);
         let port = self.port_of(id);
-        self.topups.connected(id, firmware_is_current, port);
+        let features = FirmwareFeatures {
+            nonce_request_ids: !self.no_request_ids.contains(&id),
+            ..FirmwareFeatures::all()
+        };
+        self.topups
+            .connected(id, firmware_is_current, features, port);
         self.ui_stack.connected(id, DeviceMode::Ready);
     }
 
@@ -238,13 +255,23 @@ impl Rig {
         let mut asked = vec![];
         for send in sends {
             if let CoordinatorSend::ToDevice {
-                message:
-                    CoordinatorToDeviceMessage::Signing(CoordinatorSigning::OpenNonceStreams(open)),
+                message: CoordinatorToDeviceMessage::Signing(request),
                 destinations,
             } = &send
             {
-                assert_eq!(open.streams.len(), 1, "one stream per request");
-                asked.extend(destinations.iter().copied());
+                let (request_id, streams) = match request {
+                    CoordinatorSigning::OpenNonceStreams(open) => (None, &open.streams),
+                    CoordinatorSigning::OpenNonceStreams2 {
+                        request_id,
+                        streams,
+                    } => (Some(*request_id), streams),
+                    CoordinatorSigning::RequestSign(_) => unreachable!("top-ups don't sign"),
+                };
+                assert_eq!(streams.len(), 1, "one stream per request");
+                for &id in destinations {
+                    self.request_ids.insert(id, request_id);
+                    asked.push(id);
+                }
             }
             self.app_send(send);
         }
@@ -259,6 +286,16 @@ impl Rig {
                     if !self.plugged.contains(&id) {
                         continue;
                     }
+                    assert!(
+                        !(self.no_request_ids.contains(&id)
+                            && matches!(
+                                message,
+                                CoordinatorToDeviceMessage::Signing(
+                                    CoordinatorSigning::OpenNonceStreams2 { .. }
+                                )
+                            )),
+                        "firmware from before request ids can't read one"
+                    );
                     let device = self.devices.get_mut(&id).unwrap();
                     let sends = device
                         .recv_coordinator_message(message, &mut self.rng)
@@ -268,12 +305,11 @@ impl Rig {
                     }
                 }
                 Wire::ToApp(id, port, message) => {
-                    if let DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse {
-                        segments,
-                    }) = &message
-                    {
-                        if !self.topups.accept_answer(id, &port, segments) {
-                            continue;
+                    if let DeviceToCoordinatorMessage::Signing(signing) = &message {
+                        if let Some((request_id, segments)) = signing.as_nonce_response() {
+                            if !self.topups.accept_answer(id, &port, request_id, segments) {
+                                continue;
+                            }
                         }
                     }
                     let sends = self.coordinator.recv_device_message(id, message).unwrap();
@@ -356,9 +392,18 @@ impl Rig {
     fn answer_later(&mut self, id: DeviceId) -> (String, DeviceToCoordinatorMessage) {
         let mut batch = self.jobs.remove(&id).expect("device is making nonces");
         batch.run_until_finished(&mut Prf);
-        let segments = batch.into_segments();
-        let answer = DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse { segments });
-        (self.port_of(id), answer)
+        (self.port_of(id), batch.into_response().into())
+    }
+
+    /// An answer with `segments` to the last request the device was sent, which echoes its id
+    fn answer_with(
+        &self,
+        id: DeviceId,
+        segments: Vec<NonceStreamSegment>,
+    ) -> (String, DeviceToCoordinatorMessage) {
+        let request_id = self.request_ids[&id];
+        let answer = DeviceSigning::nonce_response(request_id, segments);
+        (self.port_of(id), answer.into())
     }
 
     fn arrive(&mut self, id: DeviceId, (port, message): (String, DeviceToCoordinatorMessage)) {
@@ -1166,14 +1211,15 @@ fn a_refused_answer_to_the_check_counts_for_nothing() {
         .next()
         .unwrap();
     let nonce = NonceKeyPair::random(&mut rig.rng).public();
-    let bad = DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse {
-        segments: vec![NonceStreamSegment {
+    let bad = rig.answer_with(
+        device,
+        vec![NonceStreamSegment {
             stream_id,
             nonces: [nonce].into(),
             index: u32::MAX,
         }],
-    });
-    rig.arrive(device, (PORT.to_string(), bad));
+    );
+    rig.arrive(device, bad);
 
     assert!(!rig.ready_to_sign(device, 1));
     assert!(rig.poll().is_empty(), "still waiting for its answer");
@@ -1281,10 +1327,12 @@ fn the_cap_on_inputs_counts_what_preparing_can_top_up() {
 
 /// A device moved from a hub to the app's own port can be asked for the same stream again while
 /// the hub still holds its old answer. The old answer comes in on the hub's port, and taking it
-/// would rewind the stream over nonces the device has signed with since.
+/// would rewind the stream over nonces the device has signed with since. Firmware from before
+/// request ids answers without one, so the port is what tells the two answers apart.
 #[test]
 fn an_old_answer_on_another_port_is_ignored() {
     let (mut rig, device) = wallet_of_one();
+    rig.no_request_ids.insert(device);
     rig.ports.insert(device, "hub".into());
     rig.register(device, true);
     rig.settle();
@@ -1310,6 +1358,67 @@ fn an_old_answer_on_another_port_is_ignored() {
 
     rig.finish_nonces(device);
     rig.sign(device);
+}
+
+/// A device plugged back into the same port can be asked for the same stream again while an
+/// upstream device still holds its answer to an earlier request. Only the request id tells the
+/// two answers apart. Taking the old one would rewind the stream over nonces the device has
+/// signed with since.
+fn an_old_answer_on_the_same_port_is_ignored(asked_first_without_an_id: bool) {
+    let (mut rig, device) = wallet_of_one();
+    if asked_first_without_an_id {
+        rig.no_request_ids.insert(device);
+    }
+    rig.register(device, true);
+    rig.settle();
+    let leave_a_stream_short = |rig: &mut Rig| {
+        let (abandoned, _) = rig.start_signing(&[device]);
+        assert!(rig.request_signature(device, abandoned));
+        rig.abandon_signing(abandoned);
+        rig.wait(IDLE_GRACE);
+    };
+    leave_a_stream_short(&mut rig);
+    assert_eq!(rig.poll(), [device]);
+    rig.deliver();
+    let old = rig.answer_later(device);
+
+    rig.unplug(device);
+    rig.no_request_ids.remove(&device);
+    rig.plug(device, true);
+    rig.sign(device);
+    leave_a_stream_short(&mut rig);
+    assert_eq!(rig.poll(), [device], "asked for the same stream again");
+    assert!(rig.request_ids[&device].is_some());
+    rig.deliver();
+    rig.arrive(device, old);
+    assert!(rig.topups.is_busy(device), "still waiting for its answer");
+
+    rig.finish_nonces(device);
+    rig.sign(device);
+}
+
+#[test]
+fn an_old_answer_with_another_id_is_ignored() {
+    an_old_answer_on_the_same_port_is_ignored(false);
+}
+
+/// The old answer can also have no id, when the app asked before it sent ids.
+#[test]
+fn an_old_answer_without_an_id_is_ignored() {
+    an_old_answer_on_the_same_port_is_ignored(true);
+}
+
+/// Firmware from before request ids is asked the old way, and its answers still count.
+#[test]
+fn old_firmware_is_asked_without_a_request_id() {
+    let (mut rig, device) = wallet_of_one();
+    rig.no_request_ids.insert(device);
+    rig.register(device, false);
+    let (state, requests) = rig.prepare_to_the_end(&[device], NONCE_BATCH_SIZE);
+    assert!(state.is_finished());
+    assert!(requests > 0);
+    assert_eq!(rig.request_ids[&device], None);
+    assert!(rig.ready_to_sign(device, NONCE_BATCH_SIZE));
 }
 
 /// A device may sign at any time on a request an open signing session has sent it, and a top-up
@@ -1360,9 +1469,8 @@ fn an_empty_answer_to_a_new_stream_is_ignored() {
     let states = rig.prepare(&[device], 1);
     assert_eq!(rig.poll(), [device]);
     rig.deliver();
-    let empty =
-        DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse { segments: vec![] });
-    rig.arrive(device, (PORT.into(), empty));
+    let empty = rig.answer_with(device, vec![]);
+    rig.arrive(device, empty);
     assert!(rig.topups.is_busy(device));
     rig.poll();
     assert!(!states.last().is_finished());
@@ -1417,14 +1525,15 @@ fn an_answer_with_an_empty_segment_is_ignored() {
         .next();
     let stream_id = stream_id.expect("it has a stream");
 
-    let malformed = DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse {
-        segments: vec![NonceStreamSegment {
+    let malformed = rig.answer_with(
+        device,
+        vec![NonceStreamSegment {
             stream_id,
             nonces: Default::default(),
             index: 0,
         }],
-    });
-    rig.arrive(device, (PORT.into(), malformed));
+    );
+    rig.arrive(device, malformed);
     assert!(rig.topups.is_busy(device), "still waiting for its answer");
 
     rig.finish_nonces(device);

@@ -274,7 +274,8 @@ impl FfiCoordinator {
 
                                 if let Some(connected_device) = device_list.get_device(id) {
                                     let current = connected_device.firmware_is_current();
-                                    nonce_topups.connected(id, current, port);
+                                    let features = connected_device.firmware.features();
+                                    nonce_topups.connected(id, current, features, port);
                                 }
                             }
                             DeviceChange::Disconnected { id } => {
@@ -1512,17 +1513,18 @@ fn accept_device_message(
     port: &str,
     message: &message::DeviceToCoordinatorMessage,
 ) -> bool {
-    let message::DeviceToCoordinatorMessage::Signing(
-        message::signing::DeviceSigning::NonceResponse { segments },
-    ) = message
-    else {
+    let message::DeviceToCoordinatorMessage::Signing(signing) = message else {
         return true;
     };
-    let accepted = nonce_topups.accept_answer(from, port, segments);
+    let Some((request_id, segments)) = signing.as_nonce_response() else {
+        return true;
+    };
+    let accepted = nonce_topups.accept_answer(from, port, request_id, segments);
     if !accepted {
         event!(
             Level::WARN,
             from = from.to_string(),
+            request_id = ?request_id,
             "ignoring a nonce answer to no request the device is working on"
         );
     }
@@ -1544,6 +1546,7 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
 #[cfg(test)]
 mod test {
     use super::*;
+    use frostsnap_coordinator::firmware::FirmwareFeatures;
     use frostsnap_coordinator::DesktopSerial;
     use frostsnap_core::coordinator::CoordinatorToUserKeyGenMessage;
     use frostsnap_core::device::{DevicePrf, DeviceToUserMessage, FrostSigner, NONCE_BATCH_SIZE};
@@ -1695,10 +1698,7 @@ mod test {
                     }
                     DeviceToUserMessage::NonceJobs(mut batch) => {
                         batch.run_until_finished(&mut Prf);
-                        let segments = batch.into_segments();
-                        answers.push(DeviceToCoordinatorMessage::Signing(
-                            DeviceSigning::NonceResponse { segments },
-                        ));
+                        answers.push(batch.into_response().into());
                     }
                     _ => {}
                 },
@@ -1797,7 +1797,7 @@ mod test {
         let coordinator = ffi.coordinator.lock().unwrap();
         let mut ui_stack = ffi.ui_stack.lock().unwrap();
         let mut nonce_topups = ffi.nonce_topups.lock().unwrap();
-        nonce_topups.connected(id, false, "usb0".into());
+        nonce_topups.connected(id, false, FirmwareFeatures::all(), "usb0".into());
         // More than a full stream, so even a device with one is asked for another.
         let nonces = NONCE_BATCH_SIZE + 1;
         ui_stack.push(NonceReplenishProtocol::new([id].into(), nonces, ()));
@@ -1967,10 +1967,12 @@ mod test {
         // The worker tells the top-ups about a named device it registers.
         let (ffi, _wallet, device) = ffi_with_wallet();
         plug_in(&ffi, device, Some("Alpha"));
-        ffi.nonce_topups
-            .lock()
-            .unwrap()
-            .connected(device, true, "usb0".into());
+        ffi.nonce_topups.lock().unwrap().connected(
+            device,
+            true,
+            FirmwareFeatures::all(),
+            "usb0".into(),
+        );
         let states = States::default();
         assert!(
             ffi.prepare_devices([device].into(), 1, states.clone())
@@ -1988,36 +1990,28 @@ mod test {
         );
     }
 
-    /// Only an answer to the request a device is working on reaches the coordinator: a late one
-    /// could rewind a stream that signing has used.
-    #[test]
-    fn only_awaited_nonce_answers_reach_the_coordinator() {
-        use frostsnap_core::message::signing::CoordinatorSigning;
-        use frostsnap_core::nonce_stream::{NonceStreamId, NonceStreamSegment};
-        let device_id = DeviceId([2; 33]);
-        let answer = |stream_id| {
-            DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse {
-                segments: vec![NonceStreamSegment {
-                    stream_id,
-                    nonces: [frostsnap_core::schnorr_fun::binonce::NonceKeyPair::random(
-                        &mut rand::thread_rng(),
-                    )
-                    .public()]
-                    .into(),
-                    index: 0,
-                }],
-            })
+    /// A device's answer to a request for `stream_id`, which echoes `request_id`
+    fn nonce_answer(
+        request_id: Option<u64>,
+        stream_id: frostsnap_core::nonce_stream::NonceStreamId,
+    ) -> DeviceToCoordinatorMessage {
+        use frostsnap_core::schnorr_fun::binonce::NonceKeyPair;
+        let nonce = NonceKeyPair::random(&mut rand::thread_rng()).public();
+        let segment = frostsnap_core::nonce_stream::NonceStreamSegment {
+            stream_id,
+            nonces: [nonce].into(),
+            index: 0,
         };
-        let other_stream = NonceStreamId([9; 16]);
-        let mut nonce_topups = NonceTopups::default();
-        nonce_topups.connected(device_id, false, "usb0".into());
-        assert!(!accept_device_message(
-            &mut nonce_topups,
-            device_id,
-            "usb0",
-            &answer(other_stream)
-        ));
+        DeviceSigning::nonce_response(request_id, vec![segment]).into()
+    }
 
+    /// Has the top-ups ask `device_id` for a stream, as preparing a signature would. Returns the
+    /// request's id and the stream asked for.
+    fn ask_for_nonces(
+        nonce_topups: &mut NonceTopups,
+        device_id: DeviceId,
+    ) -> (Option<u64>, frostsnap_core::nonce_stream::NonceStreamId) {
+        use frostsnap_core::message::signing::CoordinatorSigning;
         let mut ui_stack = UiStack::default();
         ui_stack.push(NonceReplenishProtocol::new([device_id].into(), 1, ()));
         let now = std::time::Instant::now();
@@ -2028,33 +2022,67 @@ mod test {
             &mut rand::thread_rng(),
         );
         let [CoordinatorSend::ToDevice {
-            message: CoordinatorToDeviceMessage::Signing(CoordinatorSigning::OpenNonceStreams(open)),
+            message: CoordinatorToDeviceMessage::Signing(request),
             ..
         }] = &sends[..]
         else {
             panic!("asked for one stream");
         };
-        let asked = open.streams[0].stream_id;
-        assert!(!accept_device_message(
-            &mut nonce_topups,
-            device_id,
-            "usb0",
-            &answer(other_stream)
-        ));
-        assert!(
-            !accept_device_message(&mut nonce_topups, device_id, "hub", &answer(asked)),
-            "another port"
-        );
-        assert!(accept_device_message(
-            &mut nonce_topups,
-            device_id,
-            "usb0",
-            &answer(asked)
-        ));
-        assert!(
-            !accept_device_message(&mut nonce_topups, device_id, "usb0", &answer(asked)),
-            "answered"
-        );
+        match request {
+            CoordinatorSigning::OpenNonceStreams(open) => (None, open.streams[0].stream_id),
+            CoordinatorSigning::OpenNonceStreams2 {
+                request_id,
+                streams,
+            } => (Some(*request_id), streams[0].stream_id),
+            CoordinatorSigning::RequestSign(_) => panic!("not a nonce request"),
+        }
+    }
+
+    /// Only an answer to the request a device is working on reaches the coordinator: a late one
+    /// could rewind a stream that signing has used. Firmware from before request ids is asked
+    /// without one, so the stream and port are all that tell its answers apart.
+    #[test]
+    fn only_awaited_nonce_answers_reach_the_coordinator() {
+        let device_id = DeviceId([2; 33]);
+        let old_firmware = FirmwareFeatures {
+            nonce_request_ids: false,
+            ..FirmwareFeatures::all()
+        };
+        let accept = |nonce_topups: &mut NonceTopups, port, stream_id| {
+            let answer = nonce_answer(None, stream_id);
+            accept_device_message(nonce_topups, device_id, port, &answer)
+        };
+        let other_stream = frostsnap_core::nonce_stream::NonceStreamId([9; 16]);
+        let mut nonce_topups = NonceTopups::default();
+        nonce_topups.connected(device_id, false, old_firmware, "usb0".into());
+        assert!(!accept(&mut nonce_topups, "usb0", other_stream));
+
+        let (request_id, asked) = ask_for_nonces(&mut nonce_topups, device_id);
+        assert_eq!(request_id, None, "old firmware gets no id");
+        assert!(!accept(&mut nonce_topups, "usb0", other_stream));
+        assert!(!accept(&mut nonce_topups, "hub", asked), "another port");
+        assert!(accept(&mut nonce_topups, "usb0", asked));
+        assert!(!accept(&mut nonce_topups, "usb0", asked), "answered");
+    }
+
+    /// An answer that doesn't echo the id of the request the device is working on is old, even
+    /// for the same stream on the same port.
+    #[test]
+    fn only_an_answer_with_the_requests_id_reaches_the_coordinator() {
+        let device_id = DeviceId([2; 33]);
+        let mut nonce_topups = NonceTopups::default();
+        nonce_topups.connected(device_id, false, FirmwareFeatures::all(), "usb0".into());
+        let (request_id, stream_id) = ask_for_nonces(&mut nonce_topups, device_id);
+        let request_id = request_id.expect("current firmware gets an id");
+        let accept = |nonce_topups: &mut NonceTopups, request_id| {
+            let answer = nonce_answer(request_id, stream_id);
+            accept_device_message(nonce_topups, device_id, "usb0", &answer)
+        };
+
+        assert!(!accept(&mut nonce_topups, None), "no id");
+        let other_id = request_id.wrapping_add(1);
+        assert!(!accept(&mut nonce_topups, Some(other_id)), "another id");
+        assert!(accept(&mut nonce_topups, Some(request_id)));
     }
 
     #[test]

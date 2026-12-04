@@ -1,6 +1,7 @@
 //! Keeps connected devices' nonces topped up, so signing rarely has to wait for them.
 
 use crate::{
+    firmware::FirmwareFeatures,
     nonce_replenish::{NonceReplenishProtocol, Standing},
     signing::SigningDispatcher,
     UiStack,
@@ -8,7 +9,7 @@ use crate::{
 use frostsnap_core::{
     coordinator::{CoordinatorSend, FrostCoordinator},
     device::NONCE_BATCH_SIZE,
-    message::signing::OpenNonceStreams,
+    message::{signing::CoordinatorSigning, CoordinatorToDeviceMessage},
     nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment},
     DeviceId,
 };
@@ -45,7 +46,9 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 ///   while a signing session is open, and the app holds back signing requests for a device that
 ///   is still answering one (see [`NonceTopups::is_busy`]).
 /// - **Only answers it waits for.** The app passes the coordinator only an answer to the
-///   request in flight (see [`NonceTopups::accept_answer`]).
+///   request in flight (see [`NonceTopups::accept_answer`]). Each request to firmware that
+///   echoes a request id carries a fresh one, so an answer to an earlier request can't pass for
+///   the answer to a newer request.
 ///
 /// Devices are topped up unasked only once the app is idle (see [`IDLE_GRACE`]). Devices a
 /// signing session is waiting on ([`NonceReplenishProtocol`]) are topped up until they have
@@ -66,6 +69,8 @@ struct Connection {
     port: String,
     /// Its firmware is current, so it's topped up without a signing session asking.
     unprompted: bool,
+    /// Its firmware echoes a request id in its answer, so each request carries a fresh one.
+    echoes_request_ids: bool,
     request: Request,
     /// Streams it answered for without adding nonces, with how many the app then had on each.
     /// Firmware that makes smaller batches answers so for a stream it can't fill. It's asked
@@ -89,6 +94,8 @@ enum Request {
         /// Whether it was asked to open the stream
         opens: bool,
         since: Instant,
+        /// The id its answer must echo. Firmware that can't echo one is sent none.
+        request_id: Option<u64>,
     },
     /// Answered for this stream. The next poll checks the answer added nonces.
     Answered(CoordNonceStreamState),
@@ -104,10 +111,17 @@ impl Request {
 
 impl NonceTopups {
     /// A named device connected.
-    pub fn connected(&mut self, id: DeviceId, firmware_is_current: bool, port: String) {
+    pub fn connected(
+        &mut self,
+        id: DeviceId,
+        firmware_is_current: bool,
+        features: FirmwareFeatures,
+        port: String,
+    ) {
         let connection = Connection {
             port,
             unprompted: firmware_is_current,
+            echoes_request_ids: features.nonce_request_ids,
             request: Request::None,
             declined: BTreeMap::new(),
             opens_streams: true,
@@ -122,11 +136,13 @@ impl NonceTopups {
         self.connected.remove(&id);
     }
 
-    /// Whether to pass a device's nonce answer, which came in on `port`, to the coordinator.
-    /// Only an answer to the request it's working on goes through, for that stream and on the
-    /// port the request went out on. Any other is old. An upstream device keeps a downstream
-    /// one's queued messages across a reset, so one can land after a reconnect, an app restart,
-    /// or a move to another port. It could rewind a stream that signing has used since.
+    /// Whether to pass a device's nonce answer, which came in on `port` and echoes `request_id`,
+    /// to the coordinator. Only an answer to the request it's working on goes through: one that
+    /// echoes the request's id, for that stream, and on the port the request went out on. Any
+    /// other is old. An upstream device keeps a downstream one's queued messages across a reset,
+    /// so one can land after a reconnect, an app restart, or a move to another port. It could
+    /// rewind a stream that signing has used since. Firmware that can't echo an id is sent none,
+    /// and then only the stream and the port tell an old answer apart.
     ///
     /// Poll in the same pass as an accepted answer, before anything can sign. A signing request
     /// would take nonces from the stream before the poll checks the answer added some.
@@ -134,14 +150,22 @@ impl NonceTopups {
         &mut self,
         id: DeviceId,
         port: &str,
+        request_id: Option<u64>,
         segments: &[NonceStreamSegment],
     ) -> bool {
         let Some(connection) = self.connected.get_mut(&id) else {
             return false;
         };
-        let Request::Waiting { stream, opens, .. } = connection.request else {
+        let Request::Waiting {
+            stream,
+            opens,
+            request_id: asked,
+            ..
+        } = connection.request
+        else {
             return false;
         };
+        let its_answer = request_id == asked;
         let for_the_stream = segments.iter().all(|s| s.stream_id == stream.stream_id);
         // A device opens a stream it's asked to open with a batch, so an empty answer can't be
         // its reply.
@@ -152,7 +176,7 @@ impl NonceTopups {
         let whole = segments
             .iter()
             .all(|s| !s.nonces.is_empty() && s.index_after_last().is_some());
-        if port != connection.port || !for_the_stream || !opened || !whole {
+        if !its_answer || port != connection.port || !for_the_stream || !opened || !whole {
             return false;
         }
         connection.request = Request::Answered(stream);
@@ -204,9 +228,7 @@ impl NonceTopups {
         for (&id, connection) in &mut self.connected {
             let unprompted = idle && connection.unprompted && wallet_devices.contains(&id);
             let preparing = preparing.as_deref_mut();
-            if let Some(stream) = connection.ask(coordinator, id, preparing, unprompted, now, rng) {
-                sends.push(open_stream(id, stream));
-            }
+            sends.extend(connection.ask(coordinator, id, preparing, unprompted, now, rng));
         }
         if let Some(preparing) = preparing {
             self.check_unplugged(coordinator, preparing);
@@ -281,8 +303,8 @@ impl NonceTopups {
 }
 
 impl Connection {
-    /// The stream to ask the device for now, if any: when `preparing` waits on it, or when it
-    /// may be topped up `unprompted`.
+    /// The request to send the device now, if any: when `preparing` waits on it, or when it may
+    /// be topped up `unprompted`.
     fn ask(
         &mut self,
         coordinator: &FrostCoordinator,
@@ -291,7 +313,7 @@ impl Connection {
         unprompted: bool,
         now: Instant,
         rng: &mut impl rand_core::RngCore,
-    ) -> Option<CoordNonceStreamState> {
+    ) -> Option<CoordinatorSend> {
         if let Request::Waiting { .. } = self.request {
             if let Some(preparing) = preparing.filter(|_| self.request.timed_out(now)) {
                 preparing.not_responding(id);
@@ -308,12 +330,7 @@ impl Connection {
         if let Some(stream) =
             needed.and_then(|needed| self.unchecked_signing_stream(coordinator, id, needed, rng))
         {
-            self.request = Request::Waiting {
-                stream,
-                opens: false,
-                since: now,
-            };
-            return Some(stream);
+            return Some(self.send_request(id, stream, false, now, rng));
         }
         let next = self.next_stream(coordinator, id, rng);
         let standing = Standing {
@@ -323,12 +340,32 @@ impl Connection {
         };
         let urgent = preparing.is_some_and(|preparing| preparing.update(id, standing));
         let (stream, opens) = next.filter(|_| urgent || unprompted)?;
+        Some(self.send_request(id, stream, opens, now, rng))
+    }
+
+    /// Asks the device about `stream`, and waits for its answer. A request to firmware that
+    /// echoes an id carries a random one, so it's fresh across app restarts without the app
+    /// keeping a counter.
+    fn send_request(
+        &mut self,
+        id: DeviceId,
+        stream: CoordNonceStreamState,
+        opens: bool,
+        now: Instant,
+        rng: &mut impl rand_core::RngCore,
+    ) -> CoordinatorSend {
+        let request_id = self.echoes_request_ids.then(|| rng.next_u64());
         self.request = Request::Waiting {
             stream,
             opens,
             since: now,
+            request_id,
         };
-        Some(stream)
+        let open = CoordinatorSigning::open_nonce_streams(request_id, vec![stream]);
+        CoordinatorSend::ToDevice {
+            message: CoordinatorToDeviceMessage::Signing(open),
+            destinations: BTreeSet::from([id]),
+        }
     }
 
     /// The stream a signing session that takes `nonces` would use, when the device hasn't
@@ -484,14 +521,4 @@ fn wallet_devices(coordinator: &FrostCoordinator) -> BTreeSet<DeviceId> {
                 .collect::<Vec<_>>()
         })
         .collect()
-}
-
-fn open_stream(id: DeviceId, stream: CoordNonceStreamState) -> CoordinatorSend {
-    CoordinatorSend::ToDevice {
-        message: OpenNonceStreams {
-            streams: vec![stream],
-        }
-        .into(),
-        destinations: BTreeSet::from([id]),
-    }
 }
