@@ -353,8 +353,8 @@ class _DeviceDetailsState extends State<DeviceDetails> {
             builder: (context) => AlertDialog(
               title: Text('Cannot Erase Device'),
               content: Text(
-                'This device is part of wallet "$walletName" which has an active signing session.\n'
-                'Finish or cancel the signing session to continue with erasing.',
+                'This device is part of "$walletName", which has a signing request that isn\'t finished.\n'
+                'Finish signing or cancel the request, then erase the device.',
               ),
               actions: [
                 TextButton(

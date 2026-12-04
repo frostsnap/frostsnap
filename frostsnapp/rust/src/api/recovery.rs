@@ -453,7 +453,12 @@ impl fmt::Display for StartRestorationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StartRestorationError::ShareBelongsElsewhere { location } => {
-                write!(f, "This key share belongs to existing {} '{}' and cannot be used to start a new restoration", location.key_purpose.key_type_noun(), location.key_name)
+                write!(
+                    f,
+                    "This key belongs to the {} '{}', so a new restore can't use the key.",
+                    location.key_purpose.key_type_noun(),
+                    location.key_name
+                )
             }
         }
     }
@@ -483,4 +488,33 @@ impl RestorePhysicalBackupError {
 impl RecoverShareError {
     #[frb(sync)]
     pub fn to_string(&self) -> String {}
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use frostsnap_core::coordinator::KeyLocationState;
+    use frostsnap_core::schnorr_fun::fun::s;
+    use frostsnap_core::RestorationId;
+
+    /// Shown as it is when a device's key already belongs to a wallet or a restore in the app.
+    #[test]
+    fn a_key_that_belongs_elsewhere_names_where_in_plain_words() {
+        let text = StartRestorationError::ShareBelongsElsewhere {
+            location: Box::new(ShareLocation {
+                device_ids: vec![],
+                share_index: s!(1).public(),
+                key_name: "Savings".into(),
+                key_purpose: KeyPurpose::Bitcoin(bitcoin::Network::Signet),
+                key_state: KeyLocationState::Restoring {
+                    restoration_id: RestorationId([1u8; 16]),
+                },
+            }),
+        }
+        .to_string();
+        assert_eq!(
+            text,
+            "This key belongs to the wallet 'Savings', so a new restore can't use the key."
+        );
+    }
 }
