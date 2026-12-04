@@ -357,6 +357,37 @@ class WalletCreateController extends ChangeNotifier {
     );
   }
 
+  /// Keygen ended without a wallet: the user said the devices showed another
+  /// code, or finalizing failed. The devices still hold the keygen, and so does
+  /// the coordinator, where a later unplug would abort it and cancel every
+  /// device. So cancel it on its own devices, and show them their names again,
+  /// as [resetKeygenState] does after an abort, since the Cancel drops the name
+  /// each one was previewing. Other devices hear nothing. A keygen that did
+  /// finalize, where only the bookkeeping after it failed, has nothing to
+  /// cancel, and its devices keep the names they saved.
+  ///
+  /// The cancel runs on the worker pool, so it joins the page's other cancels,
+  /// which keygen and Add devices wait for. The names go out only while the
+  /// user is still on the threshold step. Add devices shows them itself, and a
+  /// preview that lands after the page closed would replace whatever the
+  /// device shows next.
+  Future<void> abandonKeygen(KeyGenState keygen) async {
+    final entry = _stepEntry;
+    final cancel = coord.cancelKeygen(keygenId: keygen.keygenId);
+    _cancels = Future.wait([_cancels, cancel.catchError((_) => false)]);
+    final cancelled = await cancel;
+    await _keygenController?.clearAllActionsNeeded();
+    _keygenState = null;
+    if (cancelled && entry == _stepEntry) {
+      for (final id in keygen.devices) {
+        if (_deviceSetup.names[id] case final name?) {
+          coord.updateNamePreview(id: id, name: name);
+        }
+      }
+    }
+    notifyListeners();
+  }
+
   Future<void> resetKeygenState() async {
     await _keygenController?.clearAllActionsNeeded();
     _keygenState = null;
@@ -1003,8 +1034,7 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
           );
 
           if (asRef == null) {
-            _controller._keygenState = null;
-            _controller.notifyListeners();
+            await _controller.abandonKeygen(state);
             return;
           }
           _controller._asRef = asRef;

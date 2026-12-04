@@ -61,4 +61,11 @@ impl super::coordinator::Coordinator {
         self.0
             .finalize_keygen(keygen_id, encryption_key, device_names)
     }
+
+    /// Cancels a keygen that won't be finalized on its own devices, and leaves every other
+    /// protocol alone. Returns false when there was nothing to cancel, as for a keygen that
+    /// already finalized.
+    pub fn cancel_keygen(&self, keygen_id: KeygenId) -> bool {
+        self.0.cancel_keygen(keygen_id)
+    }
 }
