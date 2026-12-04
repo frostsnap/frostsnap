@@ -1,8 +1,8 @@
 //! Replacing a pending transaction under BIP125.
 
 use super::{
-    is_change, pending, signed_vsize, sized, BumpRefusal, FeeAndSize, FeeBumpError, FeeBumpKind,
-    FeeBumpPlan, PlannedInput, PlannedOutput, SatPerKvb, DUST,
+    has_pending_child, is_change, pending, signed_vsize, sized, BumpRefusal, FeeAndSize,
+    FeeBumpError, FeeBumpKind, FeeBumpPlan, Live, PlannedInput, PlannedOutput, SatPerKvb, DUST,
 };
 use crate::bitcoin::wallet::CoordSuperWallet;
 use anyhow::{anyhow, Result};
@@ -219,7 +219,17 @@ impl CoordSuperWallet {
     ) -> Result<Replaceable, BumpRefusal> {
         self.lazily_initialize_key(master_appkey);
         let live = self.live_txs();
-        let tx = pending(&live, txid)?;
+        self.replaceable_in(&live, master_appkey, txid)
+    }
+
+    /// [`Self::replaceable`] against a view of the chain the caller already holds.
+    pub(super) fn replaceable_in(
+        &self,
+        live: &Live,
+        master_appkey: MasterAppkey,
+        txid: Txid,
+    ) -> Result<Replaceable, BumpRefusal> {
+        let tx = pending(live, txid)?;
         let inputs = tx
             .input
             .iter()
@@ -239,12 +249,7 @@ impl CoordSuperWallet {
         if !tx.is_explicitly_rbf() && tx.version != Version(3) {
             return Err(BumpRefusal::DoesNotSignal);
         }
-        let spent_by_live = self
-            .tx_graph
-            .graph()
-            .tx_spends(txid)
-            .any(|(_, spenders)| spenders.iter().any(|spender| live.contains_key(spender)));
-        if spent_by_live {
+        if has_pending_child(self.tx_graph.graph(), live, txid) {
             return Err(BumpRefusal::HasDescendants);
         }
         let in_value: u64 = inputs.iter().map(|input| input.txout.value.to_sat()).sum();

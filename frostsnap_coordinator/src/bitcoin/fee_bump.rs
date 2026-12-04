@@ -5,11 +5,17 @@
 //! bandwidth the original already used. It either pays the same recipients a higher fee or, to
 //! cancel, pays everything back to this wallet.
 //!
+//! A transaction this wallet can't replace, such as a payment it received, can still be sped up
+//! by spending one of its outputs with a child that pays for both (CPFP). A miner can take the
+//! child only with its parent, so what counts is the rate of the two together.
+//!
 //! Like a send (see [`super::send`]), a bump is planned and then committed. Planning only reads
 //! the wallet, so the fee picker can re-plan at every rate, and committing is where a change
 //! address is taken. Which bumps a transaction allows is decided here and nowhere else: the app
 //! offers what [`CoordSuperWallet::fee_bump_options`] returns.
 
+mod cpfp;
+mod package;
 mod plan;
 mod refusal;
 mod replace;
@@ -27,7 +33,8 @@ use bdk_chain::{
         absolute::LockTime, transaction::Version, Amount, ScriptBuf, Transaction, TxIn, TxOut,
         Txid, Witness,
     },
-    CanonicalizationParams,
+    tx_graph::TxGraph,
+    CanonicalizationParams, ConfirmationBlockTime,
 };
 use bdk_coin_select::TR_DUST_RELAY_MIN_VALUE;
 use frostsnap_core::{
@@ -36,6 +43,9 @@ use frostsnap_core::{
     MasterAppkey,
 };
 use std::{collections::HashMap, sync::Arc};
+
+/// Every transaction in the wallet's current view of the chain, and whether it confirmed.
+type Live = HashMap<Txid, (Arc<Transaction>, bool)>;
 
 /// The smallest output a bump creates. Below this a taproot output is dust, which nodes refuse to
 /// relay, so a smaller remainder goes to the fee instead.
@@ -85,6 +95,13 @@ impl FeeAndSize {
     fn is_beaten_by(&self, rate: SatPerKvb) -> bool {
         u128::from(rate.0) * u128::from(self.vsize) > u128::from(self.fee) * 1000
     }
+
+    /// Which of the two pays more per vB.
+    fn cmp_rate(&self, other: &Self) -> std::cmp::Ordering {
+        let ours = u128::from(self.fee) * u128::from(other.vsize);
+        let theirs = u128::from(other.fee) * u128::from(self.vsize);
+        ours.cmp(&theirs)
+    }
 }
 
 /// Which bumps a transaction allows, each with the reason when it doesn't.
@@ -92,12 +109,15 @@ impl FeeAndSize {
 pub struct FeeBumpOptions {
     pub increase_fee: Result<(), BumpRefusal>,
     pub cancel: Result<(), BumpRefusal>,
+    pub cpfp: Result<(), BumpRefusal>,
 }
 
 impl CoordSuperWallet {
     /// Which bumps `txid` allows right now. The app shows exactly these.
     pub fn fee_bump_options(&mut self, master_appkey: MasterAppkey, txid: Txid) -> FeeBumpOptions {
-        let replaceable = self.replaceable(master_appkey, txid);
+        self.lazily_initialize_key(master_appkey);
+        let live = self.live_txs();
+        let replaceable = self.replaceable_in(&live, master_appkey, txid);
         let cancel = match &replaceable {
             Ok(original) => self.check_pays_out(master_appkey, original),
             Err(refusal) => Err(*refusal),
@@ -105,6 +125,7 @@ impl CoordSuperWallet {
         FeeBumpOptions {
             increase_fee: replaceable.map(|_| ()),
             cancel,
+            cpfp: self.cpfp_parent_in(&live, master_appkey, txid).map(|_| ()),
         }
     }
 
@@ -123,6 +144,7 @@ impl CoordSuperWallet {
             FeeBumpKind::IncreaseFee | FeeBumpKind::Cancel => {
                 self.check_replacement_inputs(plan)?
             }
+            FeeBumpKind::Cpfp => self.check_child_input(plan)?,
         }
 
         let mut template = TransactionTemplate::new();
@@ -186,7 +208,7 @@ impl CoordSuperWallet {
     }
 
     /// Every transaction in the wallet's current view of the chain, and whether it confirmed.
-    fn live_txs(&self) -> HashMap<Txid, (Arc<Transaction>, bool)> {
+    fn live_txs(&self) -> Live {
         self.tx_graph
             .graph()
             .list_canonical_txs(
@@ -238,11 +260,15 @@ impl CoordSuperWallet {
     }
 }
 
+/// Whether a live transaction spends any output of `txid`.
+fn has_pending_child(graph: &TxGraph<ConfirmationBlockTime>, live: &Live, txid: Txid) -> bool {
+    graph
+        .tx_spends(txid)
+        .any(|(_, spenders)| spenders.iter().any(|spender| live.contains_key(spender)))
+}
+
 /// `txid` if it is pending in `live`.
-fn pending(
-    live: &HashMap<Txid, (Arc<Transaction>, bool)>,
-    txid: Txid,
-) -> Result<Arc<Transaction>, BumpRefusal> {
+fn pending(live: &Live, txid: Txid) -> Result<Arc<Transaction>, BumpRefusal> {
     match live.get(&txid) {
         None => Err(BumpRefusal::NotFound),
         Some((_, true)) => Err(BumpRefusal::Confirmed),

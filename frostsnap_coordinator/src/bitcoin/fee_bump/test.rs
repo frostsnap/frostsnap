@@ -214,6 +214,10 @@ impl Fixture {
         self.wallet.plan_cancel(self.key, txid, feerate, None)
     }
 
+    pub(super) fn cpfp(&mut self, txid: Txid, feerate: f64) -> Result<FeeBumpPlan> {
+        self.wallet.plan_cpfp(self.key, txid, feerate, None)
+    }
+
     pub(super) fn commit(&mut self, plan: &FeeBumpPlan) -> Result<TransactionTemplate> {
         self.wallet.commit_fee_bump(plan, [])
     }
@@ -949,4 +953,426 @@ fn a_small_coin_joins_when_the_incremental_relay_fee_is_what_it_must_cover() {
     assert_eq!(plan.vsize(), 157);
     assert_eq!(plan.change_value(), None);
     assert_eq!(plan.fee(), 10_100 - 9_656);
+}
+
+#[test]
+fn cpfp_on_change_lifts_parent_and_child_to_the_rate() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    assert_eq!(f.options(txid).cpfp, Ok(()));
+
+    // Parent and child together are 142 + 111 = 253 vB, and 10 sat/vB of that is 2,530 sat, of
+    // which the parent already pays 284.
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    assert_eq!(plan.kind(), FeeBumpKind::Cpfp);
+    assert_eq!(plan.vsize(), 111);
+    assert_eq!(plan.fee(), 2_530 - 284);
+    assert_eq!(
+        plan.before(),
+        FeeAndSize {
+            fee: 284,
+            vsize: 142
+        }
+    );
+    assert_eq!(plan.feerate(), 10.0);
+    assert_eq!(plan.change_value(), Some(49_716 - 2_246));
+    assert_eq!(plan.added_input_count(), 0);
+
+    let child = signed(&f.commit(&plan).unwrap());
+    assert_eq!(child.vsize(), 111);
+    assert_eq!(child.input[0].previous_output, OutPoint::new(txid, 0));
+    assert_eq!(
+        child.output,
+        vec![Fixture::txout(47_470, f.change_spk(1))],
+        "change #0 is the parent's, so the child pays to #1"
+    );
+}
+
+#[test]
+fn cpfp_speeds_up_an_incoming_payment() {
+    let mut f = Fixture::new();
+    let theirs = OutPoint::new(Txid::from_byte_array([0xee; 32]), 0);
+    f.know_txout(theirs, Fixture::payment(60_000));
+    let mut payment = Fixture::spend(
+        &[theirs],
+        vec![
+            Fixture::txout(50_000, f.receive_spk(0)),
+            Fixture::payment(9_000),
+        ],
+    );
+    payment.input[0].sequence = Sequence::MAX;
+    let txid = f.broadcast(payment);
+
+    let options = f.options(txid);
+    assert_eq!(options.increase_fee, Err(BumpRefusal::ForeignInput));
+    assert_eq!(options.cpfp, Ok(()));
+    // 20 sat/vB over 142 + 111 vB is 5,060 sat, and the sender paid 1,000.
+    let plan = f.cpfp(txid, 20.0).unwrap();
+    assert_eq!(plan.fee(), 4_060);
+    assert_eq!(plan.change_value(), Some(45_940));
+}
+
+#[test]
+fn cpfp_pays_for_a_pending_grandparent_too() {
+    let mut f = Fixture::new();
+    let (grandparent, _) = pending_send(&mut f);
+    let parent = Fixture::spend(
+        &[OutPoint::new(grandparent, 0)],
+        vec![
+            Fixture::txout(39_574, f.change_spk(1)),
+            Fixture::payment(10_000),
+        ],
+    );
+    let txid = f.broadcast(parent);
+
+    // 284 + 142 sat over 142 + 142 vB, then 10 sat/vB over that and the child's 111 vB.
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    assert_eq!(
+        plan.before(),
+        FeeAndSize {
+            fee: 426,
+            vsize: 284
+        }
+    );
+    assert_eq!(plan.fee(), 3_950 - 426);
+    assert_eq!(plan.feerate(), 10.0);
+}
+
+#[test]
+fn a_child_rate_no_higher_than_the_package_is_refused() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+
+    let err = f.cpfp(txid, 2.0).unwrap_err();
+    assert_eq!(refusal(&err), FeeBumpError::FeerateTooLow { paying: 2.0 });
+}
+
+#[test]
+fn cpfp_needs_an_unspent_coin_of_ours_in_the_transaction() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    let all_out = f.broadcast(Fixture::spend(&[coin], vec![Fixture::payment(99_000)]));
+    let (spent, _) = pending_send(&mut f);
+    let child = Fixture::spend(&[OutPoint::new(spent, 0)], vec![Fixture::payment(49_000)]);
+    f.broadcast(child);
+
+    assert_eq!(f.options(all_out).cpfp, Err(BumpRefusal::NoCoinToSpend));
+    assert_eq!(f.options(spent).cpfp, Err(BumpRefusal::NoCoinToSpend));
+}
+
+#[test]
+fn cpfp_on_a_confirmed_transaction_is_refused() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    f.confirm(txid);
+
+    assert_eq!(f.options(txid).cpfp, Err(BumpRefusal::Confirmed));
+}
+
+#[test]
+fn cpfp_on_a_parent_whose_fee_is_unknown_is_refused() {
+    let mut f = Fixture::new();
+    // The sender's coin is one the wallet never learned the value of.
+    let coin = f.incoming(50_000);
+
+    assert_eq!(f.options(coin.txid).cpfp, Err(BumpRefusal::FeeUnknown));
+}
+
+#[test]
+fn a_child_that_cannot_leave_a_usable_output_is_refused() {
+    let mut f = Fixture::new();
+    let coin = f.fund(2_000);
+    let parent = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(858, f.change_spk(0)),
+            Fixture::payment(1_000),
+        ],
+    );
+    let txid = f.broadcast(parent);
+
+    // 10 sat/vB over 253 vB, less the 142 the parent pays.
+    let err = f.cpfp(txid, 10.0).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::CannotPayFee {
+            value: 858,
+            fee: 2_388
+        }
+    );
+}
+
+#[test]
+fn a_child_of_a_version_three_parent_is_version_three() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    let mut parent = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(49_716, f.change_spk(0)),
+            Fixture::payment(50_000),
+        ],
+    );
+    parent.version = Version(3);
+    let txid = f.broadcast(parent);
+
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    let child = f.commit(&plan).unwrap().to_rust_bitcoin_tx();
+    assert_eq!(child.version, Version(3));
+}
+
+#[test]
+fn commit_refuses_a_child_whose_coin_was_spent() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    f.broadcast(Fixture::spend(
+        &[OutPoint::new(txid, 0)],
+        vec![Fixture::payment(49_000)],
+    ));
+
+    assert!(f.commit(&plan).is_err());
+    let err = f.wallet.plan_cpfp(f.key, txid, 10.0, Some(0)).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::Refused(BumpRefusal::NoCoinToSpend)
+    );
+}
+
+#[test]
+fn a_child_the_devices_cannot_sign_is_refused() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+
+    // At a rate the parent already pays, too, since no rate gets the child signed.
+    let err = f.wallet.plan_cpfp(f.key, txid, 1.0, Some(0)).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::TooManyInputs {
+            inputs: 1,
+            max_inputs: 0
+        }
+    );
+}
+
+#[test]
+fn a_version_three_parent_with_a_pending_parent_takes_no_child() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    let mut grandparent = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(49_716, f.change_spk(0)),
+            Fixture::payment(50_000),
+        ],
+    );
+    grandparent.version = Version(3);
+    let grandparent = f.broadcast(grandparent);
+    let mut parent = Fixture::spend(
+        &[OutPoint::new(grandparent, 0)],
+        vec![
+            Fixture::txout(39_574, f.change_spk(1)),
+            Fixture::payment(10_000),
+        ],
+    );
+    parent.version = Version(3);
+    let txid = f.broadcast(parent);
+
+    assert_eq!(f.options(txid).cpfp, Err(BumpRefusal::VersionThreeLimit));
+}
+
+#[test]
+fn a_version_three_parent_with_a_pending_child_takes_no_second_one() {
+    let shaped = |version| {
+        let mut f = Fixture::new();
+        let coin = f.fund(100_000);
+        // Pays a receive address of ours as well as change, so a coin is left once the change
+        // is spent.
+        let mut parent = Fixture::spend(
+            &[coin],
+            vec![
+                Fixture::txout(49_716, f.change_spk(0)),
+                Fixture::txout(50_000, f.receive_spk(5)),
+            ],
+        );
+        parent.version = version;
+        let txid = f.broadcast(parent);
+        let mut child = Fixture::spend(&[OutPoint::new(txid, 0)], vec![Fixture::payment(49_000)]);
+        child.version = version;
+        f.broadcast(child);
+        f.options(txid).cpfp
+    };
+
+    assert_eq!(shaped(Version(3)), Err(BumpRefusal::VersionThreeLimit));
+    assert_eq!(shaped(Version::TWO), Ok(()));
+}
+
+#[test]
+fn commit_refuses_a_child_whose_package_changed() {
+    let mut f = Fixture::new();
+    let (grandparent, _) = pending_send(&mut f);
+    let parent = Fixture::spend(
+        &[OutPoint::new(grandparent, 0)],
+        vec![
+            Fixture::txout(39_574, f.change_spk(1)),
+            Fixture::payment(10_000),
+        ],
+    );
+    let txid = f.broadcast(parent);
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    // Priced for both pending transactions, the child would pay too little for the parent
+    // alone once the grandparent confirms.
+    f.confirm(grandparent);
+
+    assert!(f.commit(&plan).is_err());
+    let replanned = f.cpfp(txid, 10.0).unwrap();
+    assert_eq!(
+        replanned.before(),
+        FeeAndSize {
+            fee: 142,
+            vsize: 142
+        }
+    );
+    assert!(f.commit(&replanned).is_ok());
+}
+
+/// Our send at `grandparent_fee` sat for 142 vB, then a send at `parent_fee` sat for 142 vB that
+/// spends its change and leaves change of its own.
+fn chained_sends(f: &mut Fixture, grandparent_fee: u64, parent_fee: u64) -> Txid {
+    let coin = f.fund(100_000);
+    let change = 50_000 - grandparent_fee;
+    let grandparent = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(change, f.change_spk(0)),
+            Fixture::payment(50_000),
+        ],
+    );
+    let grandparent = f.broadcast(grandparent);
+    let parent = Fixture::spend(
+        &[OutPoint::new(grandparent, 0)],
+        vec![
+            Fixture::txout(change - 10_000 - parent_fee, f.change_spk(1)),
+            Fixture::payment(10_000),
+        ],
+    );
+    f.broadcast(parent)
+}
+
+#[test]
+fn a_child_pays_nothing_for_an_ancestor_that_pays_its_own_way() {
+    let mut f = Fixture::new();
+    // The grandparent pays 20 sat/vB, the parent 1 sat/vB.
+    let txid = chained_sends(&mut f, 2_840, 142);
+
+    // At 12 sat/vB a miner takes the grandparent alone, so the child lifts the parent only:
+    // 12 sat/vB over 142 + 111 vB is 3,036 sat, of which the parent pays 142.
+    let plan = f.cpfp(txid, 12.0).unwrap();
+    assert_eq!(
+        plan.before(),
+        FeeAndSize {
+            fee: 142,
+            vsize: 142
+        }
+    );
+    assert_eq!(plan.fee(), 3_036 - 142);
+    assert_eq!(plan.feerate(), 12.0);
+
+    // At 25 sat/vB the grandparent needs help too: 25 sat/vB over 395 vB is 9,875 sat.
+    let plan = f.cpfp(txid, 25.0).unwrap();
+    assert_eq!(
+        plan.before(),
+        FeeAndSize {
+            fee: 2_982,
+            vsize: 284
+        }
+    );
+    assert_eq!(plan.fee(), 9_875 - 2_982);
+}
+
+#[test]
+fn a_parent_its_ancestors_already_lift_to_the_rate_needs_no_child() {
+    let mut f = Fixture::new();
+    // The grandparent pays 1 sat/vB and the parent 20, so the two pay 10.5 sat/vB together.
+    let txid = chained_sends(&mut f, 142, 2_840);
+
+    let err = f.cpfp(txid, 8.0).unwrap_err();
+    assert_eq!(refusal(&err), FeeBumpError::FeerateTooLow { paying: 10.5 });
+    assert!(f.cpfp(txid, 11.0).is_ok());
+}
+
+#[test]
+fn a_child_whose_output_would_be_dust_is_refused() {
+    let mut f = Fixture::new();
+    let coin = f.fund(52_784);
+    let parent = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(2_500, f.change_spk(0)),
+            Fixture::payment(50_000),
+        ],
+    );
+    let txid = f.broadcast(parent);
+
+    // 10 sat/vB over 253 vB less the parent's 284 sat is 2,246 sat, leaving 254, under dust.
+    let err = f.cpfp(txid, 10.0).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::CannotPayFee {
+            value: 2_500,
+            fee: 2_246
+        }
+    );
+}
+
+#[test]
+fn a_parent_at_the_end_of_the_longest_pending_chain_takes_no_child() {
+    let mut f = Fixture::new();
+    let mut coin = f.fund(1_000_000);
+    let mut value = 1_000_000;
+    let mut chain = vec![];
+    for index in 0..25 {
+        value -= 1_000 + 200;
+        // Each pays a coin to us beside the change the next one spends.
+        let next = Fixture::spend(
+            &[coin],
+            vec![
+                Fixture::txout(value, f.change_spk(index)),
+                Fixture::txout(1_000, f.receive_spk(10 + index)),
+            ],
+        );
+        let txid = f.broadcast(next);
+        chain.push(txid);
+        coin = OutPoint::new(txid, 0);
+    }
+
+    // A child of the 24th makes 25 pending transactions, which nodes still take. A child of the
+    // 25th would make 26.
+    assert_eq!(f.options(chain[23]).cpfp, Ok(()));
+    assert_eq!(f.options(chain[24]).cpfp, Err(BumpRefusal::ChainTooLong));
+}
+
+#[test]
+fn commit_refuses_a_child_whose_planned_coin_was_spent_while_another_remains() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    let parent = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(30_000, f.change_spk(0)),
+            Fixture::txout(19_716, f.receive_spk(5)),
+            Fixture::payment(50_000),
+        ],
+    );
+    let txid = f.broadcast(parent);
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    // The plan spends the larger coin. Spending that one leaves the parent another coin of ours,
+    // so the parent can still take a child, only not this one.
+    f.broadcast(Fixture::spend(
+        &[OutPoint::new(txid, 0)],
+        vec![Fixture::payment(29_000)],
+    ));
+    assert_eq!(f.options(txid).cpfp, Ok(()));
+
+    assert!(f.commit(&plan).is_err());
 }
