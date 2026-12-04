@@ -3,14 +3,14 @@ use super::{
 };
 use crate::{
     coordinator::FfiCoordinator,
-    data_dir,
+    data_dir::{self, LockError},
     frb_generated::{RustAutoOpaque, StreamSink},
 };
 use anyhow::Result;
 use frostsnap_coordinator::{DesktopSerial, UsbSerialManager, ValidatedFirmwareBin};
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, Mutex},
 };
@@ -62,6 +62,16 @@ impl super::Api {
             event!(Level::INFO, "Rust tracing initialised");
         }
         Ok(())
+    }
+
+    /// Locks the data directory before `load` opens it, so the app can tell the user when another
+    /// Frostsnap process already has the directory open.
+    pub fn lock_data_dir(&self, app_dir: String) -> Result<DataDirAccess> {
+        match data_dir::lock_for_process(Path::new(&app_dir)) {
+            Ok(()) => Ok(DataDirAccess::Granted),
+            Err(LockError::InUse) => Ok(DataDirAccess::InUse),
+            Err(e) => Err(e.into()),
+        }
     }
 
     // Android-specific function that returns FfiSerial
@@ -119,6 +129,15 @@ fn load_internal(
     println!("loaded db");
 
     Ok((coordinator, app_state))
+}
+
+/// Whether this process may open the data directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataDirAccess {
+    /// This process holds the directory until it exits.
+    Granted,
+    /// Another Frostsnap process has the directory open.
+    InUse,
 }
 
 pub struct AppCtx {
