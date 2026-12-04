@@ -20,6 +20,7 @@ use schnorr_fun::Signature;
 use sha2::digest::Update;
 use sha2::Digest;
 
+pub mod health_check;
 pub mod keygen;
 pub mod screen_verify;
 pub mod signing;
@@ -41,6 +42,8 @@ pub enum CoordinatorToDeviceMessage {
     Restoration(CoordinatorRestoration),
     #[delegate_kind]
     ScreenVerify(screen_verify::ScreenVerify),
+    #[delegate_kind]
+    HealthCheck(health_check::CoordinatorHealthCheck),
 }
 
 #[derive(Clone, Debug, bincode::Encode, bincode::Decode, Kind)]
@@ -132,6 +135,8 @@ pub enum DeviceToCoordinatorMessage {
     Signing(signing::DeviceSigning),
     #[delegate_kind]
     Restoration(DeviceRestoration),
+    #[delegate_kind]
+    HealthCheck(health_check::DeviceHealthCheck),
 }
 
 #[derive(Clone, Debug, bincode::Encode, bincode::Decode, Kind)]

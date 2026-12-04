@@ -18,6 +18,7 @@ use frostsnap_coordinator::frostsnap_comms::{
 };
 use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
+use frostsnap_coordinator::health_check::HealthCheckResults;
 use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
 use frostsnap_coordinator::persist::{Persist, Persisted, TakeStaged};
 use frostsnap_coordinator::signing::SigningState;
@@ -79,6 +80,9 @@ pub struct FfiCoordinator {
     // backup management
     pub(crate) backup_state: Arc<Mutex<Persisted<BackupState>>>,
     pub(crate) backup_run_streams: Arc<Mutex<BTreeMap<KeyId, StreamSink<BackupRun>>>>,
+    health_check_results: Arc<Mutex<Persisted<HealthCheckResults>>>,
+    pub(crate) health_check_streams:
+        Arc<Mutex<BTreeMap<AccessStructureRef, StreamSink<api::health_check::HealthCheckRecords>>>>,
 }
 
 type Signal = Box<dyn Sink<()>>;
@@ -126,6 +130,8 @@ impl FfiCoordinator {
         };
         event!(Level::DEBUG, "loading backup state");
         let backup_state = Persisted::<BackupState>::new(&mut db_, ())?;
+        event!(Level::DEBUG, "loading health check results");
+        let health_check_results = Persisted::<HealthCheckResults>::new(&mut db_, ())?;
 
         let usb_sender = usb_manager.usb_sender();
         let firmware_bin = usb_manager.upgrade_bin();
@@ -150,6 +156,8 @@ impl FfiCoordinator {
             genuine_check,
             backup_state: Arc::new(Mutex::new(backup_state)),
             backup_run_streams: Default::default(),
+            health_check_results: Arc::new(Mutex::new(health_check_results)),
+            health_check_streams: Default::default(),
         })
     }
 
@@ -1192,6 +1200,50 @@ impl FfiCoordinator {
         Ok(())
     }
 
+    pub(crate) fn health_check_done(
+        &self,
+        device_id: DeviceId,
+        access_structure_ref: AccessStructureRef,
+    ) -> Result<()> {
+        let checked_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let mut results = self.health_check_results.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        results.mutate2(&mut *db, |results, mutations| {
+            results.health_check_done(access_structure_ref, device_id, checked_at, mutations);
+            Ok(())
+        })?;
+        drop(db);
+        drop(results);
+        self.health_check_stream_emit(access_structure_ref);
+        Ok(())
+    }
+
+    pub(crate) fn health_check_stream_emit(&self, access_structure_ref: AccessStructureRef) {
+        let records = self
+            .health_check_results
+            .lock()
+            .unwrap()
+            .last_passed(access_structure_ref)
+            .into_iter()
+            .map(
+                |(device_id, last_passed)| api::health_check::HealthCheckRecord {
+                    device_id,
+                    last_passed,
+                },
+            )
+            .collect();
+        if let Some(stream) = self
+            .health_check_streams
+            .lock()
+            .unwrap()
+            .get(&access_structure_ref)
+        {
+            let _ = stream.add(api::health_check::HealthCheckRecords { records });
+        }
+    }
+
     // XXX: Cannot be called during another UI protocol
     pub fn tell_device_to_save_physical_backup(
         &self,
@@ -1615,5 +1667,205 @@ mod test {
             }));
             assert!(result.is_ok(), "{name} took db before coordinator");
         }
+    }
+
+    use api::health_check::HealthCheckState;
+    use frostsnap_coordinator::health_check::HealthCheckProtocol;
+    use frostsnap_core::test_utils::{Run, TestDeviceKeyGen, TestEnv, TEST_ENCRYPTION_KEY};
+
+    fn coordinator_with_wallet() -> (api::coordinator::Coordinator, Run, AccessStructureRef) {
+        let mut run = Run::start_after_keygen_and_nonces(
+            1,
+            1,
+            &mut TestEnv::default(),
+            &mut rand::thread_rng(),
+            N_NONCE_STREAMS,
+            KeyPurpose::Bitcoin(bitcoin::Network::Regtest),
+        );
+        run.check_mutations();
+        let access_structure_ref = run
+            .coordinator
+            .iter_access_structures()
+            .next()
+            .expect("keygen finished")
+            .access_structure_ref();
+
+        let coordinator = api::coordinator::Coordinator(
+            Arc::into_inner(ffi_coordinator()).expect("nothing else holds it"),
+        );
+        *coordinator.0.inner().MUTATE_NO_PERSIST() = run.coordinator.clone();
+        (coordinator, run, access_structure_ref)
+    }
+
+    fn connect(ffi: &FfiCoordinator, id: DeviceId, firmware_digest: Sha256Digest) {
+        let mut device_list = ffi.device_list.lock().unwrap();
+        device_list.consume_manager_event(DeviceChange::Connected {
+            id,
+            firmware_digest,
+            latest_firmware_digest: None,
+        });
+        device_list.consume_manager_event(DeviceChange::NeedsName { id });
+    }
+
+    /// A digest no release has, which is how a dev build with every feature announces itself.
+    const DEV_FIRMWARE: Sha256Digest = Sha256Digest([9; 32]);
+
+    fn health_check_state(
+        handle: &api::health_check::HealthCheckHandle,
+    ) -> Option<HealthCheckState> {
+        handle.sub_state().0.blocking_read().latest()
+    }
+
+    /// Does what the worker does with the UI stack on each poll. Returns what it would have sent
+    /// to the devices, and whether it would then have told them to cancel.
+    fn poll_ui_stack(ffi: &FfiCoordinator) -> (Vec<CoordinatorSendMessage>, bool) {
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        let sent = ui_stack.poll();
+        (sent, ui_stack.clean_finished())
+    }
+
+    fn has_health_check_protocol(ffi: &FfiCoordinator) -> bool {
+        ffi.ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<HealthCheckProtocol>()
+            .is_some()
+    }
+
+    #[test]
+    fn cancelling_or_dropping_a_health_check_handle_ends_the_check_and_unlocks_its_stream() {
+        let (coordinator, run, access_structure_ref) = coordinator_with_wallet();
+        let ffi = &coordinator.0;
+        let device_id = run.device_vec()[0];
+        connect(ffi, device_id, DEV_FIRMWARE);
+        let start = || {
+            let handle = coordinator
+                .start_health_check(device_id, access_structure_ref, TEST_ENCRYPTION_KEY)
+                .unwrap();
+            assert_eq!(ffi.inner().locked_nonce_streams().len(), 1);
+            assert!(has_health_check_protocol(ffi));
+            assert_eq!(
+                health_check_state(&handle),
+                Some(HealthCheckState::WaitingForDevice)
+            );
+            handle
+        };
+        let assert_ended = || {
+            assert!(ffi.inner().locked_nonce_streams().is_empty());
+            let (_, cancel_devices) = poll_ui_stack(ffi);
+            assert!(cancel_devices, "the device is told to cancel");
+            assert!(!has_health_check_protocol(ffi));
+        };
+
+        let mut cancelled = start();
+        cancelled.cancel();
+        assert_ended();
+        assert_eq!(
+            health_check_state(&cancelled),
+            Some(HealthCheckState::Cancelled)
+        );
+
+        drop(start());
+        assert_ended();
+    }
+
+    #[test]
+    fn dropping_the_handle_of_an_answered_check_leaves_a_newer_one_running() {
+        use frostsnap_core::device::DeviceToUserMessage;
+        use frostsnap_core::message::DeviceSend;
+        let (coordinator, mut run, access_structure_ref) = coordinator_with_wallet();
+        let ffi = &coordinator.0;
+        let device_id = run.device_vec()[0];
+        connect(ffi, device_id, DEV_FIRMWARE);
+        let start = || {
+            coordinator
+                .start_health_check(device_id, access_structure_ref, TEST_ENCRYPTION_KEY)
+                .unwrap()
+        };
+
+        let answered = start();
+        let (sent, _) = poll_ui_stack(ffi);
+        let [CoordinatorSendMessage {
+            message_body: CoordinatorSendBody::Core(request),
+            ..
+        }] = &sent[..]
+        else {
+            panic!("a health check sends the device one core message");
+        };
+        let prompt = run
+            .device(device_id)
+            .recv_coordinator_message(request.clone(), &mut rand::thread_rng())
+            .unwrap();
+        let [DeviceSend::ToUser(prompt)] = &prompt[..] else {
+            panic!("the device asks its user first");
+        };
+        let DeviceToUserMessage::HealthCheckRequest { phase, .. } = *prompt.clone() else {
+            panic!("the device asks about a health check");
+        };
+        let reply = run
+            .device(device_id)
+            .health_check_ack(*phase, &mut TestDeviceKeyGen)
+            .unwrap();
+        let [DeviceSend::ToCoordinator(reply)] = &reply[..] else {
+            panic!("the device answers the coordinator");
+        };
+        let outcome = ffi
+            .inner()
+            .MUTATE_NO_PERSIST()
+            .recv_device_message(device_id, *reply.clone())
+            .unwrap();
+        for send in outcome {
+            if let CoordinatorSend::ToUser(message) = send {
+                ffi.ui_stack
+                    .lock()
+                    .unwrap()
+                    .process_to_user_message(message);
+            }
+        }
+        assert_eq!(
+            health_check_state(&answered),
+            Some(HealthCheckState::Healthy)
+        );
+        poll_ui_stack(ffi);
+
+        let newer = start();
+        let locked = ffi.inner().locked_nonce_streams();
+        drop(answered);
+
+        assert_eq!(ffi.inner().locked_nonce_streams(), locked);
+        let (sent, cancel_devices) = poll_ui_stack(ffi);
+        assert_eq!(sent.len(), 1, "the newer check still asks the device");
+        assert!(!cancel_devices, "a cancel would clear it off the device");
+        assert_eq!(
+            health_check_state(&newer),
+            Some(HealthCheckState::WaitingForDevice)
+        );
+    }
+
+    #[test]
+    fn a_health_check_that_cannot_start_is_an_error() {
+        use frostsnap_coordinator::frostsnap_comms::firmware_version::EARLIEST_ACCEPTABLE;
+        let (coordinator, run, access_structure_ref) = coordinator_with_wallet();
+        let ffi = &coordinator.0;
+        let device_id = run.device_vec()[0];
+        let start = |encryption_key| {
+            coordinator.start_health_check(device_id, access_structure_ref, encryption_key)
+        };
+
+        assert!(start(TEST_ENCRYPTION_KEY).is_err(), "not connected");
+
+        let (without_health_checks, _) = EARLIEST_ACCEPTABLE
+            .versions_before()
+            .next()
+            .expect("a release older than the earliest acceptable one");
+        connect(ffi, device_id, *without_health_checks);
+        assert!(start(TEST_ENCRYPTION_KEY).is_err(), "firmware too old");
+
+        connect(ffi, device_id, DEV_FIRMWARE);
+        assert!(start(SymmetricKey([8; 32])).is_err(), "wrong key");
+
+        assert!(ffi.inner().locked_nonce_streams().is_empty());
+        assert!(!has_health_check_protocol(ffi));
+        start(TEST_ENCRYPTION_KEY).unwrap();
     }
 }

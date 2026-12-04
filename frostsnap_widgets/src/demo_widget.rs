@@ -691,6 +691,13 @@ macro_rules! demo_widget {
 
                 $run_macro!(widget);
             }
+            "health_check" => {
+                use $crate::HealthCheckConfirm;
+
+                let widget = HealthCheckConfirm::new("Savings".to_string(), 2);
+
+                $run_macro!(widget);
+            }
             "sign_test_message" => {
                 use $crate::SignMessageConfirm;
 

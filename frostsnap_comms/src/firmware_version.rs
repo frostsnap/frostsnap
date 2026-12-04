@@ -56,11 +56,13 @@ impl VersionNumber {
         const V0_0_1: VersionNumber = VersionNumber::new(0, 0, 1);
         const V0_3_0: VersionNumber = VersionNumber::new(0, 3, 0);
         const V0_4_0: VersionNumber = VersionNumber::new(0, 4, 0);
+        const V0_5_0: VersionNumber = VersionNumber::new(0, 5, 0);
 
         FirmwareFeatures {
             upgrade_digest_no_sig: *self > V0_0_1,
             check_backup: *self >= V0_3_0,
             genuine_check: *self > V0_4_0,
+            health_check: *self >= V0_5_0,
         }
     }
 }
@@ -73,6 +75,8 @@ pub struct FirmwareFeatures {
     pub check_backup: bool,
     /// Device answers `CoordinatorSendBody::GenuineCheck`
     pub genuine_check: bool,
+    /// Device can show and sign a signing health check
+    pub health_check: bool,
 }
 
 impl FirmwareFeatures {
@@ -81,6 +85,7 @@ impl FirmwareFeatures {
             upgrade_digest_no_sig: true,
             check_backup: true,
             genuine_check: true,
+            health_check: true,
         }
     }
 }

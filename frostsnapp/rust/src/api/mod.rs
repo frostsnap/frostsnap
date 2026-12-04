@@ -6,6 +6,7 @@ pub mod camera;
 pub mod coordinator;
 pub mod device_list;
 pub mod firmware;
+pub mod health_check;
 pub mod init;
 pub mod keygen;
 pub mod log;
