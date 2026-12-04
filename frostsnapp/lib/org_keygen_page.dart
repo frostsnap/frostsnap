@@ -2224,7 +2224,12 @@ class _DeviceSetupDialogState extends State<_DeviceSetupDialog> {
     if (mounted) setState(() {});
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    // Leaving an earlier nonce step cancelled it on the devices, which cleared their name
+    // previews. Without a preview, a device finishes the keygen with no name. The resend waits
+    // for that cancel, or the cancel would clear the previews again.
+    await _setup.resendNamePreviews();
+    if (!mounted || !_setup.ready) return;
     // Snapshot synchronously so a device plug/unplug during the nonce
     // step can't desync the list from the names we just validated via
     // `_setup.ready`.
@@ -2317,6 +2322,7 @@ class _DeviceSetupDialogState extends State<_DeviceSetupDialog> {
                 devices: [for (final d in preparing) d.id],
                 onComplete: _postReady,
                 onFailed: _prepFailed,
+                cancelProtocol: () => _setup.cancelling(coord.cancelProtocol()),
               ),
             )
           : MultiSliver(

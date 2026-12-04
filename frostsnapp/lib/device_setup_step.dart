@@ -137,6 +137,31 @@ class DeviceSetupController extends ChangeNotifier {
     }
   }
 
+  Future<void>? _cancelling;
+
+  /// Records a cancel on its way to the devices, such as the one a later step sends when it's
+  /// left. The cancel clears the previews on the devices, so [resendNamePreviews] waits for it.
+  /// The controller outlives the dialog that sends the cancel, so the wait does too.
+  void cancelling(Future<void> cancel) => _cancelling = cancel;
+
+  /// Sends each connected device its name preview again, after any cancel recorded by
+  /// [cancelling]. A cancel clears the previews on the devices while this controller still holds
+  /// the names.
+  Future<void> resendNamePreviews() async {
+    final cancel = _cancelling;
+    if (cancel != null) {
+      try {
+        await cancel;
+      } catch (e) {
+        debugPrint('A cancel before resending name previews failed: $e');
+      }
+    }
+    for (final device in _devices) {
+      final name = _names[device.id];
+      if (name != null) await _protocol.updateNamePreview(device.id, name);
+    }
+  }
+
   /// The devices confirmed for the wallet by the last [confirm].
   Set<DeviceId> get participants => _participants;
 
