@@ -2,6 +2,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
+import 'package:frostsnap/beside_or_below.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -36,6 +37,39 @@ RoundedRectangleBorder cardShape(BuildContext context) =>
 /// review are the same surface visually, so they share this rather than each inventing a style.
 Widget summaryRowLabel(BuildContext context, String text) =>
     Text(text, style: Theme.of(context).textTheme.labelLarge);
+
+/// A summary row's label and amount, side by side with the amount at the end. When the amount
+/// doesn't fit beside the label with at least [spacing] between them, as at large text sizes on
+/// a phone, it goes on its own line under the label. An amount wider than the whole row shrinks
+/// to fit rather than fade its last digits.
+///
+/// The default [spacing] is a ListTile's gap between its leading widget and its title, where
+/// these rows kept their label and amount before.
+Widget labelAndAmount({
+  required Widget label,
+  required Widget amount,
+  double spacing = 16.0,
+}) => BesideOrBelow(
+  start: label,
+  end: FittedBox(fit: BoxFit.scaleDown, child: amount),
+  spacing: spacing,
+);
+
+/// A summary row's label with an optional chip after it. When the chip doesn't fit beside the
+/// label, as at large text sizes, it moves under the label whole. Its narrowest width is its
+/// whole text, so a row puts its amount below sooner than break the chip onto two lines.
+Widget summaryRowLabelWithChip(
+  BuildContext context,
+  String label, {
+  String? chip,
+}) => Wrap(
+  spacing: 4.0,
+  crossAxisAlignment: WrapCrossAlignment.center,
+  children: [
+    summaryRowLabel(context, label),
+    if (chip != null) IntrinsicWidth(child: summaryRowChip(context, chip)),
+  ],
+);
 
 /// A small chip annotating a summary row: 'Max' on an amount, the feerate on a fee.
 Widget summaryRowChip(BuildContext context, String data) {
