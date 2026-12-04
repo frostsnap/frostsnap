@@ -591,6 +591,9 @@ class _TxHistoryTrayState extends State<_TxHistoryTray> {
             context: context,
             atTopNotifier: _atTopNotifier,
             showBackupBanner: false,
+            // Its Consolidate signs with this app's devices alone, which a shared wallet's
+            // member usually can't. The next send consolidates those coins anyway.
+            showStrandedCoinsBanner: false,
           ),
         ],
       ),
@@ -664,6 +667,7 @@ List<Widget> walletTxSlivers({
   required ValueNotifier<bool> atTopNotifier,
   double scrolledUnderElevation = 1.0,
   bool showBackupBanner = true,
+  bool showStrandedCoinsBanner = true,
 }) {
   final walletCtx = WalletContext.of(context)!;
   final fsCtx = FrostsnapContext.of(context)!;
@@ -679,7 +683,8 @@ List<Widget> walletTxSlivers({
         showBackupBanner: showBackupBanner,
       ),
     ),
-    const SliverToBoxAdapter(child: StrandedCoinsBanner()),
+    if (showStrandedCoinsBanner)
+      const SliverToBoxAdapter(child: StrandedCoinsBanner()),
     StreamBuilder(
       stream: MergeStream<void>([
         walletCtx.signingSessionSignals,
