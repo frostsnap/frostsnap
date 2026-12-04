@@ -18,7 +18,7 @@ use super::wallet::{ConfirmationTime, CoordSuperWallet, KeychainId, PsbtValidati
 use crate::persist::{Persist, SqlTxid};
 use anyhow::{anyhow, Result};
 use bdk_chain::{
-    bitcoin::{self, OutPoint, Psbt},
+    bitcoin::{self, OutPoint, Psbt, Txid},
     rusqlite_impl::migrate_schema,
     CanonicalizationParams, ChainPosition, ConfirmationBlockTime, FullTxOut,
 };
@@ -28,8 +28,16 @@ use frostsnap_core::{
     MasterAppkey,
 };
 use rusqlite::params;
-use std::{cmp::Reverse, collections::BTreeSet, fmt};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
 use tracing::{event, Level};
+
+/// The largest coin flagged as a possible dust attack, in sats: Sparrow's fixed cutoff. It is a
+/// heuristic, not a fee calculation.
+pub const DUST_ATTACK_MAX_SATS: u64 = 1_000;
 
 /// One unspent coin of a key, described for the coin list.
 #[derive(Clone, Debug)]
@@ -41,6 +49,10 @@ pub struct Coin {
     /// `None` while the coin's transaction is unconfirmed.
     pub confirmation: Option<ConfirmationTime>,
     pub frozen: bool,
+    /// At most [`DUST_ATTACK_MAX_SATS`], on an address that has received more than once, and
+    /// paid by a transaction with an input from outside this wallet. Someone sends such a coin
+    /// hoping the wallet spends it alongside others, which links them on-chain.
+    pub possible_dust_attack: bool,
 }
 
 /// A frozen coin a transaction would spend, as a refusal names it to the user.
@@ -176,10 +188,25 @@ impl CoordSuperWallet {
     /// Every unspent coin of the key, for the coin list: unconfirmed first, then newest
     /// confirmation first, ties broken by outpoint so the order does not shuffle between rebuilds.
     pub fn list_coins(&mut self, master_appkey: MasterAppkey) -> Vec<Coin> {
-        let mut coins = self
-            .unspent(master_appkey)
+        let unspent = self.unspent(master_appkey);
+        // Counting receipts walks the key's whole history, which only a small coin needs.
+        let any_small = unspent
+            .iter()
+            .any(|(_, utxo)| utxo.txout.value.to_sat() <= DUST_ATTACK_MAX_SATS);
+        let receipts = if any_small {
+            self.receipts_per_address(master_appkey)
+        } else {
+            HashMap::new()
+        };
+        let mut coins = unspent
             .into_iter()
             .map(|(keychain_index, utxo)| Coin {
+                possible_dust_attack: self.is_possible_dust_attack(
+                    master_appkey,
+                    utxo.txout.value.to_sat(),
+                    utxo.outpoint.txid,
+                    receipts.get(&keychain_index).copied().unwrap_or(0),
+                ),
                 outpoint: utxo.outpoint,
                 value: utxo.txout.value.to_sat(),
                 path: bip32_path(keychain_index),
@@ -240,6 +267,65 @@ impl CoordSuperWallet {
 
     pub(super) fn is_frozen(&self, outpoint: &OutPoint) -> bool {
         self.frozen.contains(outpoint)
+    }
+
+    /// Sparrow's rule for a possible dust attack: a coin of at most [`DUST_ATTACK_MAX_SATS`], on
+    /// an address that has received more than once (`receipts`, spent coins included), paid by a
+    /// transaction with an input from outside this wallet. An attacker picks an address that is
+    /// already public, whether or not its first coin has moved. Like Sparrow, the rule doesn't
+    /// look at the order of receipts, so once an address is reused every small coin on it is
+    /// flagged. The last clause keeps the wallet's own small payments to itself from raising the
+    /// flag.
+    fn is_possible_dust_attack(
+        &self,
+        master_appkey: MasterAppkey,
+        value: u64,
+        txid: Txid,
+        receipts: usize,
+    ) -> bool {
+        value <= DUST_ATTACK_MAX_SATS
+            && receipts > 1
+            && !self.paid_by_this_wallet(master_appkey, txid)
+    }
+
+    /// How many outputs each of the key's addresses has received, spent ones included, counting
+    /// only transactions the wallet holds as canonical, so a replaced payment counts once.
+    fn receipts_per_address(
+        &self,
+        master_appkey: MasterAppkey,
+    ) -> HashMap<(KeychainId, u32), usize> {
+        let outpoints = self
+            .tx_graph
+            .index
+            .keychain_outpoints_in_range(Self::key_index_range(master_appkey));
+        let mut receipts = HashMap::new();
+        for (keychain_index, _) in self.tx_graph.graph().filter_chain_txouts(
+            self.chain.as_ref(),
+            self.chain.tip().block_id(),
+            CanonicalizationParams::default(),
+            outpoints,
+        ) {
+            *receipts.entry(keychain_index).or_default() += 1;
+        }
+        receipts
+    }
+
+    /// Whether every input of `txid` spends a coin of `master_appkey`. Nobody else chose such a
+    /// payment, so it cannot be bait.
+    ///
+    /// Only this key counts, not every key in the app: the index holds a key's coins only once
+    /// something has read that key since launch, so an app-wide check would flag a payment from
+    /// another wallet or not depending on which wallets were opened first.
+    fn paid_by_this_wallet(&self, master_appkey: MasterAppkey, txid: Txid) -> bool {
+        let Some(tx) = self.tx_graph.graph().get_tx(txid) else {
+            return false;
+        };
+        tx.input.iter().all(|input| {
+            self.tx_graph
+                .index
+                .txout(input.previous_output)
+                .is_some_and(|(((key, _), _), _)| key == master_appkey)
+        })
     }
 
     /// Read a PSBT `master_appkey` is asked to sign, refusing one that spends a frozen coin.
