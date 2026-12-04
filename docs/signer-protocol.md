@@ -115,7 +115,8 @@ upgrade starts, while the user confirms, and again right before it sends the ima
 **Known limitation.** A signer chained on in the last moments before the image is sent may not
 have been read yet, and so isn't seen. The worst case is that the Frostsnap device in front of it
 stalls its upgrade until it is replugged. Any downstream device that misbehaves can already
-cause that stall. v1 third-party signers attach directly by USB, so they don't sit in a chain.
+cause that stall. A v1 third-party signer that speaks only USB attaches directly, so it never sits
+in a chain.
 
 ## 2. Messages
 
@@ -132,7 +133,8 @@ A `Message` frame from a signer is a `frostsnap_comms::DeviceSendMessage<WireDev
 
 The app believes `from` only on the port where that id announced. It drops every message except
 `AnnounceSigner`, `Announce` and `Debug` from an id that hasn't announced on the port where the
-message arrived.
+message arrived. Nothing on the link authenticates `from`, so devices that share a port can send
+under each other's ids.
 
 ### App to signer
 
@@ -341,8 +343,10 @@ reaches the signer unchanged. A signer MUST ignore any of these it receives, eve
 device.
 
 A v1 signer MUST NOT send their replies: `GenuineCheck`, `Misc(AckUpgradeMode)`,
-`_LegacyAckUpgradeMode` and `_LegacySignedChallenge`. It has no downstream port, so it doesn't
-send `DisconnectDownstream` either.
+`_LegacyAckUpgradeMode` and `_LegacySignedChallenge`. It has no downstream port, so it MUST NOT
+send `DisconnectDownstream` either. The app ignores `DisconnectDownstream` from a third-party
+signer's id. It acts on the message only from a Frostsnap device's id, and then drops the devices
+behind that device.
 
 ## 5. Catalog
 

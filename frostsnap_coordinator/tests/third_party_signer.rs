@@ -711,6 +711,43 @@ fn only_a_frostsnap_device_can_clear_its_port_record() {
     assert_eq!(manager.usb_sender().chained_signers(), ["Acme S1"]);
 }
 
+/// A v1 signer has no downstream port, so no device on its port is chained behind the signer. Its
+/// report that its downstream is gone is ignored, and the devices after it on the port stay
+/// connected. A report from the Frostsnap device still drops every chained signer.
+#[test]
+fn a_signer_cant_drop_the_devices_after_it() {
+    let ports = FakePorts::default();
+    let (device, first, second) = (new_id(), new_id(), new_id());
+    ports.plug(
+        frostsnap_port("chain"),
+        vec![
+            frostsnap(device),
+            signer(first, acme(SIGNER_PROTOCOL_V1)),
+            signer(second, acme(SIGNER_PROTOCOL_V1)),
+        ],
+    );
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+    assert!(registered(
+        &name_it(&ports, &mut manager, "chain", second, "Bob"),
+        second
+    ));
+
+    ports.say("chain", first, DeviceSendBody::DisconnectDownstream);
+    let changes = poll(&mut manager);
+    assert!(!disconnected(&changes, second), "{changes:?}");
+    assert!(manager.identity_for_device(second).is_some());
+    assert!(manager.registered_devices().contains(&second));
+
+    ports.say("chain", device, DeviceSendBody::DisconnectDownstream);
+    let changes = poll(&mut manager);
+    for gone in [first, second] {
+        assert!(disconnected(&changes, gone), "{changes:?}");
+        assert_eq!(manager.identity_for_device(gone), None);
+    }
+    assert!(manager.identity_for_device(device).is_some());
+}
+
 /// The check at the start isn't enough: a signer can be chained on while the user confirms.
 #[test]
 fn upgrade_aborts_when_a_signer_is_chained_during_it() {

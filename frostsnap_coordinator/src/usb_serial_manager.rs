@@ -605,7 +605,8 @@ impl UsbSerialManager {
                             }
                             DeviceSendBody::DisconnectDownstream => {
                                 // This relies on v1: a third-party signer has no downstream
-                                // port, so every signer on this port was behind the Frostsnap
+                                // port, so nothing on this port is behind one, and its report
+                                // is ignored. Every signer on the port was behind the Frostsnap
                                 // device that reports its downstream gone, and the whole record
                                 // goes. A version that gives signers a downstream port must
                                 // revisit this. It is how unplugging a chained signer, as a
@@ -614,9 +615,16 @@ impl UsbSerialManager {
                                     self.device_ports.get(&message.from).is_some_and(
                                         |device_port| !device_port.identity.is_third_party(),
                                     );
-                                if from_frostsnap {
-                                    self.ports_with_signers.remove(port_name);
+                                if !from_frostsnap {
+                                    event!(
+                                        Level::WARN,
+                                        from = message.from.to_string(),
+                                        port = port_name,
+                                        "ignoring DisconnectDownstream from a third-party signer"
+                                    );
+                                    return;
                                 }
+                                self.ports_with_signers.remove(port_name);
                                 if let Some(device_list) =
                                     self.reverse_device_ports.get_mut(port_name)
                                 {
