@@ -585,7 +585,7 @@ Future<bool> showBroadcastConfirmDialog(
               } catch (e) {
                 if (dialogContext.mounted) {
                   Navigator.pop(dialogContext, false);
-                  showErrorSnackbar(dialogContext, "Broadcast error: $e");
+                  showErrorSnackbar(dialogContext, broadcastFailureMessage(e));
                 }
               }
             },

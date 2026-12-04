@@ -52,7 +52,11 @@ class _NativeCameraWidgetState<T> extends State<NativeCameraWidget<T>> {
       _startCamera(_selectedDevice!);
     } catch (e) {
       if (mounted) {
-        setState(() => _error = "Failed to list cameras: $e");
+        setState(
+          () => _error =
+              'The app couldn\'t find a camera. Check that a camera is '
+              'connected and that Frostsnap has camera access. $e',
+        );
       }
     }
   }
@@ -77,7 +81,11 @@ class _NativeCameraWidgetState<T> extends State<NativeCameraWidget<T>> {
       });
     } catch (e) {
       if (mounted) {
-        setState(() => _error = "Failed to start camera: $e");
+        setState(
+          () => _error =
+              'The camera didn\'t start. Close other apps that use the camera, '
+              'check that Frostsnap has camera access, and try again. $e',
+        );
       }
     }
   }
@@ -112,7 +120,10 @@ class _NativeCameraWidgetState<T> extends State<NativeCameraWidget<T>> {
       }
     } catch (e) {
       if (mounted && !_finishedScanning) {
-        showErrorSnackbar(context, "Error scanning frame: $e");
+        showErrorSnackbar(
+          context,
+          'The camera image can\'t be read. Close and reopen the scanner. $e',
+        );
       }
     }
   }

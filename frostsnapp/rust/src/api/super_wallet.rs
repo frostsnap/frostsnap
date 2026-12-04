@@ -16,6 +16,7 @@ pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
 pub use frostsnap_coordinator::verify_address::VerifyAddressProtocolState;
 
+use frostsnap_coordinator::bitcoin::chain_sync::BroadcastUnanswered;
 use frostsnap_core::{DeviceId, KeyId, MasterAppkey};
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
@@ -33,6 +34,25 @@ pub struct TxState {
     pub txs: Vec<Transaction>,
     pub balance: i64,
     pub untrusted_pending_balance: i64,
+}
+
+/// Why a broadcast failed, as far as the app can tell.
+#[derive(Debug)]
+pub enum BroadcastError {
+    /// The transaction may have reached the server, but no answer came back: the server didn't
+    /// answer in time, or the connection was lost after sending. It may still relay it.
+    Unanswered { message: String },
+    /// Nothing reached a server, or the server refused the transaction.
+    Failed { message: String },
+}
+
+fn broadcast_error(err: anyhow::Error) -> BroadcastError {
+    let message = format!("{err:#}");
+    if err.downcast_ref::<BroadcastUnanswered>().is_some() {
+        BroadcastError::Unanswered { message }
+    } else {
+        BroadcastError::Failed { message }
+    }
 }
 
 #[frb(external)]
@@ -171,17 +191,17 @@ impl SuperWallet {
             .mark_address_shared(master_appkey, derivation_index)
     }
 
-    pub fn rebroadcast(&self, txid: String) -> Result<()> {
+    pub fn rebroadcast(&self, txid: String) -> Result<(), BroadcastError> {
         let txid = Txid::from_str(&txid).expect("Txid must be valid");
         let wallet = self.inner.lock().unwrap();
-        let tx = wallet
-            .get_tx(txid)
-            .ok_or(anyhow::anyhow!("Transaction {txid} does not exist"))?;
+        let tx = wallet.get_tx(txid).ok_or_else(|| BroadcastError::Failed {
+            message: format!("Transaction {txid} does not exist"),
+        })?;
         drop(wallet);
 
         self.chain_sync
             .broadcast(tx.as_ref().clone())
-            .context("Rebroadcasting failed")?;
+            .map_err(broadcast_error)?;
         Ok(())
     }
 
@@ -245,7 +265,11 @@ impl SuperWallet {
         Some(state)
     }
 
-    pub fn broadcast_tx(&self, master_appkey: MasterAppkey, tx: RTransaction) -> Result<()> {
+    pub fn broadcast_tx(
+        &self,
+        master_appkey: MasterAppkey,
+        tx: RTransaction,
+    ) -> Result<(), BroadcastError> {
         match self.chain_sync.broadcast(tx.clone()) {
             Ok(_) => {
                 event!(
@@ -272,10 +296,10 @@ impl SuperWallet {
                     Level::ERROR,
                     tx = tx.compute_txid().to_string(),
                     hex = hex_tx,
-                    error = e.to_string(),
+                    error = format!("{e:#}"),
                     "unable to broadcast"
                 );
-                Err(e)
+                Err(broadcast_error(e))
             }
         }
     }
@@ -336,5 +360,40 @@ impl super::coordinator::Coordinator {
         self.0
             .verify_address(key_id, address_index, SinkWrap(sink))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn a_broadcast_the_server_did_not_answer_stays_unanswered_under_context() {
+        let err = anyhow::anyhow!("failed to get response from server")
+            .context(BroadcastUnanswered {
+                url: "tcp://x".into(),
+            })
+            .context("broadcasting");
+
+        match broadcast_error(err) {
+            BroadcastError::Unanswered { message } => assert_eq!(
+                message,
+                "broadcasting: tcp://x did not answer the broadcast: \
+                 failed to get response from server"
+            ),
+            other => panic!("expected Unanswered, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn any_other_broadcast_error_is_a_failure_with_its_whole_chain() {
+        let err = anyhow::anyhow!("min relay fee not met").context("tcp://x refused it");
+
+        match broadcast_error(err) {
+            BroadcastError::Failed { message } => {
+                assert_eq!(message, "tcp://x refused it: min relay fee not met")
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

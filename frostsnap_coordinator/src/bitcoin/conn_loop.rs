@@ -458,9 +458,26 @@ pub(crate) mod tests {
         (format!("tcp://{addr}"), accepted)
     }
 
+    /// What a fake server does with a broadcast it receives.
+    #[derive(Clone, Copy)]
+    pub(crate) enum OnBroadcast {
+        Accept,
+        /// Close the connection without answering.
+        HangUp,
+        /// Answer with a JSON-RPC error giving this reason.
+        Refuse(&'static str),
+    }
+
     /// A fake signet electrum server that passes the connectivity check, holds the session open,
     /// and accepts every broadcast. Returns its url and the broadcast requests it has received.
     pub(crate) async fn spawn_broadcast_recording_signet_server(
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        spawn_broadcast_handling_signet_server(OnBroadcast::Accept).await
+    }
+
+    /// As [`spawn_broadcast_recording_signet_server`], but does `on_broadcast` with each one.
+    pub(crate) async fn spawn_broadcast_handling_signet_server(
+        on_broadcast: OnBroadcast,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -472,15 +489,25 @@ pub(crate) mod tests {
                     let broadcasts = broadcasts.clone();
                     tokio::spawn(async move {
                         while let Some((req, id)) = read_request(&mut sock).await {
-                            let result = if req.contains("blockchain.block.header") {
-                                format!("\"{}\"", signet_genesis_header_hex())
+                            let answered = if req.contains("blockchain.block.header") {
+                                let header = format!("\"{}\"", signet_genesis_header_hex());
+                                reply(&mut sock, &id, &header).await
                             } else if req.contains("blockchain.transaction.broadcast") {
                                 broadcasts.lock().unwrap().push(req);
-                                format!("\"{}\"", "00".repeat(32))
+                                match on_broadcast {
+                                    OnBroadcast::Accept => {
+                                        let txid = format!("\"{}\"", "00".repeat(32));
+                                        reply(&mut sock, &id, &txid).await
+                                    }
+                                    OnBroadcast::HangUp => return,
+                                    OnBroadcast::Refuse(reason) => {
+                                        reply_error(&mut sock, &id, reason).await
+                                    }
+                                }
                             } else {
                                 continue;
                             };
-                            if !reply(&mut sock, &id, &result).await {
+                            if !answered {
                                 return;
                             }
                         }
@@ -532,8 +559,24 @@ pub(crate) mod tests {
     }
 
     async fn reply(sock: &mut tokio::net::TcpStream, id: &str, result: &str) -> bool {
-        let resp = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n");
-        sock.write_all(resp.as_bytes()).await.is_ok() && sock.flush().await.is_ok()
+        respond(
+            sock,
+            &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}\n"),
+        )
+        .await
+    }
+
+    async fn reply_error(sock: &mut tokio::net::TcpStream, id: &str, reason: &str) -> bool {
+        let error = format!("{{\"code\":1,\"message\":\"{reason}\"}}");
+        respond(
+            sock,
+            &format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}\n"),
+        )
+        .await
+    }
+
+    async fn respond(sock: &mut tokio::net::TcpStream, line: &str) -> bool {
+        sock.write_all(line.as_bytes()).await.is_ok() && sock.flush().await.is_ok()
     }
 
     pub(crate) async fn spawn_fake_signet_server() -> String {

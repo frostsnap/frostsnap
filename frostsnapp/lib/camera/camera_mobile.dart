@@ -43,7 +43,10 @@ class _MobileQrScannerState<T> extends State<MobileQrScanner<T>> {
       }
     } catch (e) {
       if (mounted) {
-        showErrorSnackbar(context, "Error scanning QR: $e");
+        showErrorSnackbar(
+          context,
+          'This QR code can\'t be read. Scan it again. $e',
+        );
       }
     }
   }
@@ -214,7 +217,10 @@ class _MobileCameraWidgetState<T> extends State<MobileCameraWidget<T>> {
       }
     } catch (e) {
       if (mounted && !_finishedScanning) {
-        showErrorSnackbar(context, "Error scanning frame: $e");
+        showErrorSnackbar(
+          context,
+          'The camera image can\'t be read. Close and reopen the scanner. $e',
+        );
       }
     }
   }

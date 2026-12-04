@@ -926,7 +926,8 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
                       if (context.mounted) {
                         showErrorSnackbar(
                           context,
-                          'Failed to finalize keygen: $e',
+                          'The wallet may not be saved. Check the wallet list '
+                          'before you try again. ${displayExceptionMessage(e)}',
                         );
                       }
                     }
