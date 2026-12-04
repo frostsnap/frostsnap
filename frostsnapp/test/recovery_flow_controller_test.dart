@@ -185,6 +185,10 @@ class FakeProtocol extends RecoveryProtocol {
   }
 
   @override
+  void leavePhysicalBackup(DeviceId device) =>
+      sent.add('leave backup #${device.field0[0]}');
+
+  @override
   Future<RestorationId> startRestoringWallet({
     required String name,
     required int? threshold,
@@ -814,6 +818,127 @@ void main() {
       expect(ctrl.outcome, isA<RecoveryFlowDismissed>());
       expect(h.protocol.backupEvents!.hasListener, isFalse);
       ctrl.dispose();
+    });
+  });
+
+  // An entry left on the coordinator's stack keeps the device on its entry
+  // screen, and a later unplug aborts it and cancels every device.
+  group('leaving the backup entry', () {
+    Harness entering() {
+      final h = Harness(
+        context: namedNewRestoration,
+        initialStage: const RecoveryFlowStage.enterDeviceName(),
+      );
+      h.controller.submitDeviceName('frosty');
+      expect(h.controller.stage, isA<EnterBackupStage>());
+      return h;
+    }
+
+    test('going back before the save ends the entry', () {
+      final h = entering();
+      h.controller.back();
+      expect(h.protocol.sent, ['enter backup #1 as frosty', 'leave backup #1']);
+      h.controller.dispose();
+    });
+
+    test('closing before the save ends the entry', () {
+      final h = entering();
+      h.controller.dismiss();
+      expect(h.protocol.sent.last, 'leave backup #1');
+      h.controller.dispose();
+    });
+
+    test('closing while the backup is checked ends the entry', () async {
+      final h = entering();
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await pumpEventQueue();
+      final saving = h.controller.completeBackupEntry();
+      await pumpEventQueue();
+      h.controller.dismiss();
+      h.protocol.check!.complete(null);
+      await saving;
+
+      expect(h.protocol.saves, isEmpty);
+      expect(h.protocol.sent.last, 'leave backup #1');
+      h.controller.dispose();
+    });
+
+    test('a save that went out leaves the entry to the device', () async {
+      final h = entering();
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await pumpEventQueue();
+      final saving = h.controller.completeBackupEntry();
+      await pumpEventQueue();
+      h.protocol.check!.complete(null);
+      await pumpEventQueue();
+      expect(h.protocol.saves, hasLength(1));
+      h.controller.dismiss();
+      h.protocol.save!.complete(true);
+      await saving;
+
+      expect(h.protocol.sent, ['enter backup #1 as frosty']);
+      h.controller.dispose();
+    });
+
+    test('a save refused before it went out ends the entry', () async {
+      final h = entering();
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await pumpEventQueue();
+      final saving = h.controller.completeBackupEntry();
+      await pumpEventQueue();
+      h.protocol.check!.complete(null);
+      await pumpEventQueue();
+      h.protocol.save!.completeError(AnyhowException('entry ended'));
+      await saving;
+
+      expect(h.controller.stage, isA<ErrorStage>());
+      expect(h.protocol.sent.last, 'leave backup #1');
+      h.controller.dispose();
+    });
+
+    test('a saved backup leaves the entry to the device', () async {
+      final h = entering();
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await pumpEventQueue();
+      final saving = h.controller.completeBackupEntry();
+      await pumpEventQueue();
+      h.protocol.check!.complete(null);
+      await pumpEventQueue();
+      h.protocol.save!.complete(true);
+      await saving;
+
+      expect(h.controller.stage, isA<PhysicalBackupSuccessStage>());
+      h.controller.finish();
+      expect(h.protocol.sent, ['enter backup #1 as frosty']);
+      h.controller.dispose();
+    });
+
+    // The save went out, so its Cancel would race the save on the device.
+    test('an unconfirmed save leaves the entry alone', () async {
+      final h = entering();
+      h.protocol.backupEvents!.add(
+        backupState(entered: StubPhysicalBackupPhase()),
+      );
+      await pumpEventQueue();
+      final saving = h.controller.completeBackupEntry();
+      await pumpEventQueue();
+      h.protocol.check!.complete(null);
+      await pumpEventQueue();
+      h.protocol.save!.complete(false);
+      await saving;
+
+      expect(h.controller.stage, isA<SaveUnconfirmedStage>());
+      h.controller.dismiss();
+      expect(h.protocol.sent, ['enter backup #1 as frosty']);
+      h.controller.dispose();
     });
   });
 
