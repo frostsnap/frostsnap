@@ -1196,6 +1196,36 @@ fn a_stopped_preparation_asks_nothing() {
     assert!(rig.poll().is_empty());
 }
 
+/// An app restored from an older backup is behind a device on the stream the device signed with
+/// since the backup. That stream still looks full, but the device is asked about it before it
+/// signs, in the background or by preparing, and the answer moves the app past the used nonces.
+#[test]
+fn a_restored_app_never_asks_a_device_to_sign_with_a_used_nonce() {
+    // Current firmware is asked in the background, and out-of-date firmware by preparing.
+    for (firmware_is_current, asked_by_preparing) in [(true, 0), (false, 1)] {
+        let (mut rig, device) = wallet_of_one();
+        rig.register(device, true);
+        rig.settle();
+        let backup = rig.coordinator.clone();
+        rig.sign(device);
+
+        // The app restarts from its backup.
+        rig.unplug(device);
+        rig.coordinator = backup;
+        rig.coordinator.clear_tmp_data();
+        rig.topups = NonceTopups::default();
+        assert_eq!(rig.streams(device), FULL, "the stale stream looks full");
+        rig.plug(device, firmware_is_current);
+        rig.settle();
+
+        let (state, requests) = rig.prepare_to_the_end(&[device], 1);
+        assert!(state.is_finished());
+        assert_eq!(requests, asked_by_preparing);
+        // `confirm` panics if the device can't sign the request.
+        rig.sign(device);
+    }
+}
+
 /// When unfinished signing sessions hold every stream, preparing says that, not that the device
 /// can't sign so many inputs.
 #[test]
