@@ -242,6 +242,20 @@ pub enum CoordinatorSendBody {
     GenuineCheck(genuine_check::CoordinatorMessage),
 }
 
+impl CoordinatorSendBody {
+    /// Whether only Frostsnap firmware may be sent this body: firmware upgrades and the genuine
+    /// check. The app never addresses these to a third-party signer, and never sends them on a
+    /// port where third-party signers are the only devices (docs/signer-protocol.md, section 4).
+    pub fn is_frostsnap_only(&self) -> bool {
+        matches!(
+            self,
+            CoordinatorSendBody::Upgrade(_)
+                | CoordinatorSendBody::GenuineCheck(_)
+                | CoordinatorSendBody::_LegacyChallenge(_)
+        )
+    }
+}
+
 impl From<genuine_check::CoordinatorMessage> for CoordinatorSendBody {
     fn from(message: genuine_check::CoordinatorMessage) -> Self {
         CoordinatorSendBody::GenuineCheck(message)

@@ -396,13 +396,7 @@ impl UsbSerialManager {
 
         while let Ok(mut send) = self.port_outbox.try_recv() {
             let mut ports_to_send_on = HashSet::new();
-            // Upgrades and the genuine check are for Frostsnap firmware only.
-            let frostsnap_only = matches!(
-                send.message_body,
-                CoordinatorSendBody::Upgrade(_)
-                    | CoordinatorSendBody::GenuineCheck(_)
-                    | CoordinatorSendBody::_LegacyChallenge(_)
-            );
+            let frostsnap_only = send.message_body.is_frostsnap_only();
             let reachable = |device_port: &DevicePort| {
                 !frostsnap_only || !device_port.identity.is_third_party()
             };
@@ -477,8 +471,15 @@ impl UsbSerialManager {
 
         // poll the ports to send any messages we just queued (or queued from earlier!).
         // This is a separate step since we only send messages if we have the conch.
+        let frostsnap_ports = self.frostsnap_ports();
         for port_name in self.ready.keys().cloned().collect::<Vec<_>>() {
             let port = self.ready.get_mut(&port_name).expect("must exist");
+            // Checked again as messages go out, not only as they're queued: a message for every
+            // device stays queued when the port's last Frostsnap device goes or announces again
+            // as a third-party signer.
+            if !frostsnap_ports.contains(&port_name) {
+                port.unqueue_frostsnap_only();
+            }
             match port.poll_send() {
                 Err(e) => {
                     event!(

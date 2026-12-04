@@ -60,6 +60,19 @@ impl FramedSerialPort<Downstream> {
                 Destination::Particular(ids) => !ids.remove(&id) || !ids.is_empty(),
             });
     }
+
+    /// Drops every queued message that only Frostsnap firmware may be sent. Used on a port with no
+    /// Frostsnap device left on it: a message for every device that was queued while one was there
+    /// would otherwise reach the third-party signers alone.
+    pub fn unqueue_frostsnap_only(&mut self) {
+        self.send_queue.retain(|message| {
+            !message
+                .message_body
+                .clone()
+                .decode()
+                .is_some_and(|body| body.is_frostsnap_only())
+        });
+    }
 }
 
 pub struct FramedSerialPort<D: Direction = Downstream> {

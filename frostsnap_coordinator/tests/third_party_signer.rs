@@ -9,8 +9,8 @@ use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
 };
 use frostsnap_coordinator::frostsnap_comms::{
     genuine_check, CommsMisc, CoordinatorSendBody, CoordinatorSendMessage,
-    CoordinatorUpgradeMessage, DeviceName, DeviceSendBody, GenuineChallenge, Sha256Digest,
-    WireDeviceSendBody, BINCODE_CONFIG,
+    CoordinatorUpgradeMessage, Destination, DeviceName, DeviceSendBody, GenuineChallenge,
+    Sha256Digest, WireDeviceSendBody, BINCODE_CONFIG,
 };
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
 use frostsnap_coordinator::frostsnap_core::DeviceId;
@@ -1104,4 +1104,56 @@ fn a_signer_name_too_long_is_refused_not_cut() {
         )),
         "{changes:?}"
     );
+}
+
+/// A message for every device waits in the queue like any other. If the port's only Frostsnap
+/// device announces again as a third-party signer meanwhile, what only Frostsnap firmware may be
+/// sent mustn't go out to the signer. The rest still goes.
+#[test]
+fn a_reannouncement_drops_queued_frostsnap_only_messages_for_every_device() {
+    let ports = FakePorts::default();
+    let id = new_id();
+    ports.plug(frostsnap_port("port"), vec![frostsnap(id)]);
+    let mut manager = UsbSerialManager::new(Box::new(ports.clone()));
+    poll(&mut manager);
+
+    let sender = manager.usb_sender();
+    // The message for the device goes out first and holds the rest in the queue.
+    sender.send(CoordinatorSendMessage::to(id, CoordinatorSendBody::Cancel));
+    let prepare = CoordinatorSendBody::Upgrade(CoordinatorUpgradeMessage::PrepareUpgrade2 {
+        size: 1,
+        firmware_digest: DEV_DIGEST,
+    });
+    for body in [prepare, challenge(), CoordinatorSendBody::Cancel] {
+        sender.send(CoordinatorSendMessage {
+            target_destinations: Destination::All,
+            message_body: body,
+        });
+    }
+    manager.poll_ports();
+
+    ports.say(
+        "port",
+        id,
+        DeviceSendBody::AnnounceSigner(acme(SIGNER_PROTOCOL_V1)),
+    );
+    poll(&mut manager);
+    assert_eq!(
+        manager.identity_for_device(id).map(|i| i.is_third_party()),
+        Some(true)
+    );
+
+    let received = ports.received("port");
+    assert!(
+        !received
+            .iter()
+            .flatten()
+            .any(CoordinatorSendBody::is_frostsnap_only),
+        "{received:?}"
+    );
+    let cancels = received
+        .iter()
+        .filter(|body| matches!(body, Some(CoordinatorSendBody::Cancel)))
+        .count();
+    assert_eq!(cancels, 2, "{received:?}");
 }
