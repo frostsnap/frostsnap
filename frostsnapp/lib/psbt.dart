@@ -1,9 +1,10 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:frostsnap/camera/camera.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
@@ -21,6 +22,45 @@ import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 import 'package:pretty_qr_code/pretty_qr_code.dart';
+
+/// Runs [onPaste] for the platform's paste keys (⌘V, or Ctrl+V), which Flutter's default text
+/// shortcuts turn into a [PasteTextIntent].
+///
+/// The focus scope holds focus on the page, so the keys work before anything is clicked. It also
+/// catches focus when a control lets go of it, as a text field does on a tap outside it, where a
+/// plain [Focus] would let focus fall to the route's scope, outside these actions.
+class PasteKeys extends StatelessWidget {
+  final VoidCallback onPaste;
+  final Widget child;
+
+  const PasteKeys({super.key, required this.onPaste, required this.child});
+
+  @override
+  Widget build(BuildContext context) => Actions(
+    actions: {PasteTextIntent: _PasteAction(onPaste)},
+    child: FocusScope(autofocus: true, child: child),
+  );
+}
+
+/// A text field's own paste action is overridable, so an ancestor that handles
+/// [PasteTextIntent] is asked first. Handing the intent back to the field ([callingAction]) keeps
+/// pasting into a focused field working.
+class _PasteAction extends Action<PasteTextIntent> {
+  final VoidCallback onPaste;
+
+  _PasteAction(this.onPaste);
+
+  @override
+  bool get isActionEnabled => callingAction?.isActionEnabled ?? true;
+
+  @override
+  Object? invoke(PasteTextIntent intent) {
+    final textField = callingAction;
+    if (textField != null) return textField.invoke(intent);
+    onPaste();
+    return null;
+  }
+}
 
 class LoadPsbtPage extends StatefulWidget {
   final Wallet wallet;
@@ -51,10 +91,54 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
     BuildContext context,
     Future<Uint8List?> Function() readPsbt,
   ) => _whileLoading(() async {
-    final psbtBytes = await readPsbt();
+    final Uint8List? psbtBytes;
+    try {
+      psbtBytes = await readPsbt();
+    } catch (e) {
+      // Windows refuses the clipboard while another app holds it open, and a picked file can
+      // vanish before it's read.
+      if (_routeActive(context)) {
+        showErrorSnackbar(
+          context,
+          'The app couldn\'t read the PSBT. Try again. ${displayExceptionMessage(e)}',
+        );
+      }
+      return;
+    }
     if (psbtBytes == null || !_routeActive(context)) return;
     await tryStartSigningPsbt(context, psbtBytes);
   });
+
+  /// The clipboard's text as it is. Rust reads the encoding from the first bytes, the same way
+  /// it reads a file, so nothing is trimmed or decoded here.
+  Future<Uint8List?> _readClipboard(BuildContext context) async {
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (text == null || text.trim().isEmpty) {
+      if (_routeActive(context)) {
+        showMessageSnackbar(
+          context,
+          'The clipboard is empty. Copy a PSBT first.',
+        );
+      }
+      return null;
+    }
+    return utf8.encode(text);
+  }
+
+  /// The paste keys follow the Paste button. Before enough devices are chosen they say why
+  /// nothing happens, since a key press has no greyed-out look to explain itself.
+  void _pasteFromKeyboard(BuildContext context) {
+    if (!_routeActive(context) || _loading || awaitingSigners != null) return;
+    if (selection.remaining() > 0) {
+      final threshold = selection.threshold();
+      showMessageSnackbar(
+        context,
+        'Select $threshold device${threshold > 1 ? "s" : ""} to sign with first.',
+      );
+      return;
+    }
+    _load(context, () => _readClipboard(context));
+  }
 
   Future<void> _whileLoading(Future<void> Function() load) async {
     // A button can be pressed again before the frame that disables it.
@@ -157,7 +241,12 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PasteKeys(
+    onPaste: () => _pasteFromKeyboard(context),
+    child: _page(context),
+  );
+
+  Widget _page(BuildContext context) {
     final threshold = selection.threshold();
     Widget scanPsbtButton(bool enoughSelected) => TextButton.icon(
       onPressed: !enoughSelected
@@ -186,6 +275,14 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
             }),
       label: Text("Open file"),
       icon: Icon(Icons.file_open),
+    );
+
+    Widget pastePsbtButton(bool enoughSelected) => TextButton.icon(
+      onPressed: !enoughSelected
+          ? null
+          : () => _load(context, () => _readClipboard(context)),
+      label: Text('Paste'),
+      icon: Icon(Icons.paste),
     );
 
     final awaitingSigners = this.awaitingSigners;
@@ -237,13 +334,17 @@ class LoadPsbtPageState extends State<LoadPsbtPage> {
               selection: selection,
               builder: (context) {
                 final enoughSelected = !_loading && selection.remaining() == 0;
-                return Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                // Stacks the buttons when a narrow phone has no room for three in a row.
+                return OverflowBar(
+                  alignment: MainAxisAlignment.end,
+                  overflowAlignment: OverflowBarAlignment.end,
                   spacing: 8,
+                  overflowSpacing: 8,
                   children: awaitingSigners == null
                       ? [
                           scanPsbtButton(enoughSelected),
                           loadPsbtFileButton(enoughSelected),
+                          pastePsbtButton(enoughSelected),
                         ]
                       : [
                           FilledButton(
