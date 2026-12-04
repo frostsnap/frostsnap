@@ -907,6 +907,21 @@ impl Coordinator {
         })
     }
 
+    /// How many nonces each device needs to offer on `sign_task` with this key: one per item the
+    /// task signs, such as each of our inputs in a transaction. An offer takes them all from one
+    /// stream, so a device can offer only when its best free stream holds this many.
+    #[frb(sync)]
+    pub fn nonces_needed(&self, key_id: KeyId, sign_task: &WireSignTask) -> Result<u32> {
+        let coordinator = self.0.coordinator.lock().unwrap();
+        let key = coordinator
+            .get_frost_key(key_id)
+            .ok_or_else(|| anyhow!("this app doesn't have the wallet's key"))?;
+        let checked = sign_task
+            .clone()
+            .check(key.complete_key.master_appkey, key.purpose)?;
+        Ok(checked.sign_items().len().try_into()?)
+    }
+
     pub fn cancel_remote_sign_session(&self, id: RemoteSignSessionId) -> Result<()> {
         let mut coordinator = self.0.coordinator.lock().unwrap();
         let mut db = self.0.db.lock().unwrap();

@@ -69,6 +69,33 @@ Future<T> offerWithDevices<T>({
   }
 }
 
+/// A local device of the wallet, as the offer sheet lists it.
+typedef OfferDevice = ({
+  DeviceId id,
+  String name,
+  int? shareIndex,
+  bool enabled,
+});
+
+/// Lists [devices] for the offer sheet. A device is enabled only when its best free nonce stream
+/// holds [noncesNeeded], since an offer takes every nonce it needs from one stream. A request whose
+/// need is unknown enables no device.
+List<OfferDevice> offerDevices({
+  required List<DeviceId> devices,
+  required String Function(DeviceId) nameOf,
+  required int? Function(DeviceId) shareIndexOf,
+  required int Function(DeviceId) noncesAvailable,
+  required int? noncesNeeded,
+}) => [
+  for (final d in devices)
+    (
+      id: d,
+      name: nameOf(d),
+      shareIndex: shareIndexOf(d),
+      enabled: noncesNeeded != null && noncesAvailable(d) >= noncesNeeded,
+    ),
+];
+
 /// Releases the nonces this member holds for a request they decline. A device that already
 /// produced its signature share keeps its reservation, since the share was handed out.
 Future<void> declineRemoteSigning(
@@ -3185,22 +3212,34 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
   late Set<DeviceId> _selectedDevices;
   String? _error;
 
+  /// How many nonces each device needs to offer on this request, or null when the request
+  /// doesn't fit this wallet's key.
+  late final int? _noncesNeeded = () {
+    try {
+      return coord.noncesNeeded(
+        keyId: widget.keyId,
+        signTask: widget.state.request.signTask,
+      );
+    } catch (e) {
+      debugPrint('Request does not fit this wallet: $e');
+      return null;
+    }
+  }();
+
   /// All devices in this access structure, regardless of readiness.
-  List<({DeviceId id, String name, int? shareIndex, bool enabled})>
-  get _allDevices {
+  List<OfferDevice> get _allDevices {
     final accessStructure = coord.getAccessStructure(
       asRef: widget.accessStructureRef,
     );
     if (accessStructure == null) return const [];
-    return [
-      for (final d in accessStructure.devices())
-        (
-          id: d,
-          name: coord.getDeviceName(id: d) ?? '<unknown>',
-          shareIndex: accessStructure.getDeviceShortShareIndex(deviceId: d),
-          enabled: coord.noncesAvailable(id: d) > 0,
-        ),
-    ];
+    return offerDevices(
+      devices: accessStructure.devices(),
+      nameOf: (d) => coord.getDeviceName(id: d) ?? '<unknown>',
+      shareIndexOf: (d) =>
+          accessStructure.getDeviceShortShareIndex(deviceId: d),
+      noncesAvailable: (d) => coord.noncesAvailable(id: d),
+      noncesNeeded: _noncesNeeded,
+    );
   }
 
   Set<int> get _offeredShareIndices => widget.state.offers.values
@@ -3208,8 +3247,7 @@ class _OfferSignSheetState extends State<_OfferSignSheet> {
       .toSet();
 
   /// Devices the user can still offer with: ready AND share index not yet offered.
-  List<({DeviceId id, String name, int? shareIndex, bool enabled})>
-  get _deviceItems {
+  List<OfferDevice> get _deviceItems {
     final offered = _offeredShareIndices;
     return _allDevices
         .where(

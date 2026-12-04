@@ -2,7 +2,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/nostr_chat/chat_page.dart'
-    show declineRemoteSigning, offerWithDevices;
+    show declineRemoteSigning, offerDevices, offerWithDevices;
 import 'package:frostsnap/nostr_chat/signing_card.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/nostr.dart';
@@ -670,6 +670,36 @@ void main() {
         ],
       );
       expect(released, [device(2)]);
+    });
+  });
+
+  group('offerDevices', () {
+    DeviceId device(int seed) {
+      final bytes = Uint8List(33);
+      bytes[0] = seed;
+      return DeviceId(field0: U8Array33(bytes));
+    }
+
+    List<bool> enabledFor({required int? needed}) => [
+      for (final d in offerDevices(
+        devices: [device(1), device(2), device(3)],
+        nameOf: (d) => 'device ${d.field0[0]}',
+        shareIndexOf: (d) => d.field0[0],
+        noncesAvailable: (d) => const {1: 0, 2: 5, 3: 30}[d.field0[0]]!,
+        noncesNeeded: needed,
+      ))
+        d.enabled,
+    ];
+
+    test('a device needs a nonce for each item the request signs', () {
+      expect(enabledFor(needed: 1), [false, true, true]);
+      expect(enabledFor(needed: 6), [false, false, true]);
+      expect(enabledFor(needed: 30), [false, false, true]);
+      expect(enabledFor(needed: 31), [false, false, false]);
+    });
+
+    test('a request that does not fit the wallet enables no device', () {
+      expect(enabledFor(needed: null), [false, false, false]);
     });
   });
 
