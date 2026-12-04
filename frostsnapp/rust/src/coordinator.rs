@@ -748,6 +748,28 @@ impl FfiCoordinator {
         }
     }
 
+    /// Ends a keygen that won't be finalized, as after a No at the final check, and cancels it on
+    /// its own devices. `cancel_protocol` would cancel every other protocol, and every device.
+    /// Returns false when there was nothing to cancel, as for a keygen that finalized.
+    pub fn cancel_keygen(&self, keygen_id: KeygenId) -> bool {
+        let mut coordinator = self.coordinator.lock().unwrap();
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        // A keygen that aborted, say for an unplug during the final check, is off the stack and
+        // has cancelled every device, but the coordinator still holds it.
+        let pending = coordinator.MUTATE_NO_PERSIST().cancel_keygen(keygen_id);
+        let Some(keygen) = ui_stack.find_mut(|keygen: &frostsnap_coordinator::keygen::KeyGen| {
+            keygen.keygen_id() == keygen_id && keygen.is_complete().is_none()
+        }) else {
+            return pending;
+        };
+        keygen.abandon();
+        // Queued while `ui_stack` is held, so a protocol started next sends after these.
+        for &device in keygen.devices() {
+            self.usb_sender.send_cancel(device);
+        }
+        true
+    }
+
     pub fn finalize_keygen(
         &self,
         keygen_id: KeygenId,
@@ -1919,6 +1941,94 @@ mod test {
         let mut ui_stack = ffi.ui_stack.lock().unwrap();
         assert!(!ui_stack.clean_finished());
         assert!(ui_stack.get_mut::<EnterPhysicalBackup>().is_none());
+    }
+
+    /// Each device with a name, as keygen takes them.
+    fn named(devices: &[DeviceId]) -> Vec<api::keygen::DeviceNameCommit> {
+        devices
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| api::keygen::DeviceNameCommit {
+                id,
+                name: format!("Device {i}"),
+            })
+            .collect()
+    }
+
+    /// Declining a keygen ends only that keygen. `cancel_protocol` would also end every other
+    /// protocol, here a backup entry on another device, and cancel every device.
+    #[test]
+    fn cancelling_a_keygen_leaves_other_protocols_alone() {
+        let ffi = ffi_coordinator();
+        let participants = [(); 2].map(|_| DeviceId::new(Point::random(&mut rand::thread_rng())));
+        for id in participants {
+            let mut device_list = ffi.device_list.lock().unwrap();
+            device_list.consume_manager_event(DeviceChange::Connected {
+                id,
+                firmware_digest: frostsnap_coordinator::frostsnap_comms::Sha256Digest([0; 32]),
+                latest_firmware_digest: None,
+            });
+            device_list.consume_manager_event(DeviceChange::NeedsName { id });
+        }
+        ffi.generate_new_key(named(&participants), 2, "w".into(), KeyPurpose::Test, ())
+            .unwrap();
+        let elsewhere = DeviceId([4; 33]);
+        ffi.tell_device_to_enter_physical_backup(elsewhere, "Charlie", ())
+            .unwrap();
+        let keygen_id = ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+            .expect("keygen started")
+            .keygen_id();
+
+        assert!(ffi.cancel_keygen(keygen_id));
+        assert!(!ffi.cancel_keygen(keygen_id), "nothing left to cancel");
+
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        assert!(!ui_stack.clean_finished(), "no Cancel to every device");
+        assert!(ui_stack
+            .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+            .is_none());
+        assert!(ui_stack.get_mut::<EnterPhysicalBackup>().is_some());
+    }
+
+    /// A keygen that aborted while the final check was open, here because a device was
+    /// unplugged, is gone from the stack but still pending in the coordinator. Cancelling it
+    /// clears it there and says so, so the app shows the devices their names again.
+    #[test]
+    fn cancelling_an_aborted_keygen_clears_it_from_the_coordinator() {
+        let ffi = ffi_coordinator();
+        let participants = [(); 2].map(|_| DeviceId::new(Point::random(&mut rand::thread_rng())));
+        for id in participants {
+            let mut device_list = ffi.device_list.lock().unwrap();
+            device_list.consume_manager_event(DeviceChange::Connected {
+                id,
+                firmware_digest: frostsnap_coordinator::frostsnap_comms::Sha256Digest([0; 32]),
+                latest_firmware_digest: None,
+            });
+            device_list.consume_manager_event(DeviceChange::NeedsName { id });
+        }
+        ffi.generate_new_key(named(&participants), 2, "w".into(), KeyPurpose::Test, ())
+            .unwrap();
+        let keygen_id = {
+            let mut ui_stack = ffi.ui_stack.lock().unwrap();
+            let keygen_id = ui_stack
+                .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+                .expect("keygen started")
+                .keygen_id();
+            // As the worker unplugs a participant.
+            ui_stack.disconnected(participants[0]);
+            let _ = ui_stack.clean_finished();
+            assert!(ui_stack
+                .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+                .is_none());
+            keygen_id
+        };
+
+        assert!(ffi.cancel_keygen(keygen_id));
+        assert!(!ffi.cancel_keygen(keygen_id), "nothing left to cancel");
     }
 
     #[test]

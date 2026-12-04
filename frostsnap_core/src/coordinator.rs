@@ -1573,8 +1573,9 @@ impl FrostCoordinator {
         &self.finished_signing_sessions
     }
 
-    pub fn cancel_keygen(&mut self, keygen_id: KeygenId) {
-        let _ = self.pending_keygens.remove(&keygen_id);
+    /// Returns whether the keygen was still pending. A finalized keygen isn't.
+    pub fn cancel_keygen(&mut self, keygen_id: KeygenId) -> bool {
+        self.pending_keygens.remove(&keygen_id).is_some()
     }
 
     pub fn clear_tmp_data(&mut self) {
