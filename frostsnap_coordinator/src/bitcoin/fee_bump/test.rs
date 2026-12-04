@@ -3,8 +3,8 @@
 //!
 //! Every transaction here is sized as signed (one 64-byte signature per taproot input), so the
 //! sizes and fees asserted are the ones a node would see. The shapes that recur, by signed vsize:
-//! 1 input to change plus a P2WPKH payment is 142 vB, 1 input to the payment alone is 99 vB, and
-//! 2 inputs to change plus the payment is 200 vB.
+//! 1 input to change plus a P2WPKH payment is 142 vB, 1 input to the payment alone is 99 vB,
+//! 2 inputs to change plus the payment is 200 vB, and 1 input to change alone is 111 vB.
 
 use super::*;
 use crate::bitcoin::{chain_sync::ConnectionHandler, send::test::chain_client};
@@ -208,6 +208,10 @@ impl Fixture {
 
     pub(super) fn increase_fee(&mut self, txid: Txid, feerate: f64) -> Result<FeeBumpPlan> {
         self.wallet.plan_increase_fee(self.key, txid, feerate, None)
+    }
+
+    pub(super) fn cancel(&mut self, txid: Txid, feerate: f64) -> Result<FeeBumpPlan> {
+        self.wallet.plan_cancel(self.key, txid, feerate, None)
     }
 
     pub(super) fn commit(&mut self, plan: &FeeBumpPlan) -> Result<TransactionTemplate> {
@@ -729,6 +733,126 @@ fn a_version_three_replacement_stays_within_its_size_limit() {
             ..
         }
     ));
+}
+
+#[test]
+fn cancel_pays_everything_back_to_a_fresh_change_address() {
+    let mut f = Fixture::new();
+    let (txid, original) = pending_send(&mut f);
+    assert_eq!(f.options(txid).cancel, Ok(()));
+
+    let plan = f.cancel(txid, 5.0).unwrap();
+    assert_eq!(plan.kind(), FeeBumpKind::Cancel);
+    assert_eq!(plan.vsize(), 111);
+    assert_eq!(plan.fee(), 555, "5 sat/vB over 111 vB");
+    assert_eq!(plan.change_value(), Some(100_000 - 555));
+
+    let replacement = signed(&f.commit(&plan).unwrap());
+    assert_eq!(replacement.vsize(), 111);
+    assert_eq!(
+        replacement.input[0].previous_output,
+        original.input[0].previous_output
+    );
+    assert_eq!(
+        replacement.output,
+        vec![Fixture::txout(99_445, f.change_spk(1))],
+        "change #0 is the original's, so the coins go to #1"
+    );
+}
+
+#[test]
+fn a_small_cancel_still_pays_the_incremental_relay_fee_on_top_of_the_old_fee() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+
+    // 2.5 sat/vB over 111 vB is 278 sat, less than 284 plus 1 sat/vB of 111 vB.
+    let plan = f.cancel(txid, 2.5).unwrap();
+    assert_eq!(plan.fee(), 284 + 111);
+    assert_eq!(plan.change_value(), Some(100_000 - 395));
+}
+
+#[test]
+fn cancel_skips_a_change_address_a_signing_session_holds() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    let plan = f.cancel(txid, 5.0).unwrap();
+    let to = |template: TransactionTemplate| signed(&template).output[0].script_pubkey.clone();
+
+    // Committing reveals #1, and with nothing holding it a second commit takes it again.
+    assert_eq!(to(f.commit(&plan).unwrap()), f.change_spk(1));
+    assert_eq!(to(f.commit(&plan).unwrap()), f.change_spk(1));
+    // A session signing the first commit holds #1.
+    let held = f.wallet.commit_fee_bump(&plan, [1]).unwrap();
+    assert_eq!(to(held), f.change_spk(2));
+}
+
+#[test]
+fn a_transaction_that_pays_only_this_wallet_has_nothing_to_cancel() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    let consolidation = Fixture::spend(&[coin], vec![Fixture::txout(99_800, f.change_spk(0))]);
+    let txid = f.broadcast(consolidation);
+
+    let options = f.options(txid);
+    assert_eq!(options.increase_fee, Ok(()));
+    assert_eq!(options.cancel, Err(BumpRefusal::NothingToCancel));
+    let err = f.cancel(txid, 5.0).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::Refused(BumpRefusal::NothingToCancel)
+    );
+}
+
+#[test]
+fn cancel_is_refused_wherever_a_replacement_is() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    let mut quiet = Fixture::spend(&[coin], vec![Fixture::payment(99_000)]);
+    quiet.input[0].sequence = Sequence::MAX;
+    let quiet = f.broadcast(quiet);
+    let (confirmed, _) = pending_send(&mut f);
+    f.confirm(confirmed);
+
+    assert_eq!(f.options(quiet).cancel, Err(BumpRefusal::DoesNotSignal));
+    assert_eq!(f.options(confirmed).cancel, Err(BumpRefusal::Confirmed));
+}
+
+#[test]
+fn a_cancel_whose_remainder_would_be_dust_is_refused() {
+    let mut f = Fixture::new();
+    let coin = f.fund(1_000);
+    let txid = f.broadcast(Fixture::spend(&[coin], vec![Fixture::payment(800)]));
+
+    // 7 sat/vB over 111 vB is 777 sat, which leaves 223 sat, under the 330 sat dust limit.
+    let err = f.cancel(txid, 7.0).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::CannotPayFee {
+            value: 1_000,
+            fee: 777
+        }
+    );
+    assert!(f
+        .wallet
+        .plan_cancel(f.key, txid, 1.0, Some(0))
+        .is_err_and(|err| matches!(refusal(&err), FeeBumpError::TooManyInputs { .. })));
+}
+
+#[test]
+fn a_cancel_that_cannot_leave_a_usable_output_is_refused() {
+    let mut f = Fixture::new();
+    let coin = f.fund(1_000);
+    // 200 sat over 99 vB.
+    let txid = f.broadcast(Fixture::spend(&[coin], vec![Fixture::payment(800)]));
+
+    let err = f.cancel(txid, 10.0).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::CannotPayFee {
+            value: 1_000,
+            fee: 1_110
+        }
+    );
     assert!(refusal(&err).rate_dependent());
 }
 
