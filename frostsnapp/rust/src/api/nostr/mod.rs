@@ -781,6 +781,44 @@ impl NostrSettings {
         })
     }
 
+    /// Saves what an invite says about a wallet the app doesn't have yet, then the wallet itself
+    /// through `save_wallet`. The creation event, the owners and shared mode go in one write
+    /// first, so a failed write leaves none of them. When `save_wallet` fails, they go back to
+    /// how they were, so an invite that didn't finish can't pin its creation event for a later
+    /// way of adding the wallet.
+    #[frb(ignore)]
+    pub(crate) fn save_invited_wallet<R>(
+        &mut self,
+        access_structure_ref: AccessStructureRef,
+        creation_event_id: Option<EventId>,
+        owners: Vec<ChannelParticipant>,
+        save_wallet: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let asid = access_structure_ref.access_structure_id;
+        let before = self.settings.wallet_settings(asid);
+        let owners = owners_list(owners);
+        self.write(|st, update| {
+            if let Some(creation_event_id) = creation_event_id {
+                st.remember_creation_event(asid, creation_event_id, update);
+            }
+            st.add_share_owners(asid, owners, update);
+            st.set_coordination_ui_enabled(access_structure_ref, true, update);
+            Ok(())
+        })?;
+        let saved = save_wallet();
+        if saved.is_err() {
+            let restored = self.write(|st, update| {
+                st.restore_wallet_settings(asid, before, update);
+                Ok(())
+            });
+            if let Err(e) = restored {
+                tracing::error!(error = %e, "couldn't undo an invite's settings for a wallet that failed to save");
+            }
+        }
+        self.emit_access_structure(access_structure_ref);
+        saved
+    }
+
     /// Applies a settings change and writes it. When the change or its write fails, `mutate2`
     /// puts memory back as it was, so the failed change doesn't linger and a retry writes it
     /// again.
@@ -1464,6 +1502,11 @@ impl ChannelInvite {
     /// keygen this app took part in, and an invite can't be trusted to change that list or to
     /// turn shared mode on. For a new wallet the invite's owners only fill gaps in the saved
     /// list, and shared mode is turned on.
+    ///
+    /// The key is saved last, after the settings, and a failed key save puts the settings back.
+    /// A failure therefore leaves the app without the wallet, so saving the invite again runs
+    /// every step again instead of stopping at a wallet that's already here without its creation
+    /// event, owners or shared mode. Every step is safe to run twice.
     pub fn save(
         &self,
         coord: &super::coordinator::Coordinator,
@@ -1474,27 +1517,42 @@ impl ChannelInvite {
         if self.already_saved(coord)? {
             return Ok(init_data.key_id());
         }
-        let as_ref = {
-            let mut coordinator = coord.0.coordinator.lock().unwrap();
-            let mut db = coord.0.db.lock().unwrap();
-            coordinator.staged_mutate(&mut *db, |coordinator| {
-                Ok(coordinator.add_key_and_access_structure(
-                    init_data.key_name.clone(),
-                    init_data.root_shared_key.clone(),
-                    init_data.purpose,
-                    encryption_key,
-                    &mut rand::thread_rng(),
-                ))
-            })?
-        };
+        let as_ref = init_data.access_structure_ref();
+        let saved = settings.save_invited_wallet(
+            as_ref,
+            self.creation_event_id,
+            self.participants(),
+            || save_new_wallet(coord, init_data, encryption_key),
+        )?;
+        debug_assert_eq!(saved, as_ref, "the settings went to another wallet");
         coord.0.emit_key_state();
-        if let Some(creation_event_id) = self.creation_event_id {
-            settings.remember_creation_event(as_ref.access_structure_id, creation_event_id)?;
-        }
-        settings.add_share_owners(as_ref.access_structure_id, self.participants())?;
-        settings.set_coordination_ui_enabled(as_ref, true)?;
         Ok(as_ref.key_id)
     }
+}
+
+/// Saves an invite's wallet as one this app watches, unless the app has the wallet already. The
+/// wallet can arrive another way after [`ChannelInvite::already_saved`] looked, and an invite
+/// never changes a wallet the app already has.
+fn save_new_wallet(
+    coord: &super::coordinator::Coordinator,
+    init_data: &ChannelInitData,
+    encryption_key: SymmetricKey,
+) -> Result<AccessStructureRef> {
+    let mut coordinator = coord.0.coordinator.lock().unwrap();
+    anyhow::ensure!(
+        coordinator.get_frost_key(init_data.key_id()).is_none(),
+        "The wallet was added another way while this invite was being saved."
+    );
+    let mut db = coord.0.db.lock().unwrap();
+    coordinator.staged_mutate(&mut *db, |coordinator| {
+        Ok(coordinator.add_key_and_access_structure(
+            init_data.key_name.clone(),
+            init_data.root_shared_key.clone(),
+            init_data.purpose,
+            encryption_key,
+            &mut rand::thread_rng(),
+        ))
+    })
 }
 
 /// How long a joiner waits for the host's or leader's creation event before the app says the
@@ -2652,6 +2710,132 @@ mod tests {
             .remember_creation_event(asid, EventId([7; 32]))
             .unwrap();
         assert_eq!(settings.creation_event_id(asid), Some(event.id.into()));
+    }
+
+    /// A settings write that fails while an invite saves leaves the wallet unsaved, so saving
+    /// the invite again finishes every step, the pinned creation event included.
+    #[test]
+    fn a_failed_invite_save_can_be_finished() {
+        let alice: PublicKey = Keys::generate().public_key().into();
+        let data = invite_data(alice, 19);
+        let keys = ChannelKeys::from_access_structure_id(&data.access_structure_id());
+        let event = data.to_channel_creation_event().unwrap();
+        let invite = ChannelInvite::from_event(&keys, &event).unwrap();
+        let as_ref = invite.access_structure_ref();
+        let asid = as_ref.access_structure_id;
+        let key = SymmetricKey([9; 32]);
+
+        for table in [
+            "nostr_creation_events",
+            "nostr_share_owners",
+            "nostr_access_structure_settings",
+        ] {
+            let coord = crate::api::coordinator::Coordinator(
+                (*crate::coordinator::test::ffi_coordinator()).clone(),
+            );
+            let (mut settings, db) = working_settings();
+
+            fail_inserts_into(&db, table);
+            assert!(invite.save(&coord, &mut settings, key).is_err(), "{table}");
+            assert!(!invite.already_saved(&coord).unwrap(), "{table}");
+            assert_eq!(
+                reload(&db).wallet_settings(asid),
+                Default::default(),
+                "{table}"
+            );
+
+            allow_writes(&db);
+            assert_eq!(
+                invite.save(&coord, &mut settings, key).unwrap(),
+                as_ref.key_id
+            );
+            assert!(invite.already_saved(&coord).unwrap(), "{table}");
+            let saved = reload(&db);
+            assert_eq!(
+                saved.creation_events.get(&asid),
+                Some(&event.id.into()),
+                "{table}"
+            );
+            assert_eq!(saved.share_owners.get(&asid), Some(&vec![(alice, vec![1])]));
+            assert!(saved.is_coordination_ui_enabled(asid), "{table}");
+        }
+    }
+
+    /// When the wallet itself fails to save, the invite's settings go back to how they were, so
+    /// the creation event that invite pinned can't hold a later invite for the same wallet.
+    #[test]
+    fn an_invite_whose_wallet_fails_to_save_leaves_its_settings_as_they_were() {
+        let coord = crate::api::coordinator::Coordinator(
+            (*crate::coordinator::test::ffi_coordinator()).clone(),
+        );
+        let (mut settings, db) = working_settings();
+        let alice: PublicKey = Keys::generate().public_key().into();
+        let bob: PublicKey = Keys::generate().public_key().into();
+        let first = invite_data(alice, 23);
+        let keys = ChannelKeys::from_access_structure_id(&first.access_structure_id());
+        let first_event = first.to_channel_creation_event().unwrap();
+        let first = ChannelInvite::from_event(&keys, &first_event).unwrap();
+        let as_ref = first.access_structure_ref();
+        let asid = as_ref.access_structure_id;
+        let key = SymmetricKey([9; 32]);
+        // A deleted wallet leaves its owners and shared-mode row behind.
+        let leftover_owners = vec![ChannelParticipant {
+            pubkey: bob,
+            share_indices: vec![2],
+        }];
+        settings.set_share_owners(asid, leftover_owners).unwrap();
+        settings.set_coordination_ui_enabled(as_ref, false).unwrap();
+        let before = reload(&db).wallet_settings(asid);
+
+        let fail_key_saves = "CREATE TRIGGER fail_key BEFORE INSERT ON fs_coordinator_mutations
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;";
+        coord
+            .0
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch(fail_key_saves)
+            .unwrap();
+        assert!(first.save(&coord, &mut settings, key).is_err());
+        assert!(!first.already_saved(&coord).unwrap());
+        assert_eq!(settings.settings.wallet_settings(asid), before);
+        assert_eq!(reload(&db).wallet_settings(asid), before);
+        coord
+            .0
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_key")
+            .unwrap();
+
+        let mut second = invite_data(alice, 23);
+        second.key_name = "renamed".into();
+        let second_event = second.to_channel_creation_event().unwrap();
+        assert_ne!(second_event.id, first_event.id);
+        let second = ChannelInvite::from_event(&keys, &second_event).unwrap();
+        second.save(&coord, &mut settings, key).unwrap();
+        let saved = reload(&db).wallet_settings(asid);
+        assert_eq!(saved.creation_event, Some(second_event.id.into()));
+        assert_eq!(
+            saved.share_owners,
+            Some(vec![(bob, vec![2]), (alice, vec![1])])
+        );
+        assert!(saved.access_structure.unwrap().coordination_ui_enabled);
+    }
+
+    /// A wallet that arrives another way while an invite saves is left as it is, and the
+    /// invite's save fails instead.
+    #[test]
+    fn an_invite_never_saves_over_a_wallet_that_arrived_meanwhile() {
+        let coord = crate::api::coordinator::Coordinator(
+            (*crate::coordinator::test::ffi_coordinator()).clone(),
+        );
+        let alice: PublicKey = Keys::generate().public_key().into();
+        let data = invite_data(alice, 29);
+        let key = SymmetricKey([9; 32]);
+        save_new_wallet(&coord, &data, key).unwrap();
+
+        assert!(save_new_wallet(&coord, &data, key).is_err());
     }
 
     /// An invite for a wallet this app already has must not change the wallet's owner list or

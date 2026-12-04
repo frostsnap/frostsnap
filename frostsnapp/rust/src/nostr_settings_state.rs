@@ -136,10 +136,18 @@ impl NostrSettingsState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AccessStructureSettings {
     pub key_id: KeyId,
     pub coordination_ui_enabled: bool,
+}
+
+/// The rows the app keeps about one wallet. `None` means the app keeps no such row.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WalletSettings {
+    pub creation_event: Option<EventId>,
+    pub share_owners: Option<ShareOwners>,
+    pub access_structure: Option<AccessStructureSettings>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -167,6 +175,11 @@ pub enum Mutation {
     SetCreationEvent {
         access_structure_id: AccessStructureId,
         creation_event_id: EventId,
+    },
+    /// Puts one wallet's rows back as they were, and removes the rows it didn't have.
+    RestoreWalletSettings {
+        access_structure_id: AccessStructureId,
+        settings: WalletSettings,
     },
 }
 
@@ -210,6 +223,16 @@ impl std::fmt::Debug for Mutation {
                 .debug_struct("SetCreationEvent")
                 .field("access_structure_id", access_structure_id)
                 .field("creation_event_id", creation_event_id)
+                .finish(),
+            Mutation::RestoreWalletSettings {
+                access_structure_id,
+                settings,
+            } => f
+                .debug_struct("RestoreWalletSettings")
+                .field("access_structure_id", access_structure_id)
+                .field("creation_event", &settings.creation_event)
+                .field("has_share_owners", &settings.share_owners.is_some())
+                .field("access_structure", &settings.access_structure)
                 .finish(),
         }
     }
@@ -363,6 +386,34 @@ impl NostrSettingsState {
         );
     }
 
+    /// The rows the app keeps about one wallet, so a failed save can put them back.
+    pub fn wallet_settings(&self, access_structure_id: AccessStructureId) -> WalletSettings {
+        WalletSettings {
+            creation_event: self.creation_events.get(&access_structure_id).copied(),
+            share_owners: self.share_owners.get(&access_structure_id).cloned(),
+            access_structure: self
+                .access_structure_settings
+                .get(&access_structure_id)
+                .cloned(),
+        }
+    }
+
+    /// Puts one wallet's rows back to what [`Self::wallet_settings`] read earlier.
+    pub fn restore_wallet_settings(
+        &mut self,
+        access_structure_id: AccessStructureId,
+        settings: WalletSettings,
+        mutations: &mut Vec<Mutation>,
+    ) {
+        self.mutate(
+            Mutation::RestoreWalletSettings {
+                access_structure_id,
+                settings,
+            },
+            mutations,
+        );
+    }
+
     pub fn is_coordination_ui_enabled(&self, asid: AccessStructureId) -> bool {
         self.access_structure_settings
             .get(&asid)
@@ -444,8 +495,28 @@ impl NostrSettingsState {
                 self.creation_events
                     .insert(access_structure_id, creation_event_id);
             }
+            Mutation::RestoreWalletSettings {
+                access_structure_id,
+                settings,
+            } => {
+                let id = access_structure_id;
+                restore_row(&mut self.creation_events, id, settings.creation_event);
+                restore_row(&mut self.share_owners, id, settings.share_owners);
+                restore_row(
+                    &mut self.access_structure_settings,
+                    id,
+                    settings.access_structure,
+                );
+            }
         }
     }
+}
+
+fn restore_row<V>(rows: &mut HashMap<AccessStructureId, V>, id: AccessStructureId, row: Option<V>) {
+    match row {
+        Some(row) => rows.insert(id, row),
+        None => rows.remove(&id),
+    };
 }
 
 /// Reads the sealed row, or the plaintext row from before sealing when there's no sealed one. A
@@ -756,11 +827,59 @@ impl Persist<rusqlite::Connection> for NostrSettingsState {
                         params![access_structure_id.to_string(), creation_event_id.to_hex()],
                     )?;
                 }
+                Mutation::RestoreWalletSettings {
+                    access_structure_id,
+                    settings,
+                } => restore_wallet_rows(&tx, access_structure_id, settings)?,
             }
         }
         tx.commit()?;
         Ok(())
     }
+}
+
+/// Writes one wallet's rows as `settings` holds them, and deletes the rows it doesn't hold.
+fn restore_wallet_rows(
+    tx: &rusqlite::Transaction,
+    access_structure_id: AccessStructureId,
+    settings: WalletSettings,
+) -> Result<()> {
+    let id = access_structure_id.to_string();
+    match settings.creation_event {
+        Some(event_id) => tx.execute(
+            "INSERT OR REPLACE INTO nostr_creation_events (access_structure_id, creation_event_id)
+             VALUES (?1, ?2)",
+            params![id, event_id.to_hex()],
+        )?,
+        None => tx.execute(
+            "DELETE FROM nostr_creation_events WHERE access_structure_id = ?1",
+            params![id],
+        )?,
+    };
+    match settings.share_owners {
+        Some(owners) => tx.execute(
+            "INSERT OR REPLACE INTO nostr_share_owners (access_structure_id, owners)
+             VALUES (?1, ?2)",
+            params![id, serde_json::to_string(&owners)?],
+        )?,
+        None => tx.execute(
+            "DELETE FROM nostr_share_owners WHERE access_structure_id = ?1",
+            params![id],
+        )?,
+    };
+    match settings.access_structure {
+        Some(row) => tx.execute(
+            "INSERT OR REPLACE INTO nostr_access_structure_settings
+                (access_structure_id, key_id, coordination_ui_enabled)
+             VALUES (?1, ?2, ?3)",
+            params![id, row.key_id, row.coordination_ui_enabled as i64],
+        )?,
+        None => tx.execute(
+            "DELETE FROM nostr_access_structure_settings WHERE access_structure_id = ?1",
+            params![id],
+        )?,
+    };
+    Ok(())
 }
 
 #[cfg(test)]
