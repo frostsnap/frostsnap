@@ -189,6 +189,7 @@ async fn run_keygen_test(
                 device_id: *id,
                 name: format!("device-{i}-{j}"),
                 kind: DeviceKind::Frostsnap,
+                third_party: None,
             })
             .collect();
         let outcome = side
@@ -468,6 +469,7 @@ async fn lobby_full_lifecycle() {
             device_id: test_device_id(i),
             name: format!("device-{i}"),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }];
         handle.register_devices(&nostr_keys[i], regs).await.unwrap();
     }
@@ -597,6 +599,7 @@ async fn setup_registered_lobby(
             device_id: test_device_id(i),
             name: format!("device-{i}"),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }];
         let outcome = handle.register_devices(&nostr_keys[i], regs).await.unwrap();
         register_event_ids.push(outcome.inner_event_id);
@@ -929,6 +932,7 @@ async fn quick_reregister_and_rejoin_keep_the_order_the_user_chose() {
             device_id: test_device_id(seed),
             name: name.into(),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }]
     };
     let shows_register = |register_id: EventId| {
@@ -1033,6 +1037,7 @@ async fn a_new_handle_after_a_burst_still_registers_last() {
             device_id: test_device_id(device),
             name: name.into(),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }]
     };
     let shows_register = |register_id: EventId| {
@@ -1140,6 +1145,7 @@ async fn a_member_who_reopens_after_a_burst_and_a_leave_shows_again() {
             device_id: test_device_id(50 + k),
             name: "burst".into(),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }];
         lobby_handles[1]
             .register_devices(&nostr_keys[1], devices)

@@ -158,6 +158,7 @@ async fn three_participant_recovery_convergence() {
             device_kind: DeviceKind::Frostsnap,
             share_image: backup.share_image().non_zero().unwrap(),
             needs_consolidation: true,
+            third_party: None,
         };
         let outcome = participant.handle.post_share(post).await.unwrap();
         share_event_ids.push(outcome.inner_event_id);
@@ -446,6 +447,7 @@ async fn finish_that_cannot_reconstruct_fails_verification() {
             device_kind: DeviceKind::Frostsnap,
             share_image: backup.share_image().non_zero().unwrap(),
             needs_consolidation: true,
+            third_party: None,
         };
         let outcome = participants[i].handle.post_share(post).await.unwrap();
         share_event_ids.push(outcome.inner_event_id);
@@ -572,6 +574,7 @@ async fn recovery_completes_without_threshold_hint() {
             device_kind: DeviceKind::Frostsnap,
             share_image: backup.share_image().non_zero().unwrap(),
             needs_consolidation: true,
+            third_party: None,
         };
         participants[poster].handle.post_share(post).await.unwrap();
     }
@@ -721,6 +724,7 @@ async fn junk_share_flood_stays_quick_and_honest_recovery_completes() {
                 image: g!(secret * G).normalize().mark_zero(),
             },
             needs_consolidation: false,
+            third_party: None,
         };
         participants[flooder].handle.post_share(post).await.unwrap();
     }
@@ -739,6 +743,7 @@ async fn junk_share_flood_stays_quick_and_honest_recovery_completes() {
             device_kind: DeviceKind::Frostsnap,
             share_image: backup.share_image().non_zero().unwrap(),
             needs_consolidation: true,
+            third_party: None,
         };
         participants[poster].handle.post_share(post).await.unwrap();
     }
@@ -844,6 +849,7 @@ async fn quick_leave_and_return_marks_the_member_back() {
                 image: g!(secret * G).normalize().mark_zero(),
             },
             needs_consolidation: false,
+            third_party: None,
         }
     };
     participants[1].handle.post_share(share(1)).await.unwrap();

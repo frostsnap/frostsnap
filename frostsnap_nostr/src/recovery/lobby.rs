@@ -1,9 +1,10 @@
 use crate::channel::{ChannelKeys, LobbyInvite};
 use crate::channel_runner::{
-    decode_bincode, ChannelInfraEvent, ChannelMessageDraft, ChannelRunner, ChannelRunnerEvent,
-    ChannelRunnerHandle, GroupMember, SendOutcome, BINCODE_CONFIG,
+    decode_bincode, decode_bincode_with_rest, decode_extension, ChannelInfraEvent,
+    ChannelMessageDraft, ChannelRunner, ChannelRunnerEvent, ChannelRunnerHandle, GroupMember,
+    SendOutcome, BINCODE_CONFIG,
 };
-use crate::keygen::DeviceKind;
+use crate::keygen::{DeviceKind, ThirdPartySigner};
 use crate::send_clock::SendClock;
 use crate::signing::ChannelParticipant;
 use crate::{EventId, PublicKey};
@@ -87,13 +88,83 @@ pub enum RecoveryLobbyMessage {
 /// `frostsnap_core::coordinator::restoration::RecoverShare` type —
 /// keeps the wire schema stable while core evolves the internal
 /// representation. Same trick keygen uses with `DeviceRegistration`.
-#[derive(Clone, Debug, bincode::Encode, bincode::Decode)]
+#[derive(Clone, Debug)]
 pub struct SharePost {
     pub device_id: DeviceId,
     pub device_name: String,
     pub device_kind: DeviceKind,
     pub share_image: ShareImage,
     pub needs_consolidation: bool,
+    /// Who made the device, when it's a signer from another manufacturer. It travels in the
+    /// message's extension, which members that predate the field never read, so this type's own
+    /// encoding leaves it out.
+    pub third_party: Option<ThirdPartySigner>,
+}
+
+// The encoding members have always sent. `third_party` goes in the extension after the message.
+impl bincode::Encode for SharePost {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        encoder: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        bincode::Encode::encode(&self.device_id, encoder)?;
+        bincode::Encode::encode(&self.device_name, encoder)?;
+        bincode::Encode::encode(&self.device_kind, encoder)?;
+        bincode::Encode::encode(&self.share_image, encoder)?;
+        bincode::Encode::encode(&self.needs_consolidation, encoder)
+    }
+}
+
+impl<Context> bincode::Decode<Context> for SharePost {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        Ok(Self {
+            device_id: bincode::Decode::decode(decoder)?,
+            device_name: bincode::Decode::decode(decoder)?,
+            device_kind: bincode::Decode::decode(decoder)?,
+            share_image: bincode::Decode::decode(decoder)?,
+            needs_consolidation: bincode::Decode::decode(decoder)?,
+            third_party: None,
+        })
+    }
+}
+
+bincode::impl_borrow_decode!(SharePost);
+
+/// What a `Share` carries after the message itself: the device's [`ThirdPartySigner`]. Members
+/// write it only when the device has one. Members that predate it ignore the bytes after the
+/// message, and an extension that doesn't decode counts as absent.
+type ShareExtension = ThirdPartySigner;
+
+/// A recovery lobby message as it goes out, with a `Share`'s extension when it has one.
+struct LobbyWire<'a>(&'a RecoveryLobbyMessage);
+
+impl bincode::Encode for LobbyWire<'_> {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        encoder: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        bincode::Encode::encode(self.0, encoder)?;
+        match self.0 {
+            RecoveryLobbyMessage::Share(SharePost {
+                third_party: Some(signer),
+                ..
+            }) => <ShareExtension as bincode::Encode>::encode(signer, encoder),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Decodes a recovery lobby message, putting a `Share`'s signer from its extension on the post.
+pub(crate) fn decode_lobby_message(inner_event: &Event) -> Result<RecoveryLobbyMessage> {
+    let (mut msg, rest) = decode_bincode_with_rest::<RecoveryLobbyMessage>(inner_event)?;
+    // Only a Share has an extension, so other messages never parse what follows them.
+    if let RecoveryLobbyMessage::Share(post) = &mut msg {
+        post.third_party =
+            decode_extension::<ShareExtension>(&rest).filter(ThirdPartySigner::is_valid);
+    }
+    Ok(msg)
 }
 
 impl SharePost {
@@ -652,8 +723,12 @@ impl RecoveryLobbyHandle {
     }
 
     async fn send(&self, msg: &RecoveryLobbyMessage, e_tags: &[EventId]) -> Result<SendOutcome> {
-        let draft = ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, msg, e_tags.to_vec())?
-            .created_at(self.clock.next().await);
+        let draft = ChannelMessageDraft::app(
+            KIND_FROSTSNAP_RECOVERY_LOBBY,
+            &LobbyWire(msg),
+            e_tags.to_vec(),
+        )?
+        .created_at(self.clock.next().await);
         self.runner_handle.dispatch_signed(draft).await
     }
 }
@@ -973,7 +1048,7 @@ fn process_event(
     let event_id: EventId = inner_event.id.into();
     let author: PublicKey = inner_event.pubkey.into();
 
-    let msg: RecoveryLobbyMessage = match decode_bincode(inner_event) {
+    let msg = match decode_lobby_message(inner_event) {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(%event_id, error = %e, "failed to decode recovery lobby message");
@@ -1667,6 +1742,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: dummy_share_image(u16::from(device_id.0[0])),
                 needs_consolidation: true,
+                third_party: None,
             },
         });
     }
@@ -1785,6 +1861,7 @@ mod tests {
                     device_kind: DeviceKind::Frostsnap,
                     share_image: poly_share_image(i),
                     needs_consolidation: true,
+                    third_party: None,
                 },
             });
         }
@@ -1810,6 +1887,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(index),
                 needs_consolidation: false,
+                third_party: None,
             });
             let encoded = bincode::encode_to_vec(&msg, BINCODE_CONFIG).unwrap();
             EventBuilder::new(KIND_FROSTSNAP_RECOVERY_LOBBY, BASE64.encode(encoded))
@@ -1909,6 +1987,7 @@ mod tests {
                     device_kind: DeviceKind::Frostsnap,
                     share_image: *image,
                     needs_consolidation: false,
+                    third_party: None,
                 },
             })
             .collect()
@@ -1999,7 +2078,7 @@ mod tests {
     }
 
     async fn recovery_event(keys: &nostr_sdk::Keys, msg: RecoveryLobbyMessage) -> Event {
-        ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, &msg, vec![])
+        ChannelMessageDraft::app(KIND_FROSTSNAP_RECOVERY_LOBBY, &LobbyWire(&msg), vec![])
             .unwrap()
             .prepare(keys)
             .await
@@ -2064,6 +2143,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(1),
                 needs_consolidation: true,
+                third_party: None,
             }),
         )
         .await;
@@ -2075,6 +2155,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(2),
                 needs_consolidation: true,
+                third_party: None,
             }),
         )
         .await;
@@ -2094,6 +2175,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(3),
                 needs_consolidation: true,
+                third_party: None,
             }),
         )
         .await;
@@ -2146,6 +2228,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(1),
                 needs_consolidation: true,
+                third_party: None,
             }),
         )
         .await;
@@ -2157,6 +2240,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(2),
                 needs_consolidation: true,
+                third_party: None,
             }),
         )
         .await;
@@ -2201,6 +2285,7 @@ mod tests {
                 image: Point::<_, _, Zero>::zero(),
             },
             needs_consolidation: true,
+            third_party: None,
         };
 
         // Wire path: process_event must drop Share posts whose index >= 2^32.
@@ -2267,6 +2352,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(1),
                 needs_consolidation: true,
+                third_party: None,
             }),
             100,
         );
@@ -2278,6 +2364,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(2),
                 needs_consolidation: true,
+                third_party: None,
             }),
             101,
         );
@@ -2347,6 +2434,7 @@ mod tests {
                     device_kind: DeviceKind::Frostsnap,
                     share_image: poly_share_image(1),
                     needs_consolidation: true,
+                    third_party: None,
                 }),
                 500,
             );
@@ -2358,6 +2446,7 @@ mod tests {
                     device_kind: DeviceKind::Frostsnap,
                     share_image: poly_share_image(2),
                     needs_consolidation: true,
+                    third_party: None,
                 }),
                 500,
             );
@@ -2497,6 +2586,7 @@ mod tests {
             device_kind: DeviceKind::Frostsnap,
             share_image: poly_share_image(index),
             needs_consolidation: false,
+            third_party: None,
         });
         lobby_message_at(keys, &msg, at).await
     }
@@ -3056,6 +3146,7 @@ mod tests {
                 device_kind: DeviceKind::Frostsnap,
                 share_image: poly_share_image(1),
                 needs_consolidation: false,
+                third_party: None,
             })
             .await
             .unwrap()
@@ -3225,5 +3316,137 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(alice, vec![2])],
         );
+    }
+
+    fn pi() -> ThirdPartySigner {
+        ThirdPartySigner {
+            manufacturer: "OpenFROST".into(),
+            model: "Pi Zero".into(),
+        }
+    }
+
+    fn post_from_a_pi() -> SharePost {
+        SharePost {
+            device_id: did(1),
+            device_name: "pi".into(),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: poly_share_image(1),
+            needs_consolidation: true,
+            third_party: Some(pi()),
+        }
+    }
+
+    /// The share post as members before the third-party extension derived it.
+    mod before_the_extension {
+        use super::*;
+
+        #[derive(Debug, bincode::Encode, bincode::Decode)]
+        pub struct SharePost {
+            pub device_id: DeviceId,
+            pub device_name: String,
+            pub device_kind: DeviceKind,
+            pub share_image: ShareImage,
+            pub needs_consolidation: bool,
+        }
+
+        #[derive(Debug, bincode::Encode, bincode::Decode)]
+        #[allow(clippy::large_enum_variant)]
+        pub enum RecoveryLobbyMessage {
+            Presence,
+            Share(SharePost),
+        }
+    }
+
+    fn content_bytes(event: &Event) -> Vec<u8> {
+        BASE64.decode(&event.content).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_share_names_its_third_party_signer_and_older_members_still_read_it() {
+        let keys = nostr_sdk::Keys::generate();
+        let event = recovery_event(&keys, RecoveryLobbyMessage::Share(post_from_a_pi())).await;
+
+        let Ok(RecoveryLobbyMessage::Share(post)) = decode_lobby_message(&event) else {
+            panic!("a Share comes back as a Share");
+        };
+        assert_eq!(post.third_party, Some(pi()));
+
+        let (old, _) = bincode::decode_from_slice::<before_the_extension::RecoveryLobbyMessage, _>(
+            &content_bytes(&event),
+            BINCODE_CONFIG,
+        )
+        .unwrap();
+        let before_the_extension::RecoveryLobbyMessage::Share(old) = old else {
+            panic!("an older member reads a Share");
+        };
+        assert_eq!(old.device_id, did(1));
+        assert_eq!(old.share_image, poly_share_image(1));
+    }
+
+    #[tokio::test]
+    async fn a_share_without_a_third_party_signer_keeps_its_old_bytes() {
+        let keys = nostr_sdk::Keys::generate();
+        let post = SharePost {
+            third_party: None,
+            ..post_from_a_pi()
+        };
+        let event = recovery_event(&keys, RecoveryLobbyMessage::Share(post.clone())).await;
+
+        let old =
+            before_the_extension::RecoveryLobbyMessage::Share(before_the_extension::SharePost {
+                device_id: post.device_id,
+                device_name: post.device_name,
+                device_kind: post.device_kind,
+                share_image: post.share_image,
+                needs_consolidation: post.needs_consolidation,
+            });
+        assert_eq!(
+            content_bytes(&event),
+            bincode::encode_to_vec(&old, BINCODE_CONFIG).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_share_extension_that_doesnt_fit_is_ignored() {
+        let keys = nostr_sdk::Keys::generate();
+        let msg = RecoveryLobbyMessage::Share(SharePost {
+            third_party: None,
+            ..post_from_a_pi()
+        });
+        let too_long = ThirdPartySigner {
+            manufacturer: "OpenFROST".into(),
+            model: "x".repeat(ThirdPartySigner::FIELD_MAX + 1),
+        };
+        let mut trailers = vec![
+            bincode::encode_to_vec(&too_long, BINCODE_CONFIG).unwrap(),
+            vec![0xff],
+        ];
+        trailers.push(vec![]);
+        for trailer in trailers {
+            let mut bytes = bincode::encode_to_vec(&msg, BINCODE_CONFIG).unwrap();
+            bytes.extend(trailer);
+            let event =
+                nostr_sdk::EventBuilder::new(KIND_FROSTSNAP_RECOVERY_LOBBY, BASE64.encode(bytes))
+                    .build(keys.public_key())
+                    .sign(&keys)
+                    .await
+                    .unwrap();
+            let Ok(RecoveryLobbyMessage::Share(post)) = decode_lobby_message(&event) else {
+                panic!("the message still decodes");
+            };
+            assert_eq!(post.third_party, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lobby_keeps_a_shares_third_party_signer() {
+        let member = nostr_sdk::Keys::generate();
+        let event = recovery_event(&member, RecoveryLobbyMessage::Share(post_from_a_pi())).await;
+        let mut state = base_state();
+        let mut runtime = RecoveryRuntime::default();
+
+        process_event(&event, &mut state, &mut runtime, &[], &());
+
+        assert_eq!(state.shares[0].post.third_party, Some(pi()));
     }
 }

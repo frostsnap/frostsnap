@@ -1517,6 +1517,25 @@ pub fn decode_bincode<T: bincode::Decode<()>>(inner_event: &Event) -> Result<T> 
     Ok(val)
 }
 
+/// Decodes an event's content as `T`, and returns the bytes after `T`, where newer members write
+/// an extension for fields older members don't know. Older members stop at the end of `T`, so
+/// they never read the extension.
+pub fn decode_bincode_with_rest<T: bincode::Decode<()>>(
+    inner_event: &Event,
+) -> Result<(T, Vec<u8>)> {
+    let mut content_bytes = BASE64.decode(&inner_event.content)?;
+    let (val, read) = bincode::decode_from_slice(&content_bytes, BINCODE_CONFIG)?;
+    Ok((val, content_bytes.split_off(read)))
+}
+
+/// Decodes the extension in the bytes after a message. A missing or malformed extension comes
+/// back as `None`. The decode runs under the same limit as the message's own.
+pub fn decode_extension<X: bincode::Decode<()>>(rest: &[u8]) -> Option<X> {
+    bincode::decode_from_slice(rest, BINCODE_CONFIG)
+        .ok()
+        .map(|(extension, _)| extension)
+}
+
 fn matches_channel(event: &Event, channel_id_hex: &str) -> bool {
     event.kind == Kind::Custom(4)
         && event.tags.iter().any(|tag| {

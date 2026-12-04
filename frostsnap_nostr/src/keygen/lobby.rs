@@ -1,8 +1,8 @@
 use crate::channel::{ChannelKeys, ChannelSecret, LobbyInvite};
 use crate::channel_runner::{
-    decode_bincode, extract_e_tag, extract_strict_e_tags, ChannelInfraEvent, ChannelMessageDraft,
-    ChannelRunner, ChannelRunnerEvent, ChannelRunnerHandle, GroupMember, SendOutcome,
-    BINCODE_CONFIG,
+    decode_bincode, decode_bincode_with_rest, decode_extension, extract_e_tag,
+    extract_strict_e_tags, ChannelInfraEvent, ChannelMessageDraft, ChannelRunner,
+    ChannelRunnerEvent, ChannelRunnerHandle, GroupMember, SendOutcome, BINCODE_CONFIG,
 };
 use crate::send_clock::SendClock;
 use crate::{EventId, PublicKey};
@@ -116,17 +116,118 @@ pub struct SubchannelInvite {
     pub ciphertext: Vec<u8>,
 }
 
-#[derive(Clone, Debug, bincode::Encode, bincode::Decode)]
+#[derive(Clone, Debug)]
 pub struct DeviceRegistration {
     pub device_id: DeviceId,
     pub name: String,
     pub kind: DeviceKind,
+    /// Who made the device, when it's a signer from another manufacturer. It travels in the
+    /// message's extension, which members that predate the field never read, so this type's own
+    /// encoding leaves it out.
+    pub third_party: Option<ThirdPartySigner>,
 }
+
+// The encoding members have always sent. `third_party` goes in the extension after the message.
+impl bincode::Encode for DeviceRegistration {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        encoder: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        bincode::Encode::encode(&self.device_id, encoder)?;
+        bincode::Encode::encode(&self.name, encoder)?;
+        bincode::Encode::encode(&self.kind, encoder)
+    }
+}
+
+impl<Context> bincode::Decode<Context> for DeviceRegistration {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        Ok(Self {
+            device_id: bincode::Decode::decode(decoder)?,
+            name: bincode::Decode::decode(decoder)?,
+            kind: bincode::Decode::decode(decoder)?,
+            third_party: None,
+        })
+    }
+}
+
+bincode::impl_borrow_decode!(DeviceRegistration);
 
 #[derive(Clone, Debug, bincode::Encode, bincode::Decode, PartialEq, Eq)]
 pub enum DeviceKind {
     Frostsnap,
     AppKey,
+}
+
+/// A signer from another manufacturer, named the way it announced itself over USB. It's only
+/// shown to people. Nothing decides what a device may do from it.
+#[derive(Clone, Debug, PartialEq, Eq, bincode::Encode, bincode::Decode)]
+pub struct ThirdPartySigner {
+    pub manufacturer: String,
+    pub model: String,
+}
+
+impl ThirdPartySigner {
+    /// The most bytes each field may hold, the same bound as a signer's USB announcement.
+    pub const FIELD_MAX: usize = 32;
+
+    /// Each field is printable ASCII, not empty, at most [`Self::FIELD_MAX`] bytes, and has no
+    /// space at either end. Receivers drop a signer that breaks these rules.
+    pub fn is_valid(&self) -> bool {
+        [&self.manufacturer, &self.model].into_iter().all(|field| {
+            !field.is_empty()
+                && field.len() <= Self::FIELD_MAX
+                && field.bytes().all(|byte| (0x20..0x7f).contains(&byte))
+                && field.trim() == field.as_str()
+        })
+    }
+}
+
+/// What a `Register` carries after the message itself: each device's [`ThirdPartySigner`], in the
+/// order of the message's devices. Members write it only when a device has one. Members that
+/// predate it ignore the bytes after the message, and an extension that doesn't decode, or
+/// doesn't have one entry per device, counts as absent.
+type RegisterExtension = Vec<Option<ThirdPartySigner>>;
+
+/// A keygen lobby message as it goes out, with a `Register`'s extension when it has one.
+struct LobbyWire<'a>(&'a KeygenLobbyMessage);
+
+impl bincode::Encode for LobbyWire<'_> {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        encoder: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        bincode::Encode::encode(self.0, encoder)?;
+        let KeygenLobbyMessage::Register { devices } = self.0 else {
+            return Ok(());
+        };
+        if devices.iter().all(|device| device.third_party.is_none()) {
+            return Ok(());
+        }
+        let extension: RegisterExtension = devices
+            .iter()
+            .map(|device| device.third_party.clone())
+            .collect();
+        bincode::Encode::encode(&extension, encoder)
+    }
+}
+
+/// Decodes a keygen lobby message, putting each signer from a `Register`'s extension on its
+/// device.
+pub(crate) fn decode_lobby_message(inner_event: &Event) -> Result<KeygenLobbyMessage> {
+    let (mut msg, rest) = decode_bincode_with_rest::<KeygenLobbyMessage>(inner_event)?;
+    // Only a Register has an extension, so other messages never parse what follows them.
+    if let KeygenLobbyMessage::Register { devices } = &mut msg {
+        if let Some(extension) = decode_extension::<RegisterExtension>(&rest) {
+            if extension.len() == devices.len() {
+                for (device, signer) in devices.iter_mut().zip(extension) {
+                    device.third_party = signer.filter(ThirdPartySigner::is_valid);
+                }
+            }
+        }
+    }
+    Ok(msg)
 }
 
 /// Input to `LobbyHandle::start_keygen`: the initiator's chosen participant set.
@@ -927,10 +1028,14 @@ impl LobbyHandle {
         msg: &KeygenLobbyMessage,
         e_tags: &[EventId],
     ) -> Result<Event> {
-        ChannelMessageDraft::app(KIND_FROSTSNAP_KEYGEN_LOBBY, msg, e_tags.to_vec())?
-            .created_at(self.clock.next().await)
-            .prepare(keys)
-            .await
+        ChannelMessageDraft::app(
+            KIND_FROSTSNAP_KEYGEN_LOBBY,
+            &LobbyWire(msg),
+            e_tags.to_vec(),
+        )?
+        .created_at(self.clock.next().await)
+        .prepare(keys)
+        .await
     }
 }
 
@@ -1232,7 +1337,7 @@ async fn process_event(
 
     runtime.events_by_id.insert(event_id, inner_event.clone());
 
-    let msg: KeygenLobbyMessage = match decode_bincode(inner_event) {
+    let msg = match decode_lobby_message(inner_event) {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(event_id = %event_id, error = %e, "failed to decode keygen lobby message");
@@ -1379,7 +1484,7 @@ async fn process_event(
                             runtime.events_by_id.remove(&event_id);
                             return;
                         }
-                        match decode_bincode::<KeygenLobbyMessage>(reg_event) {
+                        match decode_lobby_message(reg_event) {
                             Ok(KeygenLobbyMessage::Register { devices }) => {
                                 let reg_author = PublicKey::from(reg_event.pubkey);
                                 selected_reg_order
@@ -1639,7 +1744,7 @@ mod tests {
     }
 
     async fn lobby_event(keys: &Keys, msg: KeygenLobbyMessage, e_tags: Vec<EventId>) -> Event {
-        ChannelMessageDraft::app(KIND_FROSTSNAP_KEYGEN_LOBBY, &msg, e_tags)
+        ChannelMessageDraft::app(KIND_FROSTSNAP_KEYGEN_LOBBY, &LobbyWire(&msg), e_tags)
             .unwrap()
             .prepare(keys)
             .await
@@ -1663,6 +1768,7 @@ mod tests {
                     device_id: valid_device_id(i + 1),
                     name: format!("device-{i}"),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             };
             let host_register = lobby_event(&host, register(0), vec![]).await;
@@ -2075,6 +2181,7 @@ mod tests {
             device_id: id,
             name: "dev".into(),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         };
 
         let run_case = |events: Vec<Event>| {
@@ -2278,6 +2385,7 @@ mod tests {
                         device_id: valid_device_id(100 + i),
                         name: format!("d-{i}"),
                         kind: DeviceKind::Frostsnap,
+                        third_party: None,
                     }],
                 },
                 vec![],
@@ -2469,6 +2577,7 @@ mod tests {
                             device_id: valid_device_id(dev_i),
                             name: format!("d-{dev_i}"),
                             kind: DeviceKind::Frostsnap,
+                            third_party: None,
                         }],
                     },
                     vec![],
@@ -2681,6 +2790,7 @@ mod tests {
                     device_id: valid_device_id(21),
                     name: "spoof".into(),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             },
             BINCODE_CONFIG,
@@ -2699,6 +2809,7 @@ mod tests {
                     device_id: valid_device_id(22),
                     name: "real".into(),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             },
             vec![],
@@ -2796,6 +2907,7 @@ mod tests {
                         device_id: valid_device_id(dev_i),
                         name: format!("d-{dev_i}"),
                         kind: DeviceKind::Frostsnap,
+                        third_party: None,
                     }],
                 },
                 vec![],
@@ -3024,6 +3136,7 @@ mod tests {
                 device_id: valid_device_id(50 + i),
                 name: format!("device-{i}"),
                 kind: DeviceKind::Frostsnap,
+                third_party: None,
             }],
         };
         let a = lobby_event_at(&joiner, register(0), vec![], 100).await;
@@ -3067,6 +3180,7 @@ mod tests {
                     device_id: valid_device_id(40),
                     name: "old-device".into(),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             },
             vec![],
@@ -3080,6 +3194,7 @@ mod tests {
                     device_id: valid_device_id(41),
                     name: "new-device".into(),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             },
             vec![],
@@ -3159,6 +3274,7 @@ mod tests {
                         device_id: valid_device_id(60 + ts as u32),
                         name: format!("d-{ts}"),
                         kind: DeviceKind::Frostsnap,
+                        third_party: None,
                     }],
                 },
                 vec![],
@@ -3244,6 +3360,7 @@ mod tests {
                             device_id: valid_device_id(dev_i),
                             name: format!("d-{dev_i}"),
                             kind: DeviceKind::Frostsnap,
+                            third_party: None,
                         }],
                     },
                     vec![],
@@ -3358,6 +3475,7 @@ mod tests {
                     device_id: valid_device_id(60),
                     name: "host-dev".into(),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             },
             vec![],
@@ -3371,6 +3489,7 @@ mod tests {
                     device_id: valid_device_id(61),
                     name: "new-dev".into(),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             },
             vec![],
@@ -3384,6 +3503,7 @@ mod tests {
                     device_id: valid_device_id(62),
                     name: "old-dev".into(),
                     kind: DeviceKind::Frostsnap,
+                    third_party: None,
                 }],
             },
             vec![],
@@ -3472,6 +3592,7 @@ mod tests {
                 device_id: valid_device_id(seed),
                 name: format!("d-{seed}"),
                 kind: DeviceKind::Frostsnap,
+                third_party: None,
             }],
         };
         let host_reg = lobby_event_at(&host, register(70), vec![], 100).await;
@@ -3729,6 +3850,7 @@ mod tests {
             device_id: valid_device_id(7),
             name: "d-7".into(),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }];
         let register = handle
             .register_devices(&host, devices)
@@ -3740,5 +3862,168 @@ mod tests {
             pubkey: host.public_key().into(),
         }];
         assert!(handle.start_keygen(&host, &selected, 1).await.is_ok());
+    }
+
+    fn pi() -> ThirdPartySigner {
+        ThirdPartySigner {
+            manufacturer: "OpenFROST".into(),
+            model: "Pi Zero".into(),
+        }
+    }
+
+    /// A Frostsnap device and a third-party signer, registered by a member of this version.
+    fn devices_with_a_pi() -> Vec<DeviceRegistration> {
+        vec![
+            DeviceRegistration {
+                device_id: valid_device_id(11),
+                name: "blue".into(),
+                kind: DeviceKind::Frostsnap,
+                third_party: None,
+            },
+            DeviceRegistration {
+                device_id: valid_device_id(12),
+                name: "pi".into(),
+                kind: DeviceKind::Frostsnap,
+                third_party: Some(pi()),
+            },
+        ]
+    }
+
+    /// The lobby message types as members before the third-party extension derived them.
+    mod before_the_extension {
+        use super::*;
+
+        #[derive(Debug, bincode::Encode, bincode::Decode)]
+        pub struct DeviceRegistration {
+            pub device_id: DeviceId,
+            pub name: String,
+            pub kind: DeviceKind,
+        }
+
+        #[derive(Debug, bincode::Encode, bincode::Decode)]
+        pub enum KeygenLobbyMessage {
+            Presence,
+            Register { devices: Vec<DeviceRegistration> },
+        }
+    }
+
+    fn register_bytes(event: &Event) -> Vec<u8> {
+        BASE64.decode(&event.content).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_register_names_its_third_party_signers_and_older_members_still_read_it() {
+        let keys = Keys::generate();
+        let msg = KeygenLobbyMessage::Register {
+            devices: devices_with_a_pi(),
+        };
+        let event = lobby_event(&keys, msg, vec![]).await;
+
+        let Ok(KeygenLobbyMessage::Register { devices }) = decode_lobby_message(&event) else {
+            panic!("a Register comes back as a Register");
+        };
+        assert_eq!(devices[0].third_party, None);
+        assert_eq!(devices[1].third_party, Some(pi()));
+
+        let (old, _) = bincode::decode_from_slice::<before_the_extension::KeygenLobbyMessage, _>(
+            &register_bytes(&event),
+            BINCODE_CONFIG,
+        )
+        .unwrap();
+        let before_the_extension::KeygenLobbyMessage::Register { devices } = old else {
+            panic!("an older member reads a Register");
+        };
+        let ids: Vec<_> = devices.iter().map(|device| device.device_id).collect();
+        assert_eq!(ids, [valid_device_id(11), valid_device_id(12)]);
+        assert_eq!(devices[1].name, "pi");
+    }
+
+    #[tokio::test]
+    async fn a_register_without_third_party_signers_keeps_its_old_bytes() {
+        let keys = Keys::generate();
+        let mut devices = devices_with_a_pi();
+        devices[1].third_party = None;
+        let event = lobby_event(
+            &keys,
+            KeygenLobbyMessage::Register {
+                devices: devices.clone(),
+            },
+            vec![],
+        )
+        .await;
+
+        let old = before_the_extension::KeygenLobbyMessage::Register {
+            devices: devices
+                .into_iter()
+                .map(|device| before_the_extension::DeviceRegistration {
+                    device_id: device.device_id,
+                    name: device.name,
+                    kind: device.kind,
+                })
+                .collect(),
+        };
+        assert_eq!(
+            register_bytes(&event),
+            bincode::encode_to_vec(&old, BINCODE_CONFIG).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_register_extension_that_doesnt_fit_is_ignored() {
+        let keys = Keys::generate();
+        let msg = KeygenLobbyMessage::Register {
+            devices: devices_with_a_pi(),
+        };
+        let too_long = ThirdPartySigner {
+            manufacturer: "x".repeat(ThirdPartySigner::FIELD_MAX + 1),
+            model: "Pi".into(),
+        };
+        let not_printable = ThirdPartySigner {
+            manufacturer: "Open\nFROST".into(),
+            model: "Pi".into(),
+        };
+        let extensions: [RegisterExtension; 3] = [
+            vec![Some(pi())],
+            vec![None, Some(too_long)],
+            vec![Some(not_printable), None],
+        ];
+        for extension in extensions {
+            let mut bytes = bincode::encode_to_vec(&msg, BINCODE_CONFIG).unwrap();
+            bytes.extend(bincode::encode_to_vec(&extension, BINCODE_CONFIG).unwrap());
+            let event =
+                nostr_sdk::EventBuilder::new(KIND_FROSTSNAP_KEYGEN_LOBBY, BASE64.encode(bytes))
+                    .build(keys.public_key())
+                    .sign(&keys)
+                    .await
+                    .unwrap();
+            let Ok(KeygenLobbyMessage::Register { devices }) = decode_lobby_message(&event) else {
+                panic!("the message still decodes");
+            };
+            assert!(devices.iter().all(|device| device.third_party.is_none()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_lobby_and_its_start_keep_a_members_third_party_signers() {
+        let mut members = TwoMembers::new().await;
+        members.host_register = lobby_event(
+            &members.host,
+            KeygenLobbyMessage::Register {
+                devices: devices_with_a_pi(),
+            },
+            vec![],
+        )
+        .await;
+        let start = members.start(2).await;
+
+        let (lobby, _) = members
+            .joiner_processes(&[&members.host_register, &members.joiner_register, &start])
+            .await;
+
+        let host: PublicKey = members.host.public_key().into();
+        assert_eq!(lobby.participants[&host].devices[1].third_party, Some(pi()));
+        let selected = &lobby.keygen.unwrap().participants;
+        let host_devices = &selected.iter().find(|p| p.pubkey == host).unwrap().devices;
+        assert_eq!(host_devices[1].third_party, Some(pi()));
     }
 }
