@@ -822,7 +822,8 @@ void main() {
   });
 
   // An entry left on the coordinator's stack keeps the device on its entry
-  // screen, and a later unplug aborts it and cancels every device.
+  // screen. The flow ends the entry when the user leaves before the save goes
+  // out. After that, the coordinator ends the entry once the backup is saved.
   group('leaving the backup entry', () {
     Harness entering() {
       final h = Harness(
@@ -865,7 +866,7 @@ void main() {
       h.controller.dispose();
     });
 
-    test('closing once the save went out leaves the entry alone', () async {
+    test('closing mid-save leaves the entry to the coordinator', () async {
       final h = entering();
       h.protocol.backupEvents!.add(
         backupState(entered: StubPhysicalBackupPhase()),
@@ -902,7 +903,7 @@ void main() {
       h.controller.dispose();
     });
 
-    test('a saved backup leaves the entry alone', () async {
+    test('a saved backup leaves the entry to the coordinator', () async {
       final h = entering();
       h.protocol.backupEvents!.add(
         backupState(entered: StubPhysicalBackupPhase()),

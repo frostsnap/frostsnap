@@ -1322,6 +1322,7 @@ impl FfiCoordinator {
 
         let success = confirmed(confirmation);
         if success {
+            self.end_backup_entry(&phase);
             self.device_list.lock().unwrap().set_recovery_mode(
                 phase.from,
                 api::device_list::RecoveryMode::On { pending: vec![] },
@@ -1389,7 +1390,9 @@ impl FfiCoordinator {
         }
 
         let success = confirmed(confirmation);
-        if !success {
+        if success {
+            self.end_backup_entry(&phase);
+        } else {
             self.coordinator
                 .lock()
                 .unwrap()
@@ -1404,6 +1407,18 @@ impl FfiCoordinator {
         self.emit_key_state();
 
         Ok(success)
+    }
+
+    /// The device saved or consolidated the backup it entered, so the entry is done. Left on the
+    /// stack, it would abort when the device is unplugged.
+    fn end_backup_entry(&self, phase: &PhysicalBackupPhase) {
+        let mut ui_stack = self.ui_stack.lock().unwrap();
+        let entry = ui_stack.find_mut(|entry: &EnterPhysicalBackup| {
+            entry.enter_physical_id() == phase.backup.enter_physical_id
+        });
+        if let Some(entry) = entry {
+            entry.finish();
+        }
     }
 
     /// Sends `request` to `device_id` and waits for the message to the user that `confirms`.
@@ -1855,6 +1870,55 @@ mod test {
             .unwrap_err()
             .to_string()
             .contains("entering again"));
+    }
+
+    /// The device's confirmation of a save goes to the save's own waiter, so the backup entry
+    /// never sees it. Left on the stack, the entry would abort when the device is unplugged.
+    #[test]
+    fn a_confirmed_save_ends_the_backup_entry() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let restoration_id = start_restoring(&ffi);
+        plug_in(&ffi, DEVICE);
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 1));
+
+        let saving = save_physical_backup(&ffi, phase, restoration_id);
+        device_says(&ffi, DEVICE, saved_message(phase));
+        assert!(join_in_time(saving));
+
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        assert!(matches!(
+            ui_stack
+                .get_mut::<EnterPhysicalBackup>()
+                .unwrap()
+                .is_complete(),
+            Some(frostsnap_coordinator::Completion::Success)
+        ));
+        assert!(!ui_stack.clean_finished());
+        assert!(ui_stack.get_mut::<EnterPhysicalBackup>().is_none());
+    }
+
+    /// As for a save: the consolidation's own waiter takes the device's confirmation, so the
+    /// coordinator ends the entry.
+    #[test]
+    fn a_confirmed_consolidation_ends_the_backup_entry() {
+        let ffi = ffi_coordinator();
+        let key = backed_up_key(&ffi);
+        let access_structure_ref = restore_from_physical_backups(&ffi, &key);
+        plug_in(&ffi, DEVICE);
+        let phase = entered_backup(&ffi, DEVICE, share_image(&key, 3));
+
+        let consolidating = consolidate_physical_backup(&ffi, access_structure_ref, phase);
+        device_says(
+            &ffi,
+            DEVICE,
+            consolidated_message(access_structure_ref, phase),
+        );
+        assert!(join_in_time(consolidating).unwrap());
+
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        assert!(!ui_stack.clean_finished());
+        assert!(ui_stack.get_mut::<EnterPhysicalBackup>().is_none());
     }
 
     #[test]
