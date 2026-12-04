@@ -607,6 +607,12 @@ pub fn parse_imported_psbt(bytes: &[u8]) -> std::result::Result<Psbt, PsbtError>
     Psbt::deserialize(bytes)
 }
 
+/// The Base64 text form of `psbt`, which BIP174 names for text and other wallets paste.
+#[frb(sync)]
+pub fn psbt_to_base64(psbt: &Psbt) -> String {
+    BASE64_STANDARD.encode(psbt.serialize())
+}
+
 #[frb(external)]
 impl PsbtError {
     #[frb(sync)]
@@ -1217,6 +1223,15 @@ mod test {
         bad.replace_range(20..21, "g");
         assert!(parse_imported_psbt(good.as_bytes()).is_ok());
         assert!(parse_imported_psbt(bad.as_bytes()).is_err());
+    }
+
+    /// What Copy puts on the clipboard reads back as the same PSBT, in the form Core writes.
+    #[test]
+    fn psbt_to_base64_round_trips_through_the_parser() {
+        let psbt = parse_imported_psbt(CORE_SELFSEND_PSBT).unwrap();
+        let text = psbt_to_base64(&psbt);
+        assert_eq!(text, BASE64_STANDARD.encode(CORE_SELFSEND_PSBT));
+        assert_eq!(parse_imported_psbt(text.as_bytes()).unwrap(), psbt);
     }
 
     // The BIP173 test vector: the address of private key 1, so nobody's funds.
