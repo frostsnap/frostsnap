@@ -2837,6 +2837,173 @@ pub(crate) mod test {
             .expect("the replacement PSBT is accepted once the coin is unfrozen");
     }
 
+    /// A mixed-input PSBT with a finalized foreign non-Taproot input carries a non-empty
+    /// `script_sig` once broadcast, giving the broadcast transaction a different txid from
+    /// `TransactionTemplate::txid()`. Re-importing or re-signing that same PSBT after its change
+    /// is frozen must not treat the transaction as replacing itself, while a real RBF replacement
+    /// of the same inputs is still refused.
+    #[test]
+    fn a_mixed_input_psbt_with_a_foreign_script_sig_is_not_treated_as_a_replacement_of_itself() {
+        let mut f = Fixture::new();
+        let path = BitcoinBip32Path::external(NormalIndex::new(3).unwrap());
+        let coin = f.fund(3, 500_000, 100);
+        let foreign_coin = OutPoint::new(bitcoin::Txid::from_byte_array([9; 32]), 0);
+        let redeem_script =
+            bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0x11; 20]));
+        let foreign_spk = bitcoin::ScriptBuf::new_p2sh(&redeem_script.script_hash());
+        let foreign_script_sig = bitcoin::ScriptBuf::builder()
+            .push_slice(bitcoin::script::PushBytesBuf::try_from(redeem_script.to_bytes()).unwrap())
+            .into_script();
+        let foreign_witness =
+            bitcoin::Witness::from_slice(&[[0x30u8; 72].as_slice(), [0x02u8; 33].as_slice()]);
+        let change_spk = crate::bitcoin::peek_spk(
+            f.master_appkey,
+            BitcoinBip32Path::internal(NormalIndex::ZERO),
+        );
+
+        let fingerprint = f
+            .master_appkey
+            .derive_appkey(AppTweakKind::Bitcoin)
+            .fingerprint();
+        let internal_key: XOnlyPublicKey = AppTweak::Bitcoin(path)
+            .derive_xonly_key(&f.master_appkey.to_xpub())
+            .into();
+        let derivation: DerivationPath = path
+            .path_segments_from_bitcoin_appkey()
+            .map(|i| ChildNumber::from_normal_idx(i).expect("a wallet path is unhardened"))
+            .collect();
+
+        let mut psbt = Psbt::from_unsigned_tx(bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                TxIn {
+                    previous_output: coin,
+                    sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: foreign_coin,
+                    sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    ..Default::default()
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(450_000),
+                    script_pubkey: change_spk,
+                },
+                TxOut {
+                    value: Amount::from_sat(200_000),
+                    script_pubkey: f.recipient.script_pubkey(),
+                },
+            ],
+        })
+        .unwrap();
+        psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(500_000),
+            script_pubkey: crate::bitcoin::peek_spk(f.master_appkey, path),
+        });
+        psbt.inputs[0].tap_internal_key = Some(internal_key);
+        psbt.inputs[0].tap_key_origins =
+            [(internal_key, (vec![], (fingerprint, derivation)))].into();
+        psbt.inputs[1].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(160_000),
+            script_pubkey: foreign_spk,
+        });
+        psbt.inputs[1].final_script_sig = Some(foreign_script_sig.clone());
+        psbt.inputs[1].final_script_witness = Some(foreign_witness.clone());
+
+        let template = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("initial import of the mixed-input PSBT succeeds");
+
+        let mut broadcast_tx = psbt.unsigned_tx.clone();
+        broadcast_tx.input[0].witness = bitcoin::Witness::from_slice(&[[7u8; 64]]);
+        broadcast_tx.input[1].script_sig = foreign_script_sig;
+        broadcast_tx.input[1].witness = foreign_witness;
+        assert_ne!(
+            broadcast_tx.compute_txid(),
+            template.txid(),
+            "the finalized foreign scriptSig gives the broadcast transaction a different txid"
+        );
+        let change = OutPoint::new(broadcast_tx.compute_txid(), 0);
+        let deliver_unconfirmed =
+            |wallet: &mut CoordSuperWallet, tx: bitcoin::Transaction, seen_at: u64| {
+                let txid = tx.compute_txid();
+                let mut tx_update = TxUpdate::default();
+                tx_update.txs = vec![Arc::new(tx)];
+                tx_update.seen_ats = [(txid, seen_at)].into();
+                wallet
+                    .apply_update(bdk_electrum_streaming::Update {
+                        tx_update,
+                        last_active_indices: Default::default(),
+                        chain_update: None,
+                    })
+                    .unwrap();
+            };
+        deliver_unconfirmed(&mut f.wallet, broadcast_tx, 1_700_000_060);
+        f.freeze(change);
+
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("re-importing the same mixed-input PSBT does not replace itself");
+        assert_eq!(
+            f.wallet.frozen_replaced_coin(&template),
+            None,
+            "re-signing the same mixed-input template does not replace itself"
+        );
+
+        // Even when an older replaced transaction also sits in `outspends(coin)` so the check
+        // enters the canonical walk, the canonical broadcast transaction still matches the same
+        // template and is not treated as a conflict.
+        let earlier = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: coin,
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(499_000),
+                script_pubkey: f.recipient.script_pubkey(),
+            }],
+        };
+        deliver_unconfirmed(&mut f.wallet, earlier, 1_700_000_000);
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("canonical walk still recognizes the same mixed-input PSBT");
+        assert_eq!(
+            f.wallet.frozen_replaced_coin(&template),
+            None,
+            "canonical walk still recognizes the same mixed-input template"
+        );
+
+        let mut rbf_psbt = psbt.clone();
+        rbf_psbt.unsigned_tx.output[0].value = Amount::from_sat(449_000);
+        let err = f
+            .wallet
+            .template_from_psbt(&rbf_psbt, f.master_appkey)
+            .unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "This PSBT would replace a transaction that pays the frozen coin of 450,000 sats \
+                 at "
+            ),
+            "got: {err}"
+        );
+        let rbf_template = TransactionTemplate::from_psbt(&rbf_psbt, &[f.master_appkey]).unwrap();
+        assert_eq!(
+            f.wallet
+                .frozen_replaced_coin(&rbf_template)
+                .map(|frozen| frozen.outpoint),
+            Some(change),
+            "a real RBF replacement of the mixed-input transaction is still refused"
+        );
+    }
+
     /// The check covers every input, not just the first: a frozen coin second in line is found.
     #[test]
     fn a_psbt_whose_second_input_is_frozen_is_refused() {

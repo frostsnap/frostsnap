@@ -392,57 +392,84 @@ impl CoordSuperWallet {
         Some(self.describe_frozen(outpoint))
     }
 
-    /// The first frozen coin `template` would drop by replacing a canonical transaction in this
-    /// wallet, or `None` when no conflicting transaction pays a frozen coin.
+    /// The first unspent frozen coin `template` would drop by replacing an unconfirmed canonical
+    /// transaction in this wallet, or `None` when no unconfirmed conflict would end a freeze.
     ///
-    /// Any transaction that spends an input already spent by a canonical wallet transaction
-    /// conflicts with that wallet transaction and with every canonical descendant of the conflict.
-    /// Signing a replacement would drop those transactions and end the freeze on any frozen coin
-    /// they pay. A template with the same txid as an existing transaction does not conflict with
-    /// the existing transaction.
+    /// Any transaction that spends an input already spent by an unconfirmed canonical wallet
+    /// transaction conflicts with that wallet transaction and with every unconfirmed canonical
+    /// descendant of the conflict. Signing a replacement would drop those transactions and end the
+    /// freeze on any unspent frozen coin they pay. Confirmed transactions cannot be replaced,
+    /// spent outputs already have no live freeze to end, and a template matching an existing
+    /// transaction once scriptSigs and witnesses are stripped does not conflict with that
+    /// transaction.
     pub fn frozen_replaced_coin(&self, template: &TransactionTemplate) -> Option<FrozenSpend> {
         if self.frozen.is_empty() {
             return None;
         }
-        let txid = template.txid();
         let graph = self.tx_graph.graph();
+        if template
+            .inputs()
+            .iter()
+            .all(|input| graph.outspends(input.outpoint()).is_empty())
+        {
+            return None;
+        }
+        let unsigned = template.to_rust_bitcoin_tx();
         let has_conflict = template.inputs().iter().any(|input| {
-            graph
-                .outspends(input.outpoint())
-                .iter()
-                .any(|&spender| spender != txid)
+            graph.outspends(input.outpoint()).iter().any(|&spender| {
+                graph
+                    .get_tx(spender)
+                    .is_none_or(|tx| !same_unsigned_tx(&unsigned, &tx))
+            })
         });
         if !has_conflict {
             return None;
         }
-        let canonical: HashMap<Txid, Arc<bitcoin::Transaction>> = graph
+        // Confirmed transactions cannot be replaced, and in `bdk_chain` a confirmed descendant
+        // anchors its ancestors as confirmed too, so every canonical descendant of an unconfirmed
+        // conflict (and every canonical spend of its outputs) is also unconfirmed.
+        let unconfirmed: HashMap<Txid, Arc<bitcoin::Transaction>> = graph
             .list_canonical_txs(
                 self.chain.as_ref(),
                 self.chain.tip().block_id(),
                 CanonicalizationParams::default(),
             )
+            .filter(|canonical| !canonical.chain_position.is_confirmed())
             .map(|canonical| (canonical.tx_node.txid, canonical.tx_node.tx))
             .collect();
+        if unconfirmed.is_empty() {
+            return None;
+        }
+        let is_unconfirmed_conflict = |txid: Txid| {
+            unconfirmed
+                .get(&txid)
+                .is_some_and(|tx| !same_unsigned_tx(&unsigned, tx))
+        };
         let mut seen = HashSet::new();
         let mut queue = VecDeque::new();
         for input in template.inputs() {
             for &conflict in graph.outspends(input.outpoint()) {
-                if conflict != txid && canonical.contains_key(&conflict) && seen.insert(conflict) {
+                if is_unconfirmed_conflict(conflict) && seen.insert(conflict) {
                     queue.push_back(conflict);
                 }
             }
         }
         while let Some(conflict) = queue.pop_front() {
-            let tx = &canonical[&conflict];
+            let tx = &unconfirmed[&conflict];
             for (vout, _) in (0u32..).zip(&tx.output) {
                 let outpoint = OutPoint::new(conflict, vout);
-                if self.is_frozen(&outpoint) {
+                if self.is_frozen(&outpoint)
+                    && !graph
+                        .outspends(outpoint)
+                        .iter()
+                        .any(|spender| unconfirmed.contains_key(spender))
+                {
                     return Some(self.describe_frozen(outpoint));
                 }
             }
             for (_, spenders) in graph.tx_spends(conflict) {
                 for &spender in spenders {
-                    if spender != txid && canonical.contains_key(&spender) && seen.insert(spender) {
+                    if is_unconfirmed_conflict(spender) && seen.insert(spender) {
                         queue.push_back(spender);
                     }
                 }
@@ -497,4 +524,26 @@ pub(super) fn bip32_path(((_, account_keychain), index): (KeychainId, u32)) -> B
         account_keychain,
         index: NormalIndex::new(index).expect("bdk never derives a hardened index"),
     }
+}
+
+/// Whether `tx` matches `unsigned` once `script_sig` and `witness` data are ignored.
+///
+/// `TransactionTemplate` does not carry `script_sig`s, so a transaction with a finalized foreign
+/// non-Taproot input gets a different `txid` from `template.txid()` even though re-signing this
+/// wallet's Taproot inputs changes only witnesses and produces the same transaction.
+///
+/// The owner of a foreign legacy input can sign it again at any time, which changes the
+/// transaction's `txid` and so ends a freeze on one of its outputs. Refusing to sign here
+/// couldn't stop that, because a Taproot signature doesn't cover other inputs' `script_sig`s and
+/// the owner can reuse the signatures already given.
+fn same_unsigned_tx(unsigned: &bitcoin::Transaction, tx: &bitcoin::Transaction) -> bool {
+    unsigned.version == tx.version
+        && unsigned.lock_time == tx.lock_time
+        && unsigned.output == tx.output
+        && unsigned.input.len() == tx.input.len()
+        && unsigned
+            .input
+            .iter()
+            .zip(&tx.input)
+            .all(|(a, b)| a.previous_output == b.previous_output && a.sequence == b.sequence)
 }
