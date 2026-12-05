@@ -4,16 +4,20 @@ import 'dart:ui';
 
 import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
+import 'package:frostsnap/receive_amount.dart';
+import 'package:frostsnap/receive_qr_dialog.dart';
+import 'package:frostsnap/receive_share.dart';
+import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 import 'package:glowy_borders/glowy_borders.dart';
-import 'package:pretty_qr_code/pretty_qr_code.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 
 import 'global.dart';
@@ -213,10 +217,20 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool verificationSuccess = false;
 
   ReceivePageFocus _focus = ReceivePageFocus.share;
-  bool _copyJustHit = false;
+
+  /// What the last copy that worked put on the clipboard, for a short while.
+  String? _flashed;
   Timer? _copyRevertTimer;
+  Timer? _verifyTimer;
+
+  /// Count the copies started and the moves asked for, so a copy that ends
+  /// late can tell whether a newer copy, or a move, came along while it ran.
+  int _copiesStarted = 0;
+  int _moves = 0;
+
   ReceivePageFocus get focus => _focus;
   set focus(ReceivePageFocus v) {
+    _cancelMoveToVerify();
     // The device only ever derives the receive keychain from the index we send.
     if (v == ReceivePageFocus.verify && isChange) v = ReceivePageFocus.awaitTx;
     if (v == _focus || _address == null) return;
@@ -299,6 +313,14 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool get isReady => _address != null;
   Wallet get wallet => widget.wallet;
 
+  /// What the Share card asks a payer for, so Copy again copies what the
+  /// card's Copy copies.
+  AmountRequest _request = const NoAmount();
+
+  /// The most of the screen's width the collapsed card's chip may take, so
+  /// the title beside it keeps room at large text sizes.
+  static const collapsedChipMaxWidthFraction = 0.4;
+
   static const tilePadding = EdgeInsets.symmetric(horizontal: 16);
   static const tileShape = RoundedRectangleBorder(
     borderRadius: BorderRadius.all(Radius.circular(28)),
@@ -306,17 +328,6 @@ class _ReceiverPageState extends State<ReceivePage> {
   static const sectionPadding = EdgeInsets.fromLTRB(16, 0, 16, 16);
   static const sectionHideDuration = Durations.medium4;
   static const sectionHideCurve = Curves.easeInOutCubicEmphasized;
-
-  QrImage addressQrImage(AddressInfo address) {
-    final qrCode = QrCode.fromData(
-      // the BIP recommends uppercasing the the string before going into the QR
-      // so it can pack it more efficiently but it doesn't seem to make too much
-      // difference.
-      data: address.address.bip21Uri(),
-      errorCorrectLevel: QrErrorCorrectLevel.M,
-    );
-    return QrImage(qrCode);
-  }
 
   @override
   void initState() {
@@ -349,6 +360,7 @@ class _ReceiverPageState extends State<ReceivePage> {
     txStreamSub.cancel();
     _fullscreenDialogController?.dispose();
     _copyRevertTimer?.cancel();
+    _verifyTimer?.cancel();
     super.dispose();
   }
 
@@ -362,6 +374,100 @@ class _ReceiverPageState extends State<ReceivePage> {
     }
   }
 
+  /// What Copy on the Share card copies now: the address, or the request
+  /// while the card asks for an amount. Null while the amount shows an error,
+  /// because the card shares nothing then.
+  String? get shareText {
+    final address = _address?.address;
+    final request = _request;
+    if (address == null || request is InvalidAmount) return null;
+    final sats = request is RequestedAmount ? request.sats : null;
+    return receiveCopyText(address, sats);
+  }
+
+  /// Every copy on this page goes through here. When the copy works, it marks
+  /// the address shared, and Copy again flashes "Copied" while the card still
+  /// asks for [text]. When the copy fails, the page says so. Only the newest
+  /// copy flashes or says it failed. Returns whether the copy worked.
+  Future<bool> copy(String text) async {
+    final address = _address!;
+    final copyNumber = ++_copiesStarted;
+    final copied = await copyToClipboardQuietly(text);
+    if (!mounted) return copied;
+    final isNewest = copyNumber == _copiesStarted;
+    if (!copied) {
+      if (isNewest) {
+        // Clears the flash of an earlier copy that worked.
+        setState(() => _flashed = null);
+        showCopyFailed();
+      }
+      return false;
+    }
+    if (isNewest) flashCopied(text);
+    markAddressShared(context, address);
+    return true;
+  }
+
+  void flashCopied(String text) {
+    // Outlasts the pause before Verify and the cross-fade, so the label
+    // doesn't flip mid-transition.
+    const copyRevert = Duration(milliseconds: 800);
+    setState(() => _flashed = text);
+    _copyRevertTimer?.cancel();
+    _copyRevertTimer = Timer(copyRevert, () {
+      if (mounted) setState(() => _flashed = null);
+    });
+  }
+
+  /// Any move, the user's or the pause's own, supersedes the move to Verify
+  /// after a copy, whether the copy is still running or in its pause.
+  void _cancelMoveToVerify() {
+    _moves++;
+    _verifyTimer?.cancel();
+  }
+
+  /// Copies [text] and moves on to Verify after a short pause. Completes with
+  /// whether the copy worked as soon as the copy ends, so the Share card can
+  /// say "Copied" during the pause. The page stays on Share if the copy fails,
+  /// or the user picks another address, changes the amount, copies again or
+  /// moves elsewhere meanwhile.
+  Future<bool> copyThenVerify(String text) async {
+    const beforeVerify = Duration(milliseconds: 300);
+    final moves = _moves;
+    // This copy supersedes the pause of an earlier one, even if it fails.
+    _verifyTimer?.cancel();
+    final copying = copy(text);
+    // Read once the copy has counted itself.
+    final copyNumber = _copiesStarted;
+    final copied = await copying;
+    // A copy that ends after the page closed, or after the user picked
+    // another address, changed the amount, copied again or moved, leaves the
+    // page alone.
+    if (!copied ||
+        !mounted ||
+        shareText != text ||
+        copyNumber != _copiesStarted ||
+        moves != _moves) {
+      return copied;
+    }
+    _verifyTimer?.cancel();
+    _verifyTimer = Timer(beforeVerify, () {
+      if (mounted && shareText == text) focus = ReceivePageFocus.verify;
+    });
+    return true;
+  }
+
+  void showCopyFailed() {
+    const message = "Couldn't copy to the clipboard";
+    showMessageSnackbar(context, message);
+    // Screen readers don't read the snackbar overlay out by themselves.
+    SemanticsService.sendAnnouncement(
+      View.of(context),
+      message,
+      Directionality.of(context),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return CustomScrollView(
@@ -373,7 +479,13 @@ class _ReceiverPageState extends State<ReceivePage> {
         SliverToBoxAdapter(child: buildVerifyCard(context)),
         SliverToBoxAdapter(child: activityCard(context)),
         SliverSafeArea(
-          sliver: SliverPadding(padding: EdgeInsets.only(bottom: 4)),
+          // A bottom sheet does not move above the keyboard by itself, and the
+          // amount field and Copy / QR Code row must stay visible while typing.
+          sliver: SliverPadding(
+            padding: EdgeInsets.only(
+              bottom: 4 + MediaQuery.viewInsetsOf(context).bottom,
+            ),
+          ),
         ),
       ],
     );
@@ -383,103 +495,110 @@ class _ReceiverPageState extends State<ReceivePage> {
     final isFocused = focus == ReceivePageFocus.share;
     final theme = Theme.of(context);
 
-    final header = ListTile(
+    final addressName =
+        '${isChange ? 'Change' : 'Address'} #${_address?.index}';
+    Text addressLabel(String text) => Text(
+      text,
+      semanticsLabel: addressName,
+      style: monospaceTextStyle.copyWith(
+        decoration: isUsed ? TextDecoration.lineThrough : null,
+        decorationThickness: isUsed ? 3.0 : null,
+      ),
+    );
+    final openPicker = _address == null || isChange
+        ? null
+        : () => openAddressPicker(context, _address!);
+    final dropdownArrow = Icon(Icons.arrow_drop_down_rounded);
+    // The collapsed header shares its row with Copy again, and a narrow phone
+    // has no room there for the full chip. A receive address shortens to its
+    // number. A change address keeps its name, the only sign that it's change,
+    // and drops the dropdown arrow, since its chip can't open the picker. A
+    // ListTile's trailing widget can't grow past one line, so at large text
+    // sizes the label scales down to fit instead of wrapping onto a line that
+    // would be cut off.
+    TextButton addressPicker({required bool compact}) {
+      if (!compact) {
+        return TextButton.icon(
+          onPressed: openPicker,
+          label: addressLabel(addressName),
+          icon: dropdownArrow,
+        );
+      }
+      final label = FittedBox(
+        fit: BoxFit.scaleDown,
+        child: addressLabel(isChange ? addressName : '#${_address?.index}'),
+      );
+      if (isChange) return TextButton(onPressed: null, child: label);
+      return TextButton.icon(
+        onPressed: openPicker,
+        label: label,
+        icon: dropdownArrow,
+      );
+    }
+
+    // Copy moves the page on and collapses this card to its header, so the
+    // header keeps a way to copy again. It copies what the card's Copy copies,
+    // so a request goes out with its amount, and it's off while Copy is.
+    final shareText = this.shareText;
+    // The check shows only while the card still asks for what was copied. The
+    // user may pick another address, or change the amount, during the flash.
+    final copyJustHit = _flashed != null && _flashed == shareText;
+    final copyIcon = copyJustHit ? Icons.check_rounded : Icons.copy_rounded;
+    final copyIconColor = copyJustHit ? theme.colorScheme.primary : null;
+    final copyAgain = Tooltip(
+      message: 'Copy again',
+      // The icon carries the label, so a screen reader reads it once.
+      excludeFromSemantics: true,
+      child: IconButton(
+        onPressed: shareText == null ? null : () => copy(shareText),
+        icon: Icon(copyIcon, color: copyIconColor, semanticLabel: 'Copy again'),
+      ),
+    );
+    ListTile header({required bool collapsed}) => ListTile(
       shape: tileShape,
       contentPadding: tilePadding.copyWith(right: 8),
       title: Text('Share Address'),
-      trailing: TextButton.icon(
-        onPressed: _address == null || isChange
-            ? null
-            : () => openAddressPicker(context, _address!),
-        label: Text(
-          '${isChange ? 'Change' : 'Address'} #${_address?.index}',
-          style: monospaceTextStyle.copyWith(
-            decoration: isUsed ? TextDecoration.lineThrough : null,
-            decorationThickness: isUsed ? 3.0 : null,
-          ),
-        ),
-        icon: Icon(Icons.arrow_drop_down_rounded),
-      ),
+      trailing: collapsed
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth:
+                        MediaQuery.sizeOf(context).width *
+                        collapsedChipMaxWidthFraction,
+                  ),
+                  child: addressPicker(compact: true),
+                ),
+                copyAgain,
+              ],
+            )
+          : addressPicker(compact: false),
       onTap: switch (focus) {
         ReceivePageFocus.share => null,
         _ => () => focus = ReceivePageFocus.share,
       },
     );
-    final addressText = Text(
-      spacedHex(_address?.address.toString() ?? ''),
-      style: theme.textTheme.labelLarge?.copyWith(
-        fontFamily: monospaceTextStyle.fontFamily,
-        color: theme.colorScheme.onSurfaceVariant,
-      ),
-      textAlign: TextAlign.start,
-    );
-
-    final cardBody = Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Padding(
-          padding: tilePadding.copyWith(top: 20, bottom: 20),
-          child: addressText,
-        ),
-        Padding(
-          padding: EdgeInsets.symmetric(vertical: 12, horizontal: 20),
-          child: Row(
-            spacing: 12,
-            children: [
-              Expanded(
-                child: FilledButton.tonalIcon(
-                  onPressed: _address == null
-                      ? null
-                      : () async {
-                          const beforeVerify = Duration(milliseconds: 300);
-                          // Outlasts beforeVerify + cross-fade to avoid mid-transition flip.
-                          const copyRevert = Duration(milliseconds: 800);
-                          setState(() => _copyJustHit = true);
-                          _copyRevertTimer?.cancel();
-                          _copyRevertTimer = Timer(copyRevert, () {
-                            if (mounted) {
-                              setState(() => _copyJustHit = false);
-                            }
-                          });
-                          await copyToClipboardQuietly(
-                            _address!.address.toString(),
-                          );
-                          if (!mounted) return;
-                          markAddressShared(context, _address!);
-                          await Future.delayed(beforeVerify);
-                          if (!mounted) return;
-                          focus = ReceivePageFocus.verify;
-                        },
-                  label: Text(_copyJustHit ? 'Copied' : 'Copy'),
-                  icon: Icon(
-                    _copyJustHit ? Icons.check_rounded : Icons.copy_rounded,
-                    color: _copyJustHit
-                        ? Theme.of(context).colorScheme.primary
-                        : null,
-                  ),
-                ),
-              ),
-              Expanded(
-                child: FilledButton.tonalIcon(
-                  onPressed: _address == null
-                      ? null
-                      : () async => showAddressQr(context, _address!),
-                  label: Text('QR Code'),
-                  icon: Icon(Icons.qr_code_2_rounded),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
+    final address = _address;
+    final cardBody = address == null
+        ? const SizedBox.shrink()
+        : ReceiveShareBody(
+            address: address.address,
+            minNonDust: address.address.minimalNonDust(),
+            // Change addresses are never handed out, so never with a request.
+            allowAmount: !isChange,
+            onCopy: copyThenVerify,
+            onRequestChanged: (request) => setState(() => _request = request),
+            onShowQr: (data, amount) =>
+                showAddressQr(context, address, data, amount),
+          );
     final activeCard = Card.outlined(
       shape: cardShape(context),
       margin: sectionPadding,
       color: theme.colorScheme.surfaceContainerHigh,
       child: Column(
         mainAxisSize: MainAxisSize.min,
-        children: [header, cardBody],
+        children: [header(collapsed: false), cardBody],
       ),
     );
     final inactiveCard = Card.outlined(
@@ -487,7 +606,10 @@ class _ReceiverPageState extends State<ReceivePage> {
       // We cannot control the size of the `AnimatedGradientBorder` of the verify card.
       margin: focus == ReceivePageFocus.verify ? tilePadding : sectionPadding,
       color: theme.colorScheme.surfaceContainerLow,
-      child: Column(mainAxisSize: MainAxisSize.min, children: [header]),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [header(collapsed: true)],
+      ),
     );
     return AnimatedCrossFade(
       firstChild: activeCard,
@@ -669,56 +791,26 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   void markAddressShared(BuildContext context, AddressInfo address) async {
     // Only receive addresses are handed out.
-    if (isChange) return;
+    if (!address.external) return;
     final walletCtx = WalletContext.of(context)!;
     await walletCtx.wallet.markAddressShared(address.index);
-    updateToIndex(address.index);
+    // Refresh the card only if it still shows this address. The user may have
+    // picked another one meanwhile, and that choice stands.
+    if (address.index == _address?.index) updateToIndex(address.index);
   }
 
-  void showAddressQr(BuildContext context, AddressInfo address) async {
+  void showAddressQr(
+    BuildContext context,
+    AddressInfo address,
+    String data,
+    RequestedAmount? amount,
+  ) async {
     if (mounted) focus = ReceivePageFocus.share;
-    final theme = Theme.of(context).copyWith(
-      colorScheme: ColorScheme.fromSeed(
-        brightness: Brightness.light,
-        seedColor: seedColor,
-      ),
-    );
-    final img = addressQrImage(address);
     final isDone =
         await showDialog<bool>(
           context: context,
           barrierDismissible: true,
-          builder: (context) {
-            return Theme(
-              data: theme,
-              child: PopScope(
-                canPop: false,
-                child: Dialog(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: 580),
-                    child: SingleChildScrollView(
-                      padding: EdgeInsets.all(16),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: 28,
-                        children: [
-                          AspectRatio(
-                            aspectRatio: 1,
-                            child: PrettyQrView(qrImage: img),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(context, true),
-                            child: Text('Done'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            );
-          },
+          builder: (context) => ReceiveQrDialog(data: data, amount: amount),
         ) ??
         false;
     if (isDone) {
@@ -728,6 +820,7 @@ class _ReceiverPageState extends State<ReceivePage> {
   }
 
   void openAddressPicker(BuildContext context, AddressInfo address) {
+    _cancelMoveToVerify();
     final walletCtx = WalletContext.of(context)!;
     showBottomSheetOrDialog(
       context,
