@@ -13,6 +13,7 @@ class FullscreenDialogBody extends StatelessWidget {
     this.subtitle,
     this.leading,
     this.showClose = true,
+    this.onClose,
     required this.body,
   });
 
@@ -20,6 +21,10 @@ class FullscreenDialogBody extends StatelessWidget {
   final String? subtitle;
   final Widget? leading;
   final bool showClose;
+
+  /// What the close button does. Without it the button pops the route, which
+  /// skips the route's [PopScope]s.
+  final VoidCallback? onClose;
 
   /// Must be a sliver.
   final Widget body;
@@ -35,7 +40,12 @@ class FullscreenDialogBody extends StatelessWidget {
       physics: const ClampingScrollPhysics(),
       shrinkWrap: !isFullscreen,
       slivers: [
-        TopBarSliver(title: title, leading: leading, showClose: showClose),
+        TopBarSliver(
+          title: title,
+          leading: leading,
+          showClose: showClose,
+          onClose: onClose,
+        ),
         if (subtitleText != null && subtitleText.isNotEmpty)
           SliverToBoxAdapter(
             child: Padding(
@@ -79,6 +89,7 @@ class FullscreenDialogScaffold extends StatelessWidget {
     this.subtitle,
     this.leading,
     this.showClose = true,
+    this.onClose,
     required this.body,
     this.footer,
   });
@@ -87,6 +98,10 @@ class FullscreenDialogScaffold extends StatelessWidget {
   final String? subtitle;
   final Widget? leading;
   final bool showClose;
+
+  /// What the close button does. Without it the button pops the route, which
+  /// skips the route's [PopScope]s.
+  final VoidCallback? onClose;
   final Widget body;
   final Widget? footer;
 
@@ -103,6 +118,7 @@ class FullscreenDialogScaffold extends StatelessWidget {
             subtitle: subtitle,
             leading: leading,
             showClose: showClose,
+            onClose: onClose,
             body: body,
           ),
         ),

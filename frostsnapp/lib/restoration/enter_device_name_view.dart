@@ -6,11 +6,13 @@ class EnterDeviceNameView extends StatefulWidget {
   final DeviceId deviceId;
   final ValueChanged<bool>? onChanged;
   final ValueChanged<String> onSubmit;
+  final ValueChanged<String> onPreview;
 
   const EnterDeviceNameView({
     super.key,
     required this.deviceId,
     required this.onSubmit,
+    required this.onPreview,
     this.onChanged,
   });
 
@@ -48,6 +50,7 @@ class EnterDeviceNameViewState extends State<EnterDeviceNameView> {
           },
           onNameChanged: (name) => _currentName = name,
           onNamed: widget.onSubmit,
+          onPreview: widget.onPreview,
         ),
       ],
     );

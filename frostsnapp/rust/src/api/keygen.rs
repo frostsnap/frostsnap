@@ -25,16 +25,20 @@ pub struct _KeyGenState {
 /// user-typed name locally at the same moment it sends the keygen-finalize message to the
 /// device. Names for non-participants of the current keygen are silently dropped on the
 /// Rust side; empty / whitespace-only / over-long names are validated per entry and skipped.
+/// `generate_new_key` takes the same commits, and sends each device its name right before keygen
+/// starts.
 pub struct DeviceNameCommit {
     pub id: DeviceId,
     pub name: String,
 }
 
 impl super::coordinator::Coordinator {
+    /// Starts keygen on `devices`, each with its name. A name the device can't take comes back on
+    /// the stream as an abort.
     pub fn generate_new_key(
         &self,
         threshold: u16,
-        devices: Vec<DeviceId>,
+        devices: Vec<DeviceNameCommit>,
         key_name: String,
         network: BitcoinNetwork,
         event_stream: StreamSink<KeyGenState>,
@@ -56,5 +60,12 @@ impl super::coordinator::Coordinator {
     ) -> Result<AccessStructureRef> {
         self.0
             .finalize_keygen(keygen_id, encryption_key, device_names)
+    }
+
+    /// Cancels a keygen that won't be finalized on its own devices, and leaves every other
+    /// protocol alone. Returns false when there was nothing to cancel, as for a keygen that
+    /// already finalized.
+    pub fn cancel_keygen(&self, keygen_id: KeygenId) -> bool {
+        self.0.cancel_keygen(keygen_id)
     }
 }

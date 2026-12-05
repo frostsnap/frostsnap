@@ -426,13 +426,13 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         if (psbt == null) {
           showErrorSnackbar(
             context,
-            'Failed to attach signatures to PSBT: input ownership mismatch?',
+            'These signatures don\'t fit this PSBT. Cancel and load the PSBT again.',
           );
           return;
         }
         showMessageSnackbar(
           context,
-          'PSBT signed: ${psbt.serialize().length} bytes',
+          'The PSBT now has your signatures. Export it with the PSBT button.',
         );
       }
 
@@ -443,7 +443,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
         if (signatures == null) {
           showMessageSnackbar(
             context,
-            'PSBT saved: ${psbt.serialize().length} bytes',
+            'The app saved a copy of the PSBT for signing.',
           );
         }
       }
@@ -920,18 +920,22 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
       // Nothing broadcastable was produced, so there is nothing safe to send.
       if (mounted) {
         setState(() => isBroadcasting = false);
-        showErrorSnackbar(context, 'Cannot broadcast: $e');
+        showErrorSnackbar(
+          context,
+          'The signatures don\'t complete this transaction, so nothing was sent. '
+          '${displayExceptionMessage(e)}',
+        );
       }
       return;
     }
-    var broadcastError = '';
+    Object? broadcastError;
     final broadcasted = await walletCtx.wallet.superWallet
         .broadcastTx(masterAppkey: walletCtx.masterAppkey, tx: tx)
         .timeout(BROADCAST_TIMEOUT)
         .then<bool>(
           (_) => ssid != null,
           onError: (e) {
-            broadcastError = e.toString();
+            broadcastError = e;
             return false;
           },
         );
@@ -957,7 +961,9 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
       } else {
         showErrorSnackbar(
           context,
-          'Failed to broadcast transaction: $broadcastError',
+          broadcastError is TimeoutException
+              ? 'The transaction may still be sent. Check the wallet before you retry.'
+              : 'Broadcasting failed. ${displayExceptionMessage(broadcastError ?? '')}',
         );
         setState(() => isBroadcasting = false);
       }
@@ -1136,7 +1142,13 @@ Future<void> rebroadcastAction(
         .rebroadcast(txid: txid)
         .timeout(BROADCAST_TIMEOUT);
   } catch (e) {
-    showErrorSnackbar(context, 'Failed to rebroadcast transaction: $e');
+    showErrorSnackbar(
+      context,
+      e is TimeoutException
+          ? 'The server didn\'t answer in time. Try again in a minute.'
+          : 'The app couldn\'t rebroadcast the transaction. '
+                '${displayExceptionMessage(e)}',
+    );
   }
 }
 
@@ -1173,7 +1185,11 @@ void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
       try {
         await file.writeAsBytes(psbtBytes);
       } catch (e) {
-        showErrorSnackbar(context, 'Failed to save PSBT file: $e');
+        showErrorSnackbar(
+          context,
+          'The app couldn\'t save the PSBT file. Try another folder. '
+          '${displayExceptionMessage(e)}',
+        );
         return;
       }
       Navigator.pop(context);

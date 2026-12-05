@@ -62,10 +62,10 @@ void main() {
       a = Session([device(1), device(2)]);
       b = Session([device(1), device(3)]);
       await pumpEventQueue();
-      await a.controller.setDeviceName(deviceId(1), 'Alice');
-      await a.controller.setDeviceName(deviceId(2), 'Bob');
-      await b.controller.setDeviceName(deviceId(1), 'Zed');
-      await b.controller.setDeviceName(deviceId(3), 'Carol');
+      a.controller.setDeviceName(deviceId(1), 'Alice');
+      a.controller.setDeviceName(deviceId(2), 'Bob');
+      b.controller.setDeviceName(deviceId(1), 'Zed');
+      b.controller.setDeviceName(deviceId(3), 'Carol');
     });
 
     await tester.pumpWidget(_app(a.controller));
