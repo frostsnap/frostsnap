@@ -54,6 +54,7 @@ class DeviceIdentityArt extends StatelessWidget {
     super.key,
     required this.caseColor,
     required this.genuine,
+    this.look,
     this.focusable = true,
   });
 
@@ -62,13 +63,17 @@ class DeviceIdentityArt extends StatelessWidget {
     super.key,
     this.focusable = true,
   }) : caseColor = device.caseColor,
-       genuine = checkedGenuineStatus(device);
+       genuine = checkedGenuineStatus(device),
+       look = device.genuineLook;
 
   /// `null`, or a colour this build has no name for, draws the unknown-colour outline.
   final CaseColor? caseColor;
 
   /// `null` draws no badge and leaves nothing to tap.
   final GenuineStatus? genuine;
+
+  /// How [genuine] looks, when the device says more than its status does.
+  final GenuineLook? look;
 
   /// Whether keyboard focus stops on the art. Tapping and screen readers can reach it either way.
   final bool focusable;
@@ -100,7 +105,7 @@ class DeviceIdentityArt extends StatelessWidget {
       );
     }
 
-    final look = status.look;
+    final look = this.look ?? status.look;
     return Tooltip(
       message: '$colourLabel · ${look.label}',
       excludeFromSemantics: true,
@@ -109,7 +114,7 @@ class DeviceIdentityArt extends StatelessWidget {
         button: true,
         label: '$colourLabel, ${look.label}. Show genuine-check details',
         child: InkWell(
-          onTap: () => showGenuineExplanation(context, status),
+          onTap: () => showGenuineExplanation(context, status, look: look),
           canRequestFocus: focusable,
           customBorder: const RoundedRectangleBorder(
             borderRadius: BorderRadius.all(_tileRadius),
@@ -198,6 +203,38 @@ class _Badge extends StatelessWidget {
     ],
   );
 }
+
+/// A third-party signer's maker and model, shown under its name so it can be told apart from a
+/// Frostsnap device.
+class SignerMakerText extends StatelessWidget {
+  const SignerMakerText(this.signer, {super.key});
+
+  final SignerAnnouncement signer;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Text(
+      '${signer.maker} ${signer.model}',
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+      ),
+    );
+  }
+}
+
+/// [main] with [device]'s maker and model beneath it if it's a third-party signer.
+Widget withSignerMaker(ConnectedDevice device, Widget main) =>
+    switch (device.thirdParty) {
+      final signer? => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 2,
+        children: [main, SignerMakerText(signer)],
+      ),
+      null => main,
+    };
 
 /// A neutral card for one device: its art, then [main] in the remaining width, then [trailing].
 ///

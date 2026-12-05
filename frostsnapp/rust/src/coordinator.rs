@@ -20,6 +20,7 @@ use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
 use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
 use frostsnap_coordinator::persist::{Persist, Persisted, TakeStaged};
+use frostsnap_coordinator::signer_identity::SignerIdentity;
 use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::verify_address::{VerifyAddressProtocol, VerifyAddressProtocolState};
 use frostsnap_coordinator::wait_for_single_device::{
@@ -67,7 +68,7 @@ pub struct FfiCoordinator {
     ui_stack: Arc<Mutex<UiStack>>,
     pub(crate) usb_sender: UsbSender,
     firmware_bin: Option<ValidatedFirmwareBin>,
-    firmware_upgrade_progress: Arc<Mutex<Option<Box<dyn Sink<f32>>>>>,
+    firmware_upgrade_progress: Arc<Mutex<Option<StreamSink<f32>>>>,
     device_list: Arc<Mutex<DeviceList>>,
     device_list_stream: Arc<Mutex<Option<Box<dyn Sink<DeviceListUpdate>>>>>,
     // // persisted things
@@ -186,7 +187,7 @@ impl FfiCoordinator {
 
                 // check for firmware upgrade mode before locking anything else
                 let mut firmware_upgrade_progress_loop = firmware_upgrade_progress.lock().unwrap();
-                if let Some(firmware_upgrade_pogress) = &mut *firmware_upgrade_progress_loop {
+                if let Some(firmware_upgrade_pogress) = firmware_upgrade_progress_loop.take() {
                     // We're in a firmware upgrade.
                     // Do the firmware upgrade and then carry on as usual
                     let mut error = Ok(());
@@ -195,7 +196,7 @@ impl FfiCoordinator {
                             for progress in progress_iter {
                                 match progress {
                                     Ok(progress) => {
-                                        firmware_upgrade_pogress.send(progress);
+                                        let _ = firmware_upgrade_pogress.add(progress);
                                     }
                                     Err(e) => {
                                         error = Err(e);
@@ -205,11 +206,13 @@ impl FfiCoordinator {
                             }
                         }
                         Err(e) => {
+                            // Refused before anything was written, so the devices are still
+                            // waiting to enter upgrade mode. Let them go.
+                            usb_sender.send_cancel_all();
                             error = Err(e);
                         }
                     }
 
-                    *firmware_upgrade_progress_loop = None;
                     match error {
                         Ok(_) => {
                             event!(Level::INFO, "firmware upgrade completed")
@@ -220,6 +223,8 @@ impl FfiCoordinator {
                                 error = e.to_string(),
                                 "firmware upgrade error'd out"
                             );
+                            // The app shows why it stopped rather than a generic failure.
+                            let _ = firmware_upgrade_pogress.add_error(e);
                         }
                     }
                 }
@@ -243,13 +248,13 @@ impl FfiCoordinator {
                         match change {
                             DeviceChange::Connected {
                                 id,
-                                firmware_digest,
+                                identity: SignerIdentity::Frostsnap(firmware),
                                 ..
                             } => {
                                 if let Some(g) = &mut genuine {
                                     if let Some(request) = g.MUTATE_NO_PERSIST().connected(
                                         id,
-                                        FirmwareVersion::new(firmware_digest),
+                                        firmware,
                                         &mut rand::thread_rng(),
                                     ) {
                                         usb_sender
@@ -257,6 +262,8 @@ impl FfiCoordinator {
                                     }
                                 }
                             }
+                            // A third-party signer can never be genuine, so it is never challenged.
+                            DeviceChange::Connected { .. } => {}
                             DeviceChange::Registered { id, .. } => {
                                 let pending = coordinator.pending_physical_consolidations(id);
                                 if !pending.is_empty() {
@@ -608,10 +615,10 @@ impl FfiCoordinator {
         let ui_protocol = {
             let device_list = self.device_list.lock().unwrap();
 
-            let devices: HashMap<DeviceId, FirmwareVersion> = device_list
+            let devices: HashMap<DeviceId, SignerIdentity> = device_list
                 .devices()
                 .into_iter()
-                .map(|device| (device.id, device.firmware))
+                .filter_map(|device| Some((device.id, device.identity()?)))
                 .collect();
 
             let need_upgrade = device_list
@@ -621,8 +628,14 @@ impl FfiCoordinator {
                 .map(|device| device.id)
                 .collect();
 
-            let ui_protocol =
-                FirmwareUpgradeProtocol::new(devices, need_upgrade, firmware_bin, sink);
+            let usb_sender = self.usb_sender.clone();
+            let ui_protocol = FirmwareUpgradeProtocol::new(
+                devices,
+                need_upgrade,
+                move || usb_sender.chained_signers(),
+                firmware_bin,
+                sink,
+            );
             ui_protocol.emit_state();
             ui_protocol
         };
@@ -672,7 +685,7 @@ impl FfiCoordinator {
         }
     }
 
-    pub fn enter_firmware_upgrade_mode(&self, sink: impl Sink<f32>) -> Result<()> {
+    pub fn enter_firmware_upgrade_mode(&self, sink: StreamSink<f32>) -> Result<()> {
         match &mut *self.firmware_upgrade_progress.lock().unwrap() {
             Some(_) => {
                 event!(
@@ -683,7 +696,7 @@ impl FfiCoordinator {
                     "trierd to enter firmware upgrade mode while already in an upgrade"
                 ));
             }
-            progress => *progress = Some(Box::new(sink)),
+            progress => *progress = Some(sink),
         }
         Ok(())
     }
@@ -1169,14 +1182,14 @@ impl FfiCoordinator {
         encryption_key: SymmetricKey,
         sink: impl Sink<CheckBackupState>,
     ) -> Result<()> {
-        let firmware = self
+        let features = self
             .device_list
             .lock()
             .unwrap()
             .devices()
             .into_iter()
             .find(|d| d.id == device_id)
-            .map(|d| d.firmware)
+            .map(|d| d.features())
             .ok_or_else(|| anyhow!("device not connected"))?;
 
         let proto = CheckBackupProtocol::new(
@@ -1185,7 +1198,7 @@ impl FfiCoordinator {
             access_structure_ref,
             share_index,
             encryption_key,
-            firmware,
+            features,
             sink,
         )?;
         self.start_protocol(proto);

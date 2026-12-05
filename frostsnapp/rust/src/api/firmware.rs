@@ -30,7 +30,7 @@ impl Coordinator {
     }
 
     pub fn enter_firmware_upgrade_mode(&self, progress: StreamSink<f32>) -> Result<()> {
-        self.0.enter_firmware_upgrade_mode(SinkWrap(progress))
+        self.0.enter_firmware_upgrade_mode(progress)
     }
 }
 
@@ -60,7 +60,11 @@ pub struct _FirmwareVersion {
 pub enum _FirmwareUpgradeEligibility {
     UpToDate,
     CanUpgrade,
-    CannotUpgrade { reason: String },
+    CannotUpgrade {
+        reason: String,
+    },
+    /// A third-party signer: never upgraded, and as good as up to date.
+    NotApplicable,
 }
 
 #[frb(external)]

@@ -36,6 +36,13 @@ extension GenuineStatusExt on GenuineStatus {
   (String, String) get explanation => look.explanation;
 }
 
+extension ConnectedDeviceGenuineLook on ConnectedDevice {
+  /// How [genuine] looks on this device. Another maker's signer can't take the check whatever
+  /// software it runs, so it is plainly unverified, never "update to verify".
+  GenuineLook get genuineLook =>
+      thirdParty != null ? GenuineLook.unverified : genuine.look;
+}
+
 extension GenuineLookExt on GenuineLook {
   IconData get icon => switch (this) {
     GenuineLook.genuine => Icons.verified_rounded,
@@ -84,9 +91,15 @@ extension GenuineLookExt on GenuineLook {
 }
 
 /// Explains what a genuine status means. Kept in-app rather than linking out, in
-/// keeping with the other explainers here.
-void showGenuineExplanation(BuildContext context, GenuineStatus status) {
-  final (title, body) = status.explanation;
+/// keeping with the other explainers here. [look] overrides how [status] looks, as
+/// [ConnectedDeviceGenuineLook.genuineLook] does for a third-party signer.
+void showGenuineExplanation(
+  BuildContext context,
+  GenuineStatus status, {
+  GenuineLook? look,
+}) {
+  final shown = look ?? status.look;
+  final (title, body) = shown.explanation;
   showDialog<void>(
     context: context,
     builder: (context) {
@@ -96,8 +109,8 @@ void showGenuineExplanation(BuildContext context, GenuineStatus status) {
         child: AlertDialog(
           constraints: dialogConstraints,
           icon: Icon(
-            status.icon,
-            color: status.color(theme.colorScheme),
+            shown.icon,
+            color: shown.color(theme.colorScheme),
             size: 28,
           ),
           title: Text(title),
@@ -111,7 +124,10 @@ void showGenuineExplanation(BuildContext context, GenuineStatus status) {
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
               ),
-              if (status case GenuineStatus_Genuine(:final certificate)) ...[
+              // Only a genuine look shows a certificate, whatever the status says.
+              if (status case GenuineStatus_Genuine(
+                :final certificate,
+              ) when shown == GenuineLook.genuine) ...[
                 const SizedBox(height: 16),
                 CertificateDetails(certificate: certificate),
               ],
@@ -135,7 +151,8 @@ void showGenuineExplanation(BuildContext context, GenuineStatus status) {
 /// in: with no check attempted, any badge — even a neutral one — would imply we
 /// looked.
 class GenuineBadge extends StatelessWidget {
-  const GenuineBadge({super.key, required this.status});
+  GenuineBadge({super.key, required this.status, GenuineLook? look})
+    : look = look ?? status.look;
 
   /// Tracks a device by id, repainting as its status resolves. Use this on screens
   /// that only hold a [DeviceId]: the status arrives asynchronously, so a one-shot
@@ -147,20 +164,21 @@ class GenuineBadge extends StatelessWidget {
         (device) => device.id == id,
       );
       if (device == null) return const SizedBox.shrink();
-      return GenuineBadge(status: device.genuine);
+      return GenuineBadge(status: device.genuine, look: device.genuineLook);
     },
   );
 
   final GenuineStatus status;
+  final GenuineLook look;
 
   @override
   Widget build(BuildContext context) {
     if (!genuineCheckEnabled) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
-    final color = status.color(scheme);
+    final color = look.color(scheme);
 
     return InkWell(
-      onTap: () => showGenuineExplanation(context, status),
+      onTap: () => showGenuineExplanation(context, status, look: look),
       borderRadius: BorderRadius.circular(20),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
@@ -172,10 +190,10 @@ class GenuineBadge extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(status.icon, size: 14, color: color),
+            Icon(look.icon, size: 14, color: color),
             const SizedBox(width: 4),
             Text(
-              status.label,
+              look.label,
               style: TextStyle(
                 color: color,
                 fontSize: 11,
