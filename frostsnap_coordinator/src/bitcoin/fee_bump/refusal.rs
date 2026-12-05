@@ -21,9 +21,17 @@ pub enum BumpRefusal {
     FeeUnknown,
     /// It pays nobody outside this wallet, so there is no payment to cancel.
     NothingToCancel,
+    /// It spends a coin the user froze. Signing refuses any transaction that spends a frozen
+    /// coin, a replacement included.
+    SpendsFrozenCoin,
+    /// It pays a coin the user froze. A replacement has a new txid, so the coin and its freeze
+    /// would be gone.
+    PaysFrozenCoin,
     /// None of its outputs is an unspent coin of this wallet, so there is nothing for a child to
     /// spend.
     NoCoinToSpend,
+    /// Every unspent coin of this wallet among its outputs is frozen, and a child would spend one.
+    CoinsFrozen,
     /// It is version 3 (BIP431), which nodes allow only one pending parent or one pending child,
     /// and it already has one.
     VersionThreeLimit,
@@ -53,8 +61,19 @@ impl fmt::Display for BumpRefusal {
                 "This wallet can't tell what fee this transaction pays, because it doesn't know \
                  every coin the transaction spends."
             }
+            BumpRefusal::SpendsFrozenCoin => {
+                "This transaction spends a frozen coin, so this wallet won't sign a replacement."
+            }
+            BumpRefusal::PaysFrozenCoin => {
+                "This transaction pays a coin you froze, and a replacement would end the \
+                 freeze. Unfreeze the coin on the Coins page first."
+            }
             BumpRefusal::NoCoinToSpend => {
                 "None of this transaction's outputs is an unspent coin of this wallet."
+            }
+            BumpRefusal::CoinsFrozen => {
+                "Every unspent coin this transaction pays to this wallet is frozen. Unfreeze one \
+                 on the Coins page to speed up the transaction."
             }
             BumpRefusal::VersionThreeLimit => {
                 "This is a version 3 transaction that already has another pending transaction \
@@ -80,7 +99,8 @@ pub enum FeeBumpError {
     FeerateTooLow {
         paying: f64,
     },
-    /// The change and the wallet's confirmed coins are `missing` sats short of the higher fee.
+    /// The change and the wallet's confirmed coins that aren't frozen are `missing` sats short of
+    /// the higher fee.
     InsufficientFunds {
         missing: u64,
     },
@@ -129,8 +149,8 @@ impl fmt::Display for FeeBumpError {
             ),
             FeeBumpError::InsufficientFunds { missing } => write!(
                 f,
-                "The change and your confirmed coins are {missing} sat short of this fee. Pick \
-                 a lower feerate."
+                "The change and your confirmed coins that aren't frozen are {missing} sat short \
+                 of this fee. Pick a lower feerate."
             ),
             FeeBumpError::TooManyInputs { inputs, max_inputs } => write!(
                 f,

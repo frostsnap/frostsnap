@@ -4,11 +4,12 @@
 //! Freezing keeps a coin apart. A coin of known provenance the user does not want linked to the
 //! rest, dust sent to trace them, savings set aside — spending any of them alongside other coins
 //! links them on-chain, irreversibly. So a frozen coin is not spent until the user unfreezes it:
-//! automatic coin selection, the gap-stranded rescue and whole-wallet consolidation all leave it
-//! where it is, a plan that names it is refused, and so is a PSBT that spends it (see
-//! [`CoordSuperWallet::template_from_psbt`]) or a built transaction about to start signing (see
-//! [`CoordSuperWallet::frozen_input`]). A signing session already under way when a coin is frozen
-//! is left as it is: the devices have its transaction, and the user can cancel it.
+//! automatic coin selection, the gap-stranded rescue, whole-wallet consolidation and fee bumps
+//! (see [`super::fee_bump`]) all leave it where it is, a plan that names it is refused, and so is
+//! a PSBT that spends it (see [`CoordSuperWallet::template_from_psbt`]) or a built transaction
+//! about to start signing (see [`CoordSuperWallet::frozen_input`]). A signing session already
+//! under way when a coin is frozen is left as it is: the devices have its transaction, and the
+//! user can cancel it.
 //!
 //! Freezing is a preference of this app's database and nothing else. It is not part of a key's
 //! backup and is not shared with another coordinator holding the same key: restore the key
