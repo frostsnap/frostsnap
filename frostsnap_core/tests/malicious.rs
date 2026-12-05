@@ -4,16 +4,127 @@ use env::TestEnv;
 use frostsnap_core::coordinator::{BeginKeygen, CoordinatorSend};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::message::{
-    keygen::DeviceKeygen, CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage,
-    Keygen,
+    keygen::{self, DeviceKeygen},
+    CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage, Keygen,
 };
-use frostsnap_core::WireSignTask;
+use frostsnap_core::{DeviceId, KeygenId, WireSignTask};
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
 use crate::common::{Run, Send};
 mod common;
 mod env;
+
+/// An id with a valid prefix whose x coordinate (zero) isn't on the curve. Only a broken or
+/// malicious device can announce an id like this.
+fn invalid_device_id() -> DeviceId {
+    let mut bytes = [0u8; 33];
+    bytes[0] = 0x02;
+    let device_id = DeviceId(bytes);
+    assert!(device_id.try_pubkey().is_none());
+    device_id
+}
+
+/// No key exists to encrypt the invalid device's share to, so the coordinator must refuse to start
+/// rather than encrypt the share to a key anyone can read.
+#[test]
+fn coordinator_refuses_keygen_with_invalid_device_id() {
+    let mut test_rng = ChaCha20Rng::from_seed([45u8; 32]);
+    let mut run = Run::generate(2, &mut test_rng);
+    let mut devices = run.device_vec();
+    devices.push(invalid_device_id());
+    let begin = BeginKeygen::new(devices, 2, "test".into(), KeyPurpose::Test, &mut test_rng);
+    let keygen_id = begin.keygen_id;
+
+    let error = run
+        .coordinator
+        .begin_keygen(begin, &mut test_rng)
+        .expect_err("a keygen with an invalid device id must not start")
+        .to_string();
+    assert!(error.contains("is not a valid point"), "{error}");
+
+    // Nothing was left pending, so the same keygen id starts cleanly with only the real devices.
+    let begin = BeginKeygen::new_with_id(
+        run.device_vec(),
+        2,
+        "test".into(),
+        KeyPurpose::Test,
+        keygen_id,
+    );
+    let send = run.coordinator.begin_keygen(begin, &mut test_rng).unwrap();
+    run.extend(send);
+    run.run_until_finished(&mut TestEnv::default(), &mut test_rng)
+        .unwrap();
+    assert_eq!(run.coordinator.iter_keys().count(), 1);
+}
+
+/// A device must not answer a keygen that lists an invalid id, because its answer would carry a
+/// share for that id encrypted to a key anyone can read.
+#[test]
+fn device_refuses_keygen_with_invalid_device_id() {
+    use schnorr_fun::fun::{KeyPair, Scalar};
+    let mut test_rng = ChaCha20Rng::from_seed([46u8; 32]);
+    let mut run = Run::generate(1, &mut test_rng);
+    let device_id = run.device_vec()[0];
+    let begin = keygen::Begin {
+        keygen_id: KeygenId::from_bytes([7u8; 16]),
+        devices: vec![device_id, invalid_device_id()],
+        threshold: 2,
+        key_name: "test".into(),
+        purpose: KeyPurpose::Test,
+        coordinator_public_keys: vec![KeyPair::new(Scalar::random(&mut test_rng)).public_key()],
+    };
+
+    let error = run
+        .device(device_id)
+        .recv_coordinator_message(begin.into(), &mut test_rng)
+        .expect_err("a device must not answer a keygen with an invalid device id")
+        .to_string();
+    assert!(error.contains("is not a valid point"), "{error}");
+}
+
+/// A certificate from an id that isn't a point gets refused without a panic, and the keygen it
+/// names carries on.
+#[test]
+fn coordinator_refuses_keygen_certificate_from_invalid_device_id() {
+    let mut test_rng = ChaCha20Rng::from_seed([47u8; 32]);
+    let mut run = Run::generate(2, &mut test_rng);
+    let begin = BeginKeygen::new(
+        run.device_vec(),
+        2,
+        "test".into(),
+        KeyPurpose::Test,
+        &mut test_rng,
+    );
+    let send = run.coordinator.begin_keygen(begin, &mut test_rng).unwrap();
+    run.extend(send);
+
+    let mut refused = None;
+    run.run_until(&mut TestEnv::default(), &mut test_rng, |run| {
+        let certify = run.message_queue.iter().find_map(|send| match send {
+            Send::DeviceToCoordinator {
+                message: message @ DeviceToCoordinatorMessage::KeyGen(DeviceKeygen::Certify { .. }),
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        });
+        if let (None, Some(certify)) = (&refused, certify) {
+            refused = Some(
+                run.coordinator
+                    .recv_device_message(invalid_device_id(), certify),
+            );
+        }
+        false
+    })
+    .unwrap();
+
+    let error = refused
+        .expect("the devices sent certificates")
+        .expect_err("a certificate from an invalid device id must be refused")
+        .to_string();
+    assert!(error.contains("is not a valid point"), "{error}");
+    assert_eq!(run.coordinator.iter_keys().count(), 1);
+}
 
 /// Models a coordinator maliciously replacing a public polynomial contribution and providing a
 /// correct share under that malicious polynomial. The device that has had their share replaced

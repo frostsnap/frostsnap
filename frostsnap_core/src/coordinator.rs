@@ -735,6 +735,14 @@ impl FrostCoordinator {
                 keygen_id,
                 vrf_cert,
             }) => {
+                // `begin_keygen` checked every member's id, so an id that isn't a point can't be a
+                // member. Refusing it before `take_entry` leaves the keygen's state alone.
+                let from_key = from.try_pubkey().ok_or_else(|| {
+                    Error::coordinator_invalid_message(
+                        message_kind,
+                        "device id is not a valid point",
+                    )
+                })?;
                 let mut outgoing = vec![];
                 let (state, entry) = self.pending_keygens.take_entry(keygen_id);
 
@@ -742,7 +750,7 @@ impl FrostCoordinator {
                     Some(KeyGenState::WaitingForCertificates(mut state)) => {
                         // Store device output and its certificate
                         state.certifier
-                            .receive_certificate(from.pubkey(), vrf_cert)
+                            .receive_certificate(from_key, vrf_cert)
                             .map_err(|_| {
                                 Error::coordinator_invalid_message(
                                     message_kind,
@@ -843,19 +851,18 @@ impl FrostCoordinator {
                                     state.devices_in_order.len(),
                                     "chilldkg receiver count must match devices_in_order"
                                 );
-                                let device_to_share_index: BTreeMap<DeviceId, ShareIndex> = state
-                                    .devices_in_order
-                                    .iter()
-                                    .zip(verified_agg_input.receiver_keys())
-                                    .map(|(device, (share_index, receiver_key))| {
-                                        assert_eq!(
-                                            device.pubkey(),
-                                            receiver_key,
-                                            "device order must match keygen receiver order"
-                                        );
-                                        (*device, share_index)
-                                    })
-                                    .collect();
+                                let Some(device_to_share_index) = share_index_by_device(
+                                    &state.devices_in_order,
+                                    verified_agg_input.receiver_keys(),
+                                ) else {
+                                    // Like the refusals above, this keeps the keygen's state
+                                    // instead of silently dropping the whole keygen.
+                                    entry.insert(KeyGenState::WaitingForAcks(state));
+                                    return Err(Error::coordinator_invalid_message(
+                                        message_kind,
+                                        "a keygen member's device id is not a valid point",
+                                    ));
+                                };
 
                                 entry.insert(KeyGenState::NeedsFinalize(KeyGenNeedsFinalize {
                                     root_shared_key,
@@ -1010,7 +1017,16 @@ impl FrostCoordinator {
                 "caller needs to ensure that threshold < devices.len(). Tried {threshold}-of-{n_devices}",
             );
         }
-        let receiver_keys: Vec<Point> = devices_in_order.iter().map(|d| d.pubkey()).collect();
+        let receiver_keys = devices_in_order
+            .iter()
+            .map(|device| {
+                device.try_pubkey().ok_or_else(|| {
+                    ActionError::StateInconsistent(format!(
+                        "device id {device} is not a valid point"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<Point>, _>>()?;
         let schnorr = schnorr_fun::new_with_deterministic_nonces::<Sha256>();
 
         let coordinator_public_keys = vec![coordinator_keypair.public_key()];
@@ -1787,6 +1803,28 @@ pub enum KeyGenState {
     NeedsFinalize(KeyGenNeedsFinalize),
 }
 
+/// Pairs each keygen member with its share index, or `None` if a member's id isn't a point.
+///
+/// `begin_keygen` keeps such ids out of every keygen, so `None` means that check was bypassed. A
+/// refusal is still better than a panic.
+fn share_index_by_device(
+    devices_in_order: &[DeviceId],
+    receiver_keys: impl Iterator<Item = (ShareIndex, Point)>,
+) -> Option<BTreeMap<DeviceId, ShareIndex>> {
+    devices_in_order
+        .iter()
+        .zip(receiver_keys)
+        .map(|(device, (share_index, receiver_key))| {
+            let device_key = device.try_pubkey()?;
+            assert_eq!(
+                device_key, receiver_key,
+                "device order must match keygen receiver order"
+            );
+            Some((*device, share_index))
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, bincode::Encode, bincode::Decode, PartialEq)]
 pub struct CoordAccessStructure {
     app_shared_key: Xpub<SharedKey>,
@@ -2144,5 +2182,34 @@ impl IntoIterator for SendFinalizeKeygen {
             .into(),
             destinations: self.devices.into_iter().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// No public API can put an id that isn't a point into a keygen, so this checks the Ack
+    /// handler's mapping directly.
+    #[test]
+    fn share_index_by_device_refuses_an_id_that_is_not_a_point() {
+        let (key_a, key_b) = (g!(2 * G).normalize(), g!(3 * G).normalize());
+        let (index_a, index_b) = (s!(1).public(), s!(2).public());
+        let receiver_keys = [(index_a, key_a), (index_b, key_b)];
+        let (device_a, device_b) = (DeviceId::new(key_a), DeviceId::new(key_b));
+        let mut not_a_point = [0u8; 33];
+        not_a_point[0] = 0x02;
+
+        assert_eq!(
+            share_index_by_device(&[device_a, device_b], receiver_keys.into_iter()),
+            Some(BTreeMap::from([(device_a, index_a), (device_b, index_b)]))
+        );
+        assert_eq!(
+            share_index_by_device(
+                &[device_a, DeviceId(not_a_point)],
+                receiver_keys.into_iter()
+            ),
+            None
+        );
     }
 }
