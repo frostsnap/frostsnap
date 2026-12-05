@@ -221,6 +221,10 @@ impl Fixture {
     pub(super) fn commit(&mut self, plan: &FeeBumpPlan) -> Result<TransactionTemplate> {
         self.wallet.commit_fee_bump(plan, [])
     }
+
+    pub(super) fn freeze(&mut self, coin: OutPoint) {
+        self.wallet.set_coin_frozen(self.key, coin, true).unwrap();
+    }
 }
 
 /// The template as broadcast, witnessed by 64-byte signatures.
@@ -1372,6 +1376,218 @@ fn commit_refuses_a_child_whose_planned_coin_was_spent_while_another_remains() {
         &[OutPoint::new(txid, 0)],
         vec![Fixture::payment(29_000)],
     ));
+    assert_eq!(f.options(txid).cpfp, Ok(()));
+
+    assert!(f.commit(&plan).is_err());
+}
+
+/// Our send of 19,500 from a 20,000 coin at 1 sat/vB, whose 358 sat of change can't pay a bump
+/// to 10 sat/vB alone.
+fn send_short_of_change(f: &mut Fixture, coin: OutPoint) -> Txid {
+    let original = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(358, f.change_spk(0)),
+            Fixture::payment(19_500),
+        ],
+    );
+    f.broadcast(original)
+}
+
+/// A pending send of ours paying the 30,000 sat output 0 to our change and the 19,716 sat output
+/// 1 to our own receive address, so a child has two coins of ours to choose from.
+fn send_with_two_coins_back(f: &mut Fixture) -> Txid {
+    let coin = f.fund(100_000);
+    let parent = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(30_000, f.change_spk(0)),
+            Fixture::txout(19_716, f.receive_spk(5)),
+            Fixture::payment(50_000),
+        ],
+    );
+    f.broadcast(parent)
+}
+
+#[test]
+fn a_bump_never_adds_a_frozen_coin_however_large() {
+    let mut f = Fixture::new();
+    let coin = f.fund(20_000);
+    let frozen = f.fund(500_000);
+    let thawed = f.fund(50_000);
+    let txid = send_short_of_change(&mut f, coin);
+    f.freeze(frozen);
+
+    let plan = f.increase_fee(txid, 10.0).unwrap();
+    let spent = signed(&f.commit(&plan).unwrap())
+        .input
+        .iter()
+        .map(|txin| txin.previous_output)
+        .collect::<Vec<_>>();
+    assert_eq!(spent, vec![coin, thawed]);
+
+    f.freeze(thawed);
+    let err = f.increase_fee(txid, 10.0).unwrap_err();
+    assert!(
+        matches!(refusal(&err), FeeBumpError::InsufficientFunds { .. }),
+        "only frozen coins could pay, so the bump is short"
+    );
+}
+
+#[test]
+fn commit_refuses_a_plan_whose_added_coin_was_frozen() {
+    let mut f = Fixture::new();
+    let coin = f.fund(20_000);
+    let big = f.fund(50_000);
+    let txid = send_short_of_change(&mut f, coin);
+    let plan = f.increase_fee(txid, 10.0).unwrap();
+    f.freeze(big);
+
+    assert!(f.commit(&plan).is_err());
+}
+
+#[test]
+fn a_transaction_that_spends_a_frozen_coin_is_neither_replaced_nor_canceled() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    // Frozen before the spend, as when a freeze lands while the transaction is being signed.
+    f.freeze(coin);
+    let original = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(49_716, f.change_spk(0)),
+            Fixture::payment(50_000),
+        ],
+    );
+    let txid = f.broadcast(original);
+
+    let options = f.options(txid);
+    assert_eq!(options.increase_fee, Err(BumpRefusal::SpendsFrozenCoin));
+    assert_eq!(options.cancel, Err(BumpRefusal::SpendsFrozenCoin));
+    assert_eq!(options.cpfp, Ok(()), "a child spends the change");
+    for err in [
+        f.increase_fee(txid, 5.0).unwrap_err(),
+        f.cancel(txid, 5.0).unwrap_err(),
+    ] {
+        assert_eq!(
+            refusal(&err),
+            FeeBumpError::Refused(BumpRefusal::SpendsFrozenCoin)
+        );
+    }
+}
+
+#[test]
+fn a_transaction_that_pays_a_frozen_coin_is_neither_replaced_nor_canceled() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    f.freeze(OutPoint::new(txid, 0));
+
+    let options = f.options(txid);
+    assert_eq!(options.increase_fee, Err(BumpRefusal::PaysFrozenCoin));
+    assert_eq!(options.cancel, Err(BumpRefusal::PaysFrozenCoin));
+    for err in [
+        f.increase_fee(txid, 5.0).unwrap_err(),
+        f.cancel(txid, 5.0).unwrap_err(),
+    ] {
+        assert_eq!(
+            refusal(&err),
+            FeeBumpError::Refused(BumpRefusal::PaysFrozenCoin)
+        );
+    }
+}
+
+#[test]
+fn commit_refuses_a_replacement_whose_change_was_frozen() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    let increase_fee = f.increase_fee(txid, 5.0).unwrap();
+    let cancel = f.cancel(txid, 5.0).unwrap();
+    f.freeze(OutPoint::new(txid, 0));
+
+    assert!(f.commit(&increase_fee).is_err());
+    assert!(f.commit(&cancel).is_err());
+}
+
+#[test]
+fn a_freeze_never_hides_a_refusal_no_unfreeze_lifts() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    // The change is frozen and then spent by a child, as when the freeze lands while the child is
+    // being signed.
+    f.freeze(OutPoint::new(txid, 0));
+    f.broadcast(Fixture::spend(
+        &[OutPoint::new(txid, 0)],
+        vec![Fixture::payment(49_000)],
+    ));
+    let coin = f.fund(100_000);
+    let mut quiet = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(49_716, f.change_spk(1)),
+            Fixture::payment(50_000),
+        ],
+    );
+    quiet.input[0].sequence = Sequence::MAX;
+    let quiet = f.broadcast(quiet);
+    f.freeze(OutPoint::new(quiet, 0));
+    let coin = f.fund(100_000);
+    let consolidation = Fixture::spend(&[coin], vec![Fixture::txout(99_800, f.change_spk(2))]);
+    let consolidation = f.broadcast(consolidation);
+    f.freeze(OutPoint::new(consolidation, 0));
+    // The sender's coin is one the wallet never learned the value of.
+    let incoming = f.incoming(50_000);
+    f.freeze(incoming);
+
+    assert_eq!(
+        f.options(txid).increase_fee,
+        Err(BumpRefusal::HasDescendants)
+    );
+    assert_eq!(
+        f.options(quiet).increase_fee,
+        Err(BumpRefusal::DoesNotSignal)
+    );
+    let options = f.options(consolidation);
+    assert_eq!(options.cancel, Err(BumpRefusal::NothingToCancel));
+    assert_eq!(options.increase_fee, Err(BumpRefusal::PaysFrozenCoin));
+    let err = f.cancel(consolidation, 5.0).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::Refused(BumpRefusal::NothingToCancel)
+    );
+    assert_eq!(f.options(incoming.txid).cpfp, Err(BumpRefusal::FeeUnknown));
+}
+
+#[test]
+fn a_child_spends_the_largest_coin_of_ours_that_is_not_frozen() {
+    let mut f = Fixture::new();
+    let txid = send_with_two_coins_back(&mut f);
+    f.freeze(OutPoint::new(txid, 0));
+
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    let child = signed(&f.commit(&plan).unwrap());
+    assert_eq!(child.input[0].previous_output, OutPoint::new(txid, 1));
+}
+
+#[test]
+fn a_transaction_whose_coins_of_ours_are_all_frozen_takes_no_child() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    f.freeze(OutPoint::new(txid, 0));
+
+    assert_eq!(f.options(txid).cpfp, Err(BumpRefusal::CoinsFrozen));
+    let err = f.cpfp(txid, 10.0).unwrap_err();
+    assert_eq!(
+        refusal(&err),
+        FeeBumpError::Refused(BumpRefusal::CoinsFrozen)
+    );
+}
+
+#[test]
+fn commit_refuses_a_child_whose_planned_coin_was_frozen_while_another_remains() {
+    let mut f = Fixture::new();
+    let txid = send_with_two_coins_back(&mut f);
+    let plan = f.cpfp(txid, 10.0).unwrap();
+    f.freeze(OutPoint::new(txid, 0));
     assert_eq!(f.options(txid).cpfp, Ok(()));
 
     assert!(f.commit(&plan).is_err());

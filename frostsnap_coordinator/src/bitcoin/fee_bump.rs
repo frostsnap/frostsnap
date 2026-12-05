@@ -26,7 +26,7 @@ pub use plan::{FeeBumpKind, FeeBumpPlan};
 use plan::{PlannedInput, PlannedOutput};
 pub use refusal::{BumpRefusal, FeeBumpError};
 
-use super::wallet::CoordSuperWallet;
+use super::{coins::bip32_path, wallet::CoordSuperWallet};
 use anyhow::{anyhow, Result};
 use bdk_chain::{
     bitcoin::{
@@ -117,13 +117,16 @@ impl CoordSuperWallet {
     pub fn fee_bump_options(&mut self, master_appkey: MasterAppkey, txid: Txid) -> FeeBumpOptions {
         self.lazily_initialize_key(master_appkey);
         let live = self.live_txs();
-        let replaceable = self.replaceable_in(&live, master_appkey, txid);
-        let cancel = match &replaceable {
-            Ok(original) => self.check_pays_out(master_appkey, original),
-            Err(refusal) => Err(*refusal),
+        let (increase_fee, cancel) = match self.replaceable_in(&live, master_appkey, txid) {
+            Ok(original) => {
+                let unfrozen = self.check_unfrozen(&original);
+                let cancel = self.check_pays_out(master_appkey, &original).and(unfrozen);
+                (unfrozen, cancel)
+            }
+            Err(refusal) => (Err(refusal), Err(refusal)),
         };
         FeeBumpOptions {
-            increase_fee: replaceable.map(|_| ()),
+            increase_fee,
             cancel,
             cpfp: self.cpfp_parent_in(&live, master_appkey, txid).map(|_| ()),
         }
@@ -228,29 +231,17 @@ impl CoordSuperWallet {
             .collect()
     }
 
-    /// This key's unspent coins a transaction may spend now, each with whether it confirmed. A
-    /// coinbase output is left out until it matures, since nodes refuse an earlier spend.
-    fn unspent_coins(&mut self, master_appkey: MasterAppkey) -> Vec<(PlannedInput, bool)> {
-        self.lazily_initialize_key(master_appkey);
+    /// This key's coins a bump may add, each with whether it confirmed. A frozen coin is left
+    /// out, as every automatic choice of coins leaves it out (see [`super::coins`]). So is a
+    /// coinbase output until it matures, since nodes refuse an earlier spend.
+    fn spendable_coins(&mut self, master_appkey: MasterAppkey) -> Vec<(PlannedInput, bool)> {
         let tip = self.chain.tip().height();
-        self.tx_graph
-            .graph()
-            .filter_chain_unspents(
-                self.chain.as_ref(),
-                self.chain.tip().block_id(),
-                CanonicalizationParams::default(),
-                self.tx_graph
-                    .index
-                    .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
-            )
+        self.unfrozen_unspent(master_appkey)
+            .into_iter()
             .filter(|(_, utxo)| utxo.is_mature(tip))
-            .map(|(((_, account_keychain), index), utxo)| {
-                let path = BitcoinBip32Path {
-                    account_keychain,
-                    index: NormalIndex::new(index).expect("bdk never derives a hardened index"),
-                };
+            .map(|(keychain_index, utxo)| {
                 let input = PlannedInput {
-                    path,
+                    path: bip32_path(keychain_index),
                     outpoint: utxo.outpoint,
                     txout: utxo.txout,
                 };

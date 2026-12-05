@@ -27,15 +27,16 @@ const CHILD_VSIZE: u64 = 111;
 pub(super) struct CpfpParent {
     txid: Txid,
     version: Version,
-    /// The coin of this wallet the child spends: the parent's largest unspent output of ours.
+    /// The coin of this wallet the child spends: the parent's largest unspent output of ours that
+    /// isn't frozen.
     coin: PlannedInput,
     /// The parent with every pending transaction it spends from.
     ancestry: Ancestry,
 }
 
 impl CoordSuperWallet {
-    /// `txid` as a parent a child can speed up: pending, with an unspent output of ours and a fee
-    /// the wallet can tell, as can every pending transaction it spends from.
+    /// `txid` as a parent a child can speed up: pending, with an unspent output of ours that isn't
+    /// frozen and a fee the wallet can tell, as can every pending transaction it spends from.
     pub(super) fn cpfp_parent(
         &mut self,
         master_appkey: MasterAppkey,
@@ -55,7 +56,7 @@ impl CoordSuperWallet {
     ) -> Result<CpfpParent, BumpRefusal> {
         let tx = pending(live, txid)?;
         let graph = self.tx_graph.graph();
-        let coin = (0u32..)
+        let ours = (0u32..)
             .zip(&tx.output)
             .filter(|&(vout, _)| {
                 let outpoint = OutPoint::new(txid, vout);
@@ -74,8 +75,10 @@ impl CoordSuperWallet {
                     txout,
                 })
             })
-            .max_by_key(|coin| coin.txout.value)
-            .ok_or(BumpRefusal::NoCoinToSpend)?;
+            .collect::<Vec<_>>();
+        if ours.is_empty() {
+            return Err(BumpRefusal::NoCoinToSpend);
+        }
         let ancestry = self.pending_ancestry(live, tx.clone())?;
         // Nodes keep a version 3 transaction to one pending parent or one pending child (BIP431),
         // so one that already has either can't take a child.
@@ -91,6 +94,12 @@ impl CoordSuperWallet {
         {
             return Err(BumpRefusal::ChainTooLong);
         }
+        // Last, so a parent that can't take a child anyway isn't sent to the Coins page.
+        let coin = ours
+            .into_iter()
+            .filter(|coin| !self.is_frozen(&coin.outpoint))
+            .max_by_key(|coin| coin.txout.value)
+            .ok_or(BumpRefusal::CoinsFrozen)?;
         Ok(CpfpParent {
             txid,
             version: tx.version,
@@ -197,8 +206,9 @@ impl CoordSuperWallet {
     }
 
     /// The commit-time check for a child: its parent can still take one, the package it pays
-    /// for is the one it was priced against, and the coin it spends is still unspent. A pending
-    /// ancestor that confirmed or appeared since planning changes what the child must pay.
+    /// for is the one it was priced against, and the coin it spends is still unspent and not
+    /// frozen. A pending ancestor that confirmed or appeared since planning changes what the child
+    /// must pay.
     pub(super) fn check_child_input(&mut self, plan: &FeeBumpPlan) -> Result<()> {
         self.lazily_initialize_key(plan.master_appkey);
         let live = self.live_txs();
@@ -213,7 +223,8 @@ impl CoordSuperWallet {
         }
         let coin = plan.inputs[0].outpoint;
         let outspends = self.tx_graph.graph().outspends(coin);
-        if outspends.iter().any(|spender| live.contains_key(spender)) {
+        let spent = outspends.iter().any(|spender| live.contains_key(spender));
+        if spent || self.is_frozen(&coin) {
             return Err(anyhow!("{coin} is no longer a coin this wallet can spend"));
         }
         Ok(())

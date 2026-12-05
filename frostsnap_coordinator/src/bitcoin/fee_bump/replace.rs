@@ -279,9 +279,10 @@ impl CoordSuperWallet {
     /// at `feerate` sat/vB.
     ///
     /// The fee comes out of change first. When the change can't cover it, the wallet's largest
-    /// confirmed coins join until they do, since BIP125 lets a replacement add an unconfirmed
-    /// coin only if the original spent it. Change that would be dust goes to the fee. No payment
-    /// is ever lowered or dropped to pay the fee, because the recipient was promised that amount.
+    /// confirmed coins that aren't frozen join until they do, since BIP125 lets a replacement add
+    /// an unconfirmed coin only if the original spent it. Change that would be dust goes to the
+    /// fee. No payment is ever lowered or dropped to pay the fee, because the recipient was
+    /// promised that amount.
     pub fn plan_increase_fee(
         &mut self,
         master_appkey: MasterAppkey,
@@ -292,6 +293,7 @@ impl CoordSuperWallet {
         let original = self
             .replaceable(master_appkey, txid)
             .map_err(FeeBumpError::from)?;
+        self.check_unfrozen(&original).map_err(FeeBumpError::from)?;
         // Refusals no feerate lifts come first, so none is reported as the feerate's.
         let max_inputs = max_inputs.unwrap_or(usize::MAX);
         original.check_input_cap(max_inputs)?;
@@ -300,7 +302,7 @@ impl CoordSuperWallet {
         let payments = self.payments(master_appkey, &original);
 
         let mut extra = self
-            .unspent_coins(master_appkey)
+            .spendable_coins(master_appkey)
             .into_iter()
             .filter_map(|(coin, confirmed)| confirmed.then_some(coin))
             .collect::<Vec<_>>();
@@ -389,7 +391,8 @@ impl CoordSuperWallet {
         original.plan(master_appkey, FeeBumpKind::Cancel, inputs, back(back_value))
     }
 
-    /// `txid` as a transaction this wallet can cancel: replaceable, and paying somebody else.
+    /// `txid` as a transaction this wallet can cancel: replaceable, paying somebody else, and
+    /// with no coin it spends or pays frozen.
     fn cancellable(
         &mut self,
         master_appkey: MasterAppkey,
@@ -397,7 +400,31 @@ impl CoordSuperWallet {
     ) -> Result<Replaceable, BumpRefusal> {
         let original = self.replaceable(master_appkey, txid)?;
         self.check_pays_out(master_appkey, &original)?;
+        self.check_unfrozen(&original)?;
         Ok(original)
+    }
+
+    /// Whether a replacement of `original` leaves every frozen coin as it is. Checked after every
+    /// refusal about the transaction itself, so a transaction that can't be bumped anyway isn't
+    /// sent to the Coins page.
+    pub(super) fn check_unfrozen(&self, original: &Replaceable) -> Result<(), BumpRefusal> {
+        // A coin frozen while the original was being signed stays frozen once spent, and signing
+        // refuses any transaction that spends a frozen coin.
+        if original
+            .inputs
+            .iter()
+            .any(|input| self.is_frozen(&input.outpoint))
+        {
+            return Err(BumpRefusal::SpendsFrozenCoin);
+        }
+        // A replacement drops every output of the original, a frozen coin among them, and the
+        // coin it pays instead isn't frozen.
+        let pays_frozen = (0..original.tx.output.len() as u32)
+            .any(|vout| self.is_frozen(&OutPoint::new(original.txid, vout)));
+        if pays_frozen {
+            return Err(BumpRefusal::PaysFrozenCoin);
+        }
+        Ok(())
     }
 
     /// A cancel needs a payment to cancel: an output this wallet doesn't own.
@@ -417,13 +444,18 @@ impl CoordSuperWallet {
         }
     }
 
-    /// The commit-time check for a replacement: the original is still replaceable, the plan still
-    /// fits its size limit, and every coin the plan adds is still a confirmed, unspent coin of
-    /// this wallet.
+    /// The commit-time check for a replacement: the original is still replaceable with no coin it
+    /// spends or pays frozen, the plan still fits its size limit, and every coin the plan adds is
+    /// still a confirmed, unspent coin of this wallet that isn't frozen.
+    ///
+    /// Signing start checks again for frozen coins, but only among the replacement's inputs. It
+    /// misses a freeze of one of the original's outputs that lands after this check and before the
+    /// start takes the wallet lock.
     pub(super) fn check_replacement_inputs(&mut self, plan: &FeeBumpPlan) -> Result<()> {
         let original = self
             .replaceable(plan.master_appkey, plan.target)
             .map_err(FeeBumpError::from)?;
+        self.check_unfrozen(&original).map_err(FeeBumpError::from)?;
         let own = original.inputs.len();
         if plan.inputs.get(..own) != Some(&original.inputs[..]) {
             return Err(anyhow!(
@@ -435,7 +467,7 @@ impl CoordSuperWallet {
         original.check_size(plan)?;
         let added = &plan.inputs[own..];
         let confirmed = self
-            .unspent_coins(plan.master_appkey)
+            .spendable_coins(plan.master_appkey)
             .into_iter()
             .filter_map(|(coin, confirmed)| confirmed.then_some(coin.outpoint))
             .collect::<HashSet<OutPoint>>();
