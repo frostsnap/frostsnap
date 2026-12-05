@@ -32,8 +32,8 @@ pub enum BumpRefusal {
     NoCoinToSpend,
     /// Every unspent coin of this wallet among its outputs is frozen, and a child would spend one.
     CoinsFrozen,
-    /// It is version 3 (BIP431), which nodes allow only one pending parent or one pending child,
-    /// and it already has one.
+    /// Nodes allow a version 3 (BIP431) transaction at most one pending parent or pending child,
+    /// and this transaction already has a linked pending transaction.
     VersionThreeLimit,
     /// It ends a chain of pending transactions as long or as large as nodes accept, so they
     /// would refuse a child.
@@ -77,7 +77,7 @@ impl fmt::Display for BumpRefusal {
             }
             BumpRefusal::VersionThreeLimit => {
                 "This is a version 3 transaction that already has another pending transaction \
-                 linked to it, and the network allows only one."
+                 linked to it, and the network allows only one linked transaction."
             }
             BumpRefusal::ChainTooLong => {
                 "This transaction ends a chain of pending transactions as long as the network \

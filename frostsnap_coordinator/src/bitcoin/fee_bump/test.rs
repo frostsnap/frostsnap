@@ -1183,6 +1183,11 @@ fn a_version_three_parent_with_a_pending_parent_takes_no_child() {
     let txid = f.broadcast(parent);
 
     assert_eq!(f.options(txid).cpfp, Err(BumpRefusal::VersionThreeLimit));
+    assert_eq!(
+        BumpRefusal::VersionThreeLimit.to_string(),
+        "This is a version 3 transaction that already has another pending transaction linked to \
+         it, and the network allows only one linked transaction."
+    );
 }
 
 #[test]
