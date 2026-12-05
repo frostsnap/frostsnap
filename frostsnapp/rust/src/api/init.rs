@@ -1,5 +1,6 @@
 use super::{
-    coordinator::Coordinator, log::LogLevel, psbt_manager::PsbtManager, settings::Settings,
+    coordinator::Coordinator, log::LogLevel, nostr::NostrSettings, psbt_manager::PsbtManager,
+    settings::Settings,
 };
 use crate::{
     coordinator::FfiCoordinator,
@@ -121,12 +122,16 @@ fn load_internal(
         );
         format!("failed to load database from {}", db_file.display())
     })?;
+    // Deleted rows get overwritten, so a removed secret doesn't linger in free pages.
+    db.pragma_update(None, "secure_delete", "ON")
+        .context("failed to turn on secure_delete")?;
     let db = Arc::new(Mutex::new(db));
 
     let coordinator = FfiCoordinator::new(db.clone(), usb_serial_manager, load_genuine_cert_key())?;
     let coordinator = Coordinator(coordinator);
     let app_state = AppCtx {
-        settings: RustAutoOpaque::new(Settings::new(db.clone(), app_dir)?),
+        settings: RustAutoOpaque::new(Settings::new(db.clone(), app_dir.clone())?),
+        nostr_settings: RustAutoOpaque::new(NostrSettings::new(db.clone(), app_dir)),
         psbt_manager: RustAutoOpaque::new(PsbtManager::new(db.clone())),
     };
     println!("loaded db");
@@ -136,6 +141,7 @@ fn load_internal(
 
 pub struct AppCtx {
     pub settings: RustAutoOpaque<Settings>,
+    pub nostr_settings: RustAutoOpaque<NostrSettings>,
     pub psbt_manager: RustAutoOpaque<PsbtManager>,
 }
 

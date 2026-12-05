@@ -60,6 +60,14 @@ class RecoveryProtocol {
 
   Future<void> cancelRestoration(RestorationId restorationId) =>
       coord.cancelRestoration(restorationId: restorationId);
+
+  Future<void> tellDeviceToSavePhysicalBackupForRemote({
+    required PhysicalBackupPhase phase,
+    required String deviceName,
+  }) => coord.tellDeviceToSavePhysicalBackupForRemote(
+    phase: phase,
+    deviceName: deviceName,
+  );
 }
 
 /// Resolves the key of an existing wallet, or returns null once it has told
@@ -81,6 +89,11 @@ final class RecoveryFlowFinished extends RecoveryFlowOutcome {
 
 final class RecoveryFlowDismissed extends RecoveryFlowOutcome {
   const RecoveryFlowDismissed();
+}
+
+final class RecoveryFlowRemoteShare extends RecoveryFlowOutcome {
+  const RecoveryFlowRemoteShare(this.result);
+  final RemoteShareResult result;
 }
 
 sealed class BackupEntryResult {
@@ -322,6 +335,7 @@ class RecoveryFlowController extends ChangeNotifier {
     NewRestorationContext(:final restorationId) => restorationId,
     ContinuingRestorationContext(:final restorationId) => restorationId,
     AddingToWalletContext() => null,
+    RemoteLobbyContext() => null,
   };
 
   /// The user's back gesture. Stages with protocol work in flight ignore it.
@@ -586,6 +600,25 @@ class RecoveryFlowController extends ChangeNotifier {
             RecoveryFlowStage.physicalBackupSuccess(deviceName: deviceName),
             forward: true,
           );
+
+        case RemoteLobbyContext():
+          // The lobby checks the share at Finish, so nothing is checked here. The device holds
+          // the backup only in memory until it saves it, and a cancel, a restart or an unplug
+          // would lose a share already posted. It saves the backup before the share goes out,
+          // and consolidates it once the lobby recovers the key.
+          await _protocol.tellDeviceToSavePhysicalBackupForRemote(
+            phase: phase,
+            deviceName: deviceName,
+          );
+          if (!current()) return;
+          _end(
+            RecoveryFlowRemoteShare(
+              RemoteShareResultPhysicalBackup(
+                phase: phase,
+                deviceName: deviceName,
+              ),
+            ),
+          );
       }
     } catch (e, stackTrace) {
       if (!current()) return;
@@ -635,6 +668,15 @@ class RecoveryFlowController extends ChangeNotifier {
             recoverShare: candidate,
           );
           if (current()) _end(RecoveryFlowFinished(restorationId));
+        case RemoteLobbyContext():
+          // No local enrollment — the share goes to the shared recovery lobby.
+          if (current()) {
+            _end(
+              RecoveryFlowRemoteShare(
+                RemoteShareResultDeviceShare(share: candidate),
+              ),
+            );
+          }
       }
     } catch (e, stackTrace) {
       if (!current()) return;

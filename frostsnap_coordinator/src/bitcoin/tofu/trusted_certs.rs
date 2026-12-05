@@ -236,6 +236,8 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
     }
 
     fn persist_update(&self, conn: &mut rusqlite::Connection, update: Self::Update) -> Result<()> {
+        // One transaction, so a failed write keeps none of the batch.
+        let tx = conn.transaction()?;
         for mutation in update {
             match mutation {
                 CertificateMutation::Add {
@@ -251,7 +253,7 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
                         network
                     );
 
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO fs_trusted_certificates
                          (network, server_url, certificate, added_at)
                          VALUES (?1, ?2, ?3, ?4)",
@@ -273,7 +275,7 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
                         network
                     );
 
-                    let rows_affected = conn.execute(
+                    let rows_affected = tx.execute(
                         "DELETE FROM fs_trusted_certificates WHERE network = ?1 AND server_url = ?2",
                         params![network.to_string(), server_url],
                     )?;
@@ -287,6 +289,7 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
                 }
             }
         }
+        tx.commit()?;
         Ok(())
     }
 }
@@ -330,6 +333,27 @@ mod tests {
             .certificates
             .contains_key("test.example.com:443"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_whose_second_write_fails_keeps_neither() -> Result<()> {
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+        TrustedCertificates::migrate(&mut conn)?;
+        let mut store = TrustedCertificates::load(&mut conn, bitcoin::Network::Bitcoin)?;
+        let initial_count = store.certificates.len();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON fs_trusted_certificates
+             WHEN NEW.server_url = 'second.example.com:443'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )?;
+        let mut mutations = Vec::new();
+        for url in ["first.example.com:443", "second.example.com:443"] {
+            store.add_certificate(create_test_cert(), url.to_string(), &mut mutations);
+        }
+        assert!(store.persist_update(&mut conn, mutations).is_err());
+        let loaded = TrustedCertificates::load(&mut conn, bitcoin::Network::Bitcoin)?;
+        assert_eq!(loaded.certificates.len(), initial_count);
         Ok(())
     }
 

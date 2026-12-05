@@ -86,6 +86,10 @@ impl UiProtocol for KeyGen {
         self.abort("Key generation canceled".into(), true);
     }
 
+    fn abort_with(&mut self, reason: &str) {
+        self.abort(reason.into(), true);
+    }
+
     fn is_complete(&self) -> Option<Completion> {
         if self.state.finished.is_some() {
             Some(Completion::Success)
@@ -171,4 +175,41 @@ pub struct KeyGenState {
     pub finished: Option<AccessStructureRef>,
     pub aborted: Option<String>,
     pub keygen_id: KeygenId,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UiStack;
+    use frostsnap_core::device::KeyPurpose;
+    use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+    use rand::SeedableRng;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn abort_all_stops_a_keygen_with_the_reason() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let devices: Vec<DeviceId> = (1..=2u32)
+            .map(|i| {
+                let k = Scalar::<Secret, NonZero>::from(core::num::NonZeroU32::new(i).unwrap());
+                DeviceId::new(g!(k * G).normalize())
+            })
+            .collect();
+        let states = Arc::new(Mutex::new(Vec::<KeyGenState>::new()));
+        let seen = states.clone();
+        let keygen = KeyGen::new(
+            ().inspect(move |state: &KeyGenState| seen.lock().unwrap().push(state.clone())),
+            &mut FrostCoordinator::new(),
+            devices.iter().copied().collect(),
+            BeginKeygen::new(devices, 2, "wallet".into(), KeyPurpose::Test, &mut rng),
+            &mut rng,
+        );
+        let mut stack = UiStack::default();
+        stack.push(keygen);
+
+        assert!(stack.abort_all("Saving failed"), "the devices get a cancel");
+        let last = states.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.aborted.as_deref(), Some("Saving failed"));
+        assert!(stack.get_mut::<KeyGen>().is_none());
+    }
 }

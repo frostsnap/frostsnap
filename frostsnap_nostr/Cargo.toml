@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 frostsnap_core = { workspace = true, features = ["coordinator"] }
+frost_backup = { workspace = true }
 frostsnap_coordinator = { workspace = true }
 nostr-sdk = { version = "0.44", features = ["nip44"] }
 tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }

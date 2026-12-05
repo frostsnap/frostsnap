@@ -16,6 +16,22 @@ use sha2::Sha256;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
     pub(super) remote_sign_sessions: BTreeMap<(RemoteSignSessionId, DeviceId), RemoteSignSession>,
+    /// Transactions this coordinator proposed for remote signing, keyed by the proposal's id.
+    /// A proposal holds its change index and coins from the moment it's built, before anyone
+    /// offers to sign it.
+    pub(super) remote_proposals: BTreeMap<RemoteSignSessionId, RemoteProposal>,
+    /// Proposals whose signing request hasn't started to go out, which only the composer that
+    /// built them could still send. Every other proposal's request may have reached a relay,
+    /// including one from a build that kept no drafts, so its hold stays until the request is
+    /// cancelled or the transaction is out.
+    pub(super) draft_proposals: BTreeSet<RemoteSignSessionId>,
+}
+
+/// A transaction this coordinator asked the group to sign.
+#[derive(Debug, Clone, PartialEq, bincode::Encode, bincode::Decode)]
+pub struct RemoteProposal {
+    pub access_structure_ref: AccessStructureRef,
+    pub sign_task: crate::WireSignTask,
 }
 
 impl State {
@@ -73,8 +89,51 @@ impl State {
                     return None;
                 }
             }
+            RemoteSigningMutation::CancelRemoteSignDevice { id, device_id } => {
+                self.remote_sign_sessions.remove(&(id, device_id))?;
+            }
+            RemoteSigningMutation::NewRemoteProposal { id, ref proposal } => {
+                if self.remote_proposals.get(&id) == Some(proposal) {
+                    return None;
+                }
+                self.remote_proposals.insert(id, proposal.clone());
+            }
+            RemoteSigningMutation::ForgetRemoteProposal { id } => {
+                self.remote_proposals.remove(&id)?;
+                self.draft_proposals.remove(&id);
+            }
+            RemoteSigningMutation::PublishingRemoteProposal { id } => {
+                if !self.draft_proposals.remove(&id) {
+                    return None;
+                }
+            }
+            RemoteSigningMutation::DraftRemoteProposal { id } => {
+                if !self.remote_proposals.contains_key(&id) || !self.draft_proposals.insert(id) {
+                    return None;
+                }
+            }
         }
         Some(mutation)
+    }
+
+    /// The `ConsumeNonces` that spends the nonces an `Open` reservation holds for its device.
+    pub(crate) fn reservation_consumption(
+        &self,
+        id: RemoteSignSessionId,
+        device_id: DeviceId,
+    ) -> Option<super::SigningMutation> {
+        let session = self.remote_sign_sessions.get(&(id, device_id))?;
+        if !matches!(session.status, RemoteSignStatus::Open) {
+            return None;
+        }
+        Some(super::SigningMutation::ConsumeNonces {
+            device_id,
+            stream_id: session.nonce_state.stream_id,
+            up_to_but_not_including: session
+                .nonce_state
+                .index
+                .checked_add(session.binonces.len() as u32)?,
+        })
     }
 
     pub fn all_used_nonce_streams(&self) -> BTreeSet<crate::nonce_stream::NonceStreamId> {
@@ -93,6 +152,20 @@ impl State {
     pub fn clear_up_key_deletion(&mut self, key_id: crate::KeyId) {
         self.remote_sign_sessions
             .retain(|_, session| session.access_structure_ref.key_id != key_id);
+        self.remote_proposals
+            .retain(|_, proposal| proposal.access_structure_ref.key_id != key_id);
+        let remote_proposals = &self.remote_proposals;
+        self.draft_proposals
+            .retain(|id| remote_proposals.contains_key(id));
+    }
+
+    /// Every sign task this coordinator holds for remote signing: the ones it offered to sign
+    /// and the ones it proposed.
+    pub(super) fn sign_tasks(&self) -> impl Iterator<Item = &crate::WireSignTask> + '_ {
+        self.remote_sign_sessions
+            .values()
+            .map(|session| &session.sign_task)
+            .chain(self.remote_proposals.values().map(|p| &p.sign_task))
     }
 }
 
@@ -133,6 +206,24 @@ pub enum RemoteSigningMutation {
     /// `ConsumeNonces` emitted when its sign request was built; an `Open` entry never exposed
     /// any, so its reservation is simply released.
     CancelRemoteSignSession { id: RemoteSignSessionId },
+    /// Remove one device's entry, the same way [`Self::CancelRemoteSignSession`] removes every
+    /// device's entry, so a device whose offer failed or was declined frees its nonce stream
+    /// without touching the other devices' offers.
+    CancelRemoteSignDevice {
+        id: RemoteSignSessionId,
+        device_id: DeviceId,
+    },
+    /// This coordinator proposed a transaction for remote signing.
+    NewRemoteProposal {
+        id: RemoteSignSessionId,
+        proposal: RemoteProposal,
+    },
+    /// The proposal was cancelled, broadcast or abandoned, so it holds nothing anymore.
+    ForgetRemoteProposal { id: RemoteSignSessionId },
+    /// The proposal's signing request is about to go out, so the proposal is no longer a draft.
+    PublishingRemoteProposal { id: RemoteSignSessionId },
+    /// A proposal just built, whose signing request hasn't started to go out.
+    DraftRemoteProposal { id: RemoteSignSessionId },
 }
 
 impl RemoteSigningMutation {
@@ -153,6 +244,21 @@ impl RemoteSigningMutation {
                 .iter()
                 .find(|((sid, _), _)| sid == id)
                 .map(|(_, s)| s.access_structure_ref.key_id),
+            RemoteSigningMutation::CancelRemoteSignDevice { id, device_id } => coord
+                .remote_signing
+                .remote_sign_sessions
+                .get(&(*id, *device_id))
+                .map(|s| s.access_structure_ref.key_id),
+            RemoteSigningMutation::NewRemoteProposal { proposal, .. } => {
+                Some(proposal.access_structure_ref.key_id)
+            }
+            RemoteSigningMutation::ForgetRemoteProposal { id }
+            | RemoteSigningMutation::PublishingRemoteProposal { id }
+            | RemoteSigningMutation::DraftRemoteProposal { id } => coord
+                .remote_signing
+                .remote_proposals
+                .get(id)
+                .map(|p| p.access_structure_ref.key_id),
         }
     }
 }
@@ -227,6 +333,27 @@ pub enum RemoteSignStatus {
         sign_session_id: SignSessionId,
         shares: ParticipantSignatureShares,
     },
+}
+
+/// True when `all_binonces` carries exactly the binonces `session` reserved, under the share
+/// index of `device_id`. Signing against any other set would spend the reserved nonces on a
+/// share that can never verify.
+fn binonces_include_reservation(
+    access_structure: &CoordAccessStructure,
+    device_id: DeviceId,
+    session: &RemoteSignSession,
+    all_binonces: &[ParticipantBinonces],
+) -> bool {
+    let Some(share_index) = access_structure
+        .device_to_share_indicies()
+        .get(&device_id)
+        .copied()
+    else {
+        return false;
+    };
+    all_binonces
+        .iter()
+        .any(|p| p.share_index == share_index && p.binonces == session.binonces)
 }
 
 /// Result of `offer_to_sign`.
@@ -338,10 +465,110 @@ impl FrostCoordinator {
         })
     }
 
+    /// True while the nonce stream still starts at the reservation, so none of its nonces
+    /// have gone to the device. A log cut off between `ConsumeNonces` and
+    /// `UseRemoteSignSession` leaves an `Open` reservation whose nonces are already spent.
+    fn reserved_nonces_unspent(&self, device_id: DeviceId, session: &RemoteSignSession) -> bool {
+        self.nonce_cache
+            .stream_start(device_id, session.nonce_state.stream_id)
+            .is_some_and(|start| start <= session.nonce_state.index)
+    }
+
     pub fn cancel_remote_sign_session(&mut self, id: RemoteSignSessionId) {
         self.mutate(Mutation::RemoteSigning(
             RemoteSigningMutation::CancelRemoteSignSession { id },
         ));
+    }
+
+    /// Releases one device's reservation for `id` and leaves the other devices' alone.
+    pub fn cancel_remote_sign_device(&mut self, id: RemoteSignSessionId, device_id: DeviceId) {
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::CancelRemoteSignDevice { id, device_id },
+        ));
+    }
+
+    /// Records a transaction this coordinator proposed for remote signing, so its change index
+    /// and coins stay reserved until [`Self::forget_remote_proposal`].
+    pub fn propose_remote_sign(
+        &mut self,
+        id: RemoteSignSessionId,
+        access_structure_ref: AccessStructureRef,
+        sign_task: crate::WireSignTask,
+    ) {
+        // Proposing the same transaction again leaves a proposal whose request went out alone.
+        let new = !self.remote_signing.remote_proposals.contains_key(&id);
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::NewRemoteProposal {
+                id,
+                proposal: RemoteProposal {
+                    access_structure_ref,
+                    sign_task,
+                },
+            },
+        ));
+        if new {
+            self.mutate(Mutation::RemoteSigning(
+                RemoteSigningMutation::DraftRemoteProposal { id },
+            ));
+        }
+    }
+
+    pub fn forget_remote_proposal(&mut self, id: RemoteSignSessionId) {
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::ForgetRemoteProposal { id },
+        ));
+    }
+
+    /// Records that the proposal's signing request is about to go out. From here on the request
+    /// may reach a relay even if the app dies or the send seems to fail, so
+    /// [`Self::forget_draft_remote_proposals`] keeps the proposal.
+    pub fn start_publishing_remote_proposal(&mut self, id: RemoteSignSessionId) {
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::PublishingRemoteProposal { id },
+        ));
+    }
+
+    /// Lets go of every proposal still marked as a draft. Apps call this as they start, when no
+    /// composer holds a send yet, so each draft was left behind by an app that stopped between
+    /// building the send and sending its request. A proposal from a build that kept no drafts
+    /// stays, since its request may be in the channel.
+    pub fn forget_draft_remote_proposals(&mut self) {
+        let drafts: Vec<RemoteSignSessionId> = self
+            .remote_signing
+            .draft_proposals
+            .iter()
+            .copied()
+            .collect();
+        for id in drafts {
+            self.forget_remote_proposal(id);
+        }
+    }
+
+    /// Drops every remote reservation and proposal whose transaction is `txid`. Once the
+    /// transaction is broadcast or seen on chain, none of them can be used again, and dropping
+    /// them frees their nonce streams and change indices and keeps the log from growing.
+    pub fn forget_remote_signing_for_tx(&mut self, txid: bitcoin::Txid) {
+        let signs_txid = |task: &crate::WireSignTask| matches!(task, crate::WireSignTask::BitcoinTransaction(t) if t.txid() == txid);
+        let sessions: BTreeSet<(RemoteSignSessionId, DeviceId)> = self
+            .remote_signing
+            .remote_sign_sessions
+            .iter()
+            .filter(|(_, session)| signs_txid(&session.sign_task))
+            .map(|(key, _)| *key)
+            .collect();
+        for (id, device_id) in sessions {
+            self.cancel_remote_sign_device(id, device_id);
+        }
+        let proposals: Vec<RemoteSignSessionId> = self
+            .remote_signing
+            .remote_proposals
+            .iter()
+            .filter(|(_, proposal)| signs_txid(&proposal.sign_task))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in proposals {
+            self.forget_remote_proposal(id);
+        }
     }
 
     /// Does this `(id, device_id)` reservation exist and is it ready to
@@ -376,20 +603,26 @@ impl FrostCoordinator {
         if all_binonces.len() < access_structure.threshold() as usize {
             return false;
         }
+        let Ok(group_request) = GroupSignReq::from_binonces(
+            session.sign_task.clone(),
+            session.access_structure_ref.access_structure_id,
+            all_binonces,
+            randomness,
+        ) else {
+            return false;
+        };
+        if group_request.agg_nonces.len() != session.binonces.len() {
+            return false;
+        }
+        if !binonces_include_reservation(access_structure, device_id, session, all_binonces) {
+            return false;
+        }
 
         match &session.status {
-            RemoteSignStatus::Open => true,
+            RemoteSignStatus::Open => self.reserved_nonces_unspent(device_id, session),
             RemoteSignStatus::Used {
                 sign_session_id, ..
-            } => {
-                let group_request = GroupSignReq::from_binonces(
-                    session.sign_task.clone(),
-                    session.access_structure_ref.access_structure_id,
-                    all_binonces,
-                    randomness,
-                );
-                group_request.session_id() == *sign_session_id
-            }
+            } => group_request.session_id() == *sign_session_id,
             RemoteSignStatus::Completed { .. } => false,
         }
     }
@@ -449,7 +682,16 @@ impl FrostCoordinator {
             access_structure_id,
             all_binonces,
             randomness,
-        );
+        )
+        .map_err(StartSignError::InvalidBinonces)?;
+        if group_request.agg_nonces.len() != remote_session.binonces.len() {
+            return Err(StartSignError::InvalidBinonces(
+                FromBinoncesError::MismatchedBinonceCount {
+                    expected: remote_session.binonces.len(),
+                    got: group_request.agg_nonces.len(),
+                },
+            ));
+        }
         let session_id = group_request.session_id();
 
         // Before any mutation: the device's share may have been deleted since it offered.
@@ -457,16 +699,34 @@ impl FrostCoordinator {
             .complete_key
             .coord_share_decryption_contrib(access_structure_id, device_id, encryption_key)
             .ok_or(StartSignError::CouldntDecryptRootKey)?;
+        if !binonces_include_reservation(access_structure, device_id, &remote_session, all_binonces)
+        {
+            return Err(StartSignError::ReservationNotInSession);
+        }
 
         let local_nonces_for_device = match &remote_session.status {
             RemoteSignStatus::Open => {
+                if !self.reserved_nonces_unspent(device_id, &remote_session) {
+                    return Err(StartSignError::ReservationNoncesSpent);
+                }
                 let sessions = build_sign_sessions(
                     &remote_session.sign_task,
                     &signing_key,
                     all_binonces,
                     randomness,
                 )
-                .map_err(StartSignError::SignTask)?;
+                .map_err(|e| match e {
+                    BuildSignSessionsError::SignTask(e) => StartSignError::SignTask(e),
+                    BuildSignSessionsError::NotEnoughShares { got, threshold } => {
+                        StartSignError::NotEnoughDevicesSelected {
+                            selected: got,
+                            threshold: threshold as u16,
+                        }
+                    }
+                    BuildSignSessionsError::InvalidBinonces(e) => {
+                        StartSignError::InvalidBinonces(e)
+                    }
+                })?;
                 let local_nonces = BTreeMap::from([(device_id, remote_session.nonce_state)]);
                 let active = ActiveSignSession {
                     progress: sessions,
@@ -478,17 +738,9 @@ impl FrostCoordinator {
                     sent_req_to_device: [device_id].into_iter().collect(),
                 };
 
-                self.mutate(Mutation::RemoteSigning(
-                    RemoteSigningMutation::UseRemoteSignSession {
-                        id,
-                        device_id,
-                        sign_session_id: session_id,
-                        active,
-                    },
-                ));
-                // The device may use these nonces as soon as the request leaves, so record the
-                // usage now and untied to the key, as the local path does, so it survives
-                // deleting the key.
+                // ConsumeNonces goes first, as in local signing. Apps write both rows in one
+                // transaction, and if a log still ends between them the reservation stays
+                // Open with spent nonces, which the check above refuses.
                 self.mutate(Mutation::Signing(super::SigningMutation::ConsumeNonces {
                     device_id,
                     stream_id: remote_session.nonce_state.stream_id,
@@ -498,6 +750,14 @@ impl FrostCoordinator {
                         .checked_add(remote_session.binonces.len() as u32)
                         .expect("no overflow"),
                 }));
+                self.mutate(Mutation::RemoteSigning(
+                    RemoteSigningMutation::UseRemoteSignSession {
+                        id,
+                        device_id,
+                        sign_session_id: session_id,
+                        active,
+                    },
+                ));
 
                 remote_session.nonce_state
             }
@@ -704,11 +964,46 @@ impl FrostCoordinator {
             })
             .collect()
     }
+
+    /// True when a device already signed `id`, or began to, in a round other than the one
+    /// `all_binonces` and `randomness` describe. Its nonces went to that other round, so this
+    /// round can't get a share from the device, and the share it made doesn't verify here. An
+    /// `Open` reservation whose nonces are spent counts too: a log cut between `ConsumeNonces`
+    /// and `UseRemoteSignSession` leaves no record of the round, and the device can sign none.
+    pub fn signed_another_round(
+        &self,
+        id: RemoteSignSessionId,
+        all_binonces: &[ParticipantBinonces],
+        randomness: &RemoteSignRandomness,
+    ) -> bool {
+        self.remote_sign_sessions_by_id(id)
+            .any(|(device_id, session)| {
+                let signed_round = match &session.status {
+                    RemoteSignStatus::Open => {
+                        return !self.reserved_nonces_unspent(device_id, session)
+                    }
+                    RemoteSignStatus::Used {
+                        sign_session_id, ..
+                    }
+                    | RemoteSignStatus::Completed {
+                        sign_session_id, ..
+                    } => *sign_session_id,
+                };
+                let this_round = GroupSignReq::from_binonces(
+                    session.sign_task.clone(),
+                    session.access_structure_ref.access_structure_id,
+                    all_binonces,
+                    randomness,
+                );
+                !matches!(this_round, Ok(round) if round.session_id() == signed_round)
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
 pub enum CombineSignatureError {
     SignTask(SignTaskError),
+    InvalidBinonces(FromBinoncesError),
     NotEnoughShares { got: usize, threshold: usize },
     WrongNumberOfShares { got: usize, expected: usize },
     SharesDontMatchSigners,
@@ -719,6 +1014,7 @@ impl fmt::Display for CombineSignatureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CombineSignatureError::SignTask(e) => write!(f, "{e}"),
+            CombineSignatureError::InvalidBinonces(e) => write!(f, "invalid binonces: {e}"),
             CombineSignatureError::NotEnoughShares { got, threshold } => {
                 write!(f, "not enough shares: got {got}, need {threshold}")
             }
@@ -736,16 +1032,58 @@ impl fmt::Display for CombineSignatureError {
 #[cfg(feature = "std")]
 impl std::error::Error for CombineSignatureError {}
 
+enum BuildSignSessionsError {
+    SignTask(SignTaskError),
+    NotEnoughShares { got: usize, threshold: usize },
+    InvalidBinonces(FromBinoncesError),
+}
+
 fn build_sign_sessions(
     sign_task: &crate::WireSignTask,
     signing_key: &super::KeyContext,
     all_binonces: &[ParticipantBinonces],
     randomness: &RemoteSignRandomness,
-) -> Result<Vec<SignSessionProgress>, crate::sign_task::SignTaskError> {
+) -> Result<Vec<SignSessionProgress>, BuildSignSessionsError> {
     let checked_sign_task = sign_task
         .clone()
-        .check(signing_key.master_appkey(), signing_key.purpose)?;
+        .check(signing_key.master_appkey(), signing_key.purpose)
+        .map_err(BuildSignSessionsError::SignTask)?;
     let sign_items = checked_sign_task.sign_items();
+
+    if all_binonces.is_empty() {
+        return Err(BuildSignSessionsError::InvalidBinonces(
+            FromBinoncesError::EmptyParticipants,
+        ));
+    }
+    if sign_items.is_empty() {
+        return Err(BuildSignSessionsError::InvalidBinonces(
+            FromBinoncesError::EmptyBinonces,
+        ));
+    }
+    let mut seen_parties = BTreeSet::new();
+    for p in all_binonces {
+        if !seen_parties.insert(p.share_index) {
+            return Err(BuildSignSessionsError::InvalidBinonces(
+                FromBinoncesError::DuplicateShareIndex(p.share_index),
+            ));
+        }
+        if p.binonces.len() != sign_items.len() {
+            return Err(BuildSignSessionsError::InvalidBinonces(
+                FromBinoncesError::MismatchedBinonceCount {
+                    expected: sign_items.len(),
+                    got: p.binonces.len(),
+                },
+            ));
+        }
+    }
+    let threshold = signing_key.app_shared_key.key.threshold();
+    if seen_parties.len() < threshold {
+        return Err(BuildSignSessionsError::NotEnoughShares {
+            got: seen_parties.len(),
+            threshold,
+        });
+    }
+
     let frost = frost::new_without_nonce_generation::<Sha256>();
 
     Ok(sign_items
@@ -808,8 +1146,15 @@ pub fn combine_signatures(
     randomness: &RemoteSignRandomness,
     all_shares: &[&ParticipantSignatureShares],
 ) -> Result<Vec<EncodedSignature>, CombineSignatureError> {
-    let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces, randomness)
-        .map_err(CombineSignatureError::SignTask)?;
+    let sessions = build_sign_sessions(&sign_task, signing_key, all_binonces, randomness).map_err(
+        |e| match e {
+            BuildSignSessionsError::SignTask(e) => CombineSignatureError::SignTask(e),
+            BuildSignSessionsError::NotEnoughShares { got, threshold } => {
+                CombineSignatureError::NotEnoughShares { got, threshold }
+            }
+            BuildSignSessionsError::InvalidBinonces(e) => CombineSignatureError::InvalidBinonces(e),
+        },
+    )?;
     let n_signatures = sessions.len();
 
     // Every signer's nonce is in the aggregate nonce, so a missing or repeated signer makes the

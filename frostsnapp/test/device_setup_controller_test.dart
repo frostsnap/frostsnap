@@ -148,6 +148,38 @@ void main() {
     expect(h.controller.ready, isTrue);
   });
 
+  test(
+    'previews go out again for every named device that is connected',
+    () async {
+      await h.plug(device(1));
+      await h.plug(device(2));
+      await h.plug(device(3));
+      await h.controller.setDeviceName(deviceId(1), 'Cold');
+      await h.controller.setDeviceName(deviceId(2), 'Warm');
+      await h.unplug(2);
+      h.protocol.sent.clear();
+
+      await h.controller.resendNamePreviews();
+      expect(h.protocol.sent, ['preview 1 Cold']);
+    },
+  );
+
+  test('previews wait for a cancel still on its way to the devices', () async {
+    await h.plug(device(1));
+    await h.controller.setDeviceName(deviceId(1), 'Cold');
+    h.protocol.sent.clear();
+    final cancel = Completer<void>();
+    h.controller.cancelling(cancel.future);
+
+    final resend = h.controller.resendNamePreviews();
+    await pumpEventQueue();
+    expect(h.protocol.sent, isEmpty);
+
+    cancel.complete();
+    await resend;
+    expect(h.protocol.sent, ['preview 1 Cold']);
+  });
+
   test('dispose cancels connected previews and stops listening', () async {
     await h.plug(device(1));
     await h.plug(device(2));

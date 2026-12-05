@@ -99,6 +99,8 @@ pub enum ChannelEvent {
     /// mapping from the creation event. Emitted when the creation event
     /// is received (either fetched from relay or just published).
     ChannelState {
+        /// The inner id of the accepted creation event, which a wallet invite link pins.
+        creation_event_id: EventId,
         participants: Vec<ChannelParticipant>,
     },
 }
@@ -111,16 +113,31 @@ pub struct ChannelParticipant {
     pub share_indices: Vec<u32>,
 }
 
-impl From<&ParticipantShares> for ChannelParticipant {
-    fn from(p: &ParticipantShares) -> Self {
-        Self {
+/// Returned by [`ChannelParticipant::try_from`] when a share index exceeds `u32::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareIndexOutOfRange;
+
+impl std::fmt::Display for ShareIndexOutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("share index does not fit in u32")
+    }
+}
+
+impl std::error::Error for ShareIndexOutOfRange {}
+
+impl TryFrom<&ParticipantShares> for ChannelParticipant {
+    type Error = ShareIndexOutOfRange;
+
+    fn try_from(p: &ParticipantShares) -> Result<Self, Self::Error> {
+        let share_indices = p
+            .share_indices
+            .iter()
+            .map(|si| u32::try_from(*si).map_err(|_| ShareIndexOutOfRange))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
             pubkey: p.pubkey,
-            share_indices: p
-                .share_indices
-                .iter()
-                .map(|si| u32::try_from(*si).expect("share index fits u32"))
-                .collect(),
-        }
+            share_indices,
+        })
     }
 }
 
@@ -300,4 +317,128 @@ pub(crate) enum SigningMessage {
 pub struct ReceiveAddressPayload {
     pub derivation_index: u32,
     pub memo: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel_runner::BINCODE_CONFIG;
+    use frostsnap_core::schnorr_fun::binonce;
+    use frostsnap_core::schnorr_fun::frost::ShareIndex;
+    use frostsnap_core::schnorr_fun::fun::{KeyPair, Point, Scalar};
+
+    fn fixed_scalar(byte: u8) -> Scalar {
+        let mut bytes = [0u8; 32];
+        bytes[31] = byte;
+        Scalar::from_bytes(bytes).unwrap().non_zero().unwrap()
+    }
+
+    fn fixed_point(byte: u8) -> Point {
+        KeyPair::new(fixed_scalar(byte)).public_key()
+    }
+
+    fn share_index(n: u32) -> ShareIndex {
+        ShareIndex::from(core::num::NonZeroU32::new(n).unwrap())
+    }
+
+    fn check_wire_vector<T>(failures: &mut Vec<String>, name: &str, value: &T, expected_hex: &str)
+    where
+        T: bincode::Encode + bincode::Decode<()>,
+    {
+        let encoded = bincode::encode_to_vec(value, BINCODE_CONFIG).unwrap();
+        let actual_hex = hex::encode(&encoded);
+        if actual_hex != expected_hex {
+            failures.push(format!(
+                "{name}:\n  expected: {expected_hex}\n  actual:   {actual_hex}"
+            ));
+            return;
+        }
+
+        let expected_bytes = hex::decode(expected_hex).unwrap();
+        let (decoded, consumed): (T, usize) =
+            bincode::decode_from_slice(&expected_bytes, BINCODE_CONFIG).unwrap();
+        assert_eq!(consumed, expected_bytes.len());
+
+        let reencoded = bincode::encode_to_vec(&decoded, BINCODE_CONFIG).unwrap();
+        assert_eq!(reencoded, expected_bytes);
+    }
+
+    /// Wire-format vectors pin the bincode bytes of `SigningMessage`, `WireEventId`, and
+    /// `ReceiveAddressPayload`.
+    ///
+    /// To regenerate a vector after an intentional wire format change, replace the expected hex
+    /// string with an empty string, run `cargo test -p frostsnap_nostr --lib signing::events::tests`,
+    /// and copy the `actual` line from the assertion failure output back into this test.
+    #[test]
+    fn signing_message_and_receive_address_wire_encodings_are_pinned() {
+        let mut failures = Vec::new();
+
+        check_wire_vector(
+            &mut failures,
+            "WireEventId",
+            &WireEventId([0x41; 32]),
+            "4141414141414141414141414141414141414141414141414141414141414141",
+        );
+
+        check_wire_vector(
+            &mut failures,
+            "SigningMessage::Request",
+            &SigningMessage::Request {
+                sign_task: WireSignTask::Test {
+                    message: "approve payment".to_string(),
+                },
+                message: "please sign".to_string(),
+                randomness: RemoteSignRandomness([0x5A; 32]),
+            },
+            "00000f617070726f7665207061796d656e740b706c65617365207369676e5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+        );
+
+        check_wire_vector(
+            &mut failures,
+            "SigningMessage::Offer",
+            &SigningMessage::Offer {
+                binonces: vec![ParticipantBinonces {
+                    share_index: share_index(1),
+                    binonces: vec![binonce::Nonce([fixed_point(10), fixed_point(11)])],
+                }],
+            },
+            "010100000000000000000000000000000000000000000000000000000000000000010103a0434d9e47f3c86235477c7b1ae6ae5d3442d49b1943c2b752a68e2a47e247c703774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
+        );
+
+        check_wire_vector(
+            &mut failures,
+            "SigningMessage::Partial",
+            &SigningMessage::Partial {
+                offer_subset: vec![WireEventId([0x41; 32]), WireEventId([0x42; 32])],
+                signature_shares: ParticipantSignatureShares {
+                    share_index: share_index(1),
+                    signature_shares: vec![fixed_scalar(15).public().mark_zero()],
+                },
+            },
+            "020241414141414141414141414141414141414141414141414141414141414141414242424242424242424242424242424242424242424242424242424242424242000000000000000000000000000000000000000000000000000000000000000101000000000000000000000000000000000000000000000000000000000000000f",
+        );
+
+        check_wire_vector(
+            &mut failures,
+            "SigningMessage::Cancel",
+            &SigningMessage::Cancel,
+            "03",
+        );
+
+        check_wire_vector(
+            &mut failures,
+            "ReceiveAddressPayload",
+            &ReceiveAddressPayload {
+                derivation_index: 7,
+                memo: "invoice-42".to_string(),
+            },
+            "070a696e766f6963652d3432",
+        );
+
+        assert!(
+            failures.is_empty(),
+            "signing wire vectors drifted:\n{}",
+            failures.join("\n"),
+        );
+    }
 }

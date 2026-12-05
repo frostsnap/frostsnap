@@ -16,7 +16,10 @@ use frostsnap_nostr::recovery::{
     RecoveryChannelMetadata, RecoveryLobbyClient, RecoveryLobbyEvent, RecoveryLobbyHandle,
     RecoveryLobbyState, SharePost,
 };
-use frostsnap_nostr::{channel::ChannelSecret, EventId, NostrIdentity, Nsec, PublicKey};
+use frostsnap_nostr::{
+    channel::{ChannelSecret, LobbyInvite},
+    EventId, NostrIdentity, Nsec, PublicKey,
+};
 use nostr_relay_builder::prelude::*;
 use nostr_sdk::Client;
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
@@ -41,6 +44,19 @@ struct Participant {
     client: Client,
     identity: NostrIdentity,
     handle: RecoveryLobbyHandle,
+}
+
+/// Participant 0 leads every lobby here, so each invite names its key.
+fn lobby_invite(
+    secret: &ChannelSecret,
+    identity: &NostrIdentity,
+    participants: &[Participant],
+) -> LobbyInvite {
+    let leader = participants.first().map_or(identity, |p| &p.identity);
+    LobbyInvite {
+        secret: secret.clone(),
+        host: leader.public_key().unwrap(),
+    }
 }
 
 /// End-to-end: leader + 2 joiners each post a `SharePost` built from
@@ -100,7 +116,8 @@ async fn three_participant_recovery_convergence() {
         };
 
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let meta = RecoveryChannelMetadata {
                 key_name: "recovery-test".into(),
@@ -141,6 +158,7 @@ async fn three_participant_recovery_convergence() {
             device_kind: DeviceKind::Frostsnap,
             share_image: backup.share_image().non_zero().unwrap(),
             needs_consolidation: true,
+            third_party: None,
         };
         let outcome = participant.handle.post_share(post).await.unwrap();
         share_event_ids.push(outcome.inner_event_id);
@@ -389,7 +407,8 @@ async fn finish_that_cannot_reconstruct_fails_verification() {
             created_at: 1_700_000_000 + i as u64,
         };
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let meta = RecoveryChannelMetadata {
                 key_name: "bogus-test".into(),
@@ -428,6 +447,7 @@ async fn finish_that_cannot_reconstruct_fails_verification() {
             device_kind: DeviceKind::Frostsnap,
             share_image: backup.share_image().non_zero().unwrap(),
             needs_consolidation: true,
+            third_party: None,
         };
         let outcome = participants[i].handle.post_share(post).await.unwrap();
         share_event_ids.push(outcome.inner_event_id);
@@ -515,7 +535,8 @@ async fn recovery_completes_without_threshold_hint() {
             created_at: 1_700_000_000 + i as u64,
         };
         let lobby_client =
-            RecoveryLobbyClient::new(channel_secret.clone()).with_fingerprint(TEST_FINGERPRINT);
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
         let (lobby_client, init_event) = if i == 0 {
             let meta = RecoveryChannelMetadata {
                 key_name: "no-hint-test".into(),
@@ -553,6 +574,7 @@ async fn recovery_completes_without_threshold_hint() {
             device_kind: DeviceKind::Frostsnap,
             share_image: backup.share_image().non_zero().unwrap(),
             needs_consolidation: true,
+            third_party: None,
         };
         participants[poster].handle.post_share(post).await.unwrap();
     }
@@ -568,6 +590,7 @@ async fn recovery_completes_without_threshold_hint() {
             // With two shares posted a wrong line can pass the test fingerprint's two bits,
             // so wait for the recovery that uses all three.
             if recovered.winning_share_refs.len() == 3 {
+                assert_eq!(recovered.access_structure_ref, asref);
                 winning_refs = Some(recovered.winning_share_refs);
             }
         }
@@ -582,7 +605,10 @@ async fn recovery_completes_without_threshold_hint() {
     let mut finished_count = 0;
     while std::time::Instant::now() < deadline && finished_count < 2 {
         match tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await {
-            Ok(Some((_, RecoveryLobbyEvent::Finished(..)))) => finished_count += 1,
+            Ok(Some((_, RecoveryLobbyEvent::Finished(done, ..)))) => {
+                assert_eq!(done.access_structure_ref, asref);
+                finished_count += 1;
+            }
             Ok(Some((_, RecoveryLobbyEvent::FinishVerificationFailed))) => {
                 panic!("legitimate no-hint finish must verify");
             }
@@ -593,4 +619,346 @@ async fn recovery_completes_without_threshold_hint() {
         finished_count, 2,
         "both participants must see Finished within 10s"
     );
+}
+
+/// One member floods the lobby with junk shares. The lobby keeps a few of them, fuzzy
+/// recovery stays quick, and the honest members still recover and finish.
+#[tokio::test]
+async fn junk_share_flood_stays_quick_and_honest_recovery_completes() {
+    use frostsnap_core::schnorr_fun::frost::{ShareImage, ShareIndex};
+    use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+
+    let _ = tracing_subscriber::fmt::try_init();
+    let mut rng = ChaCha20Rng::from_seed([31u8; 32]);
+    let mut env = TestEnv::default();
+    let mut run = Run::start_after_keygen_and_nonces(3, 3, &mut env, &mut rng, 2, KeyPurpose::Test);
+    let asref = run
+        .coordinator
+        .iter_keys()
+        .next()
+        .unwrap()
+        .access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    for &device_id in &run.device_set() {
+        let msgs = run
+            .coordinator
+            .request_device_display_backup(device_id, asref, TEST_ENCRYPTION_KEY)
+            .unwrap();
+        run.extend(msgs);
+    }
+    run.run_until_finished(&mut env, &mut rng).unwrap();
+    let mut backups: Vec<_> = env
+        .backups
+        .iter()
+        .map(|(dev, (_name, backup))| (*dev, backup.clone()))
+        .collect();
+    backups.sort_by_key(|(_, b)| b.share_image().index);
+
+    // A relay that doesn't rate-limit, so the flood reaches the lobby.
+    let relay = LocalRelay::new(RelayBuilder::default().rate_limit(RateLimit {
+        max_reqs: 500,
+        notes_per_minute: u32::MAX,
+    }));
+    relay.run().await.expect("local relay");
+    let relay_url = relay.url().await;
+    let channel_secret = ChannelSecret::random(&mut rng);
+    let (event_tx, mut event_rx) = mpsc::channel::<(usize, RecoveryLobbyEvent)>(4096);
+    // Two honest members, then three flooders with their own identities.
+    const MEMBERS: usize = 5;
+    let mut participants: Vec<Participant> = Vec::with_capacity(MEMBERS);
+    for i in 0..MEMBERS {
+        let client = Client::builder().build();
+        client.add_relay(&relay_url).await.unwrap();
+        client.connect().await;
+        let identity = NostrIdentity::Generated {
+            nsec: Nsec::generate(),
+            name: format!("p-{i}"),
+            created_at: 1_700_000_000 + i as u64,
+        };
+        let lobby_client =
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
+        let (lobby_client, init_event) = if i == 0 {
+            let with_meta = lobby_client.with_metadata(RecoveryChannelMetadata {
+                key_name: "flood-test".into(),
+                purpose: KeyPurpose::Test,
+                // The test fingerprint can't vouch for a 3-of-3 key in full, so a search tries
+                // every subset. The hint keeps that within the search's work.
+                threshold_hint: Some(3),
+            });
+            let init = with_meta.build_creation_event(&identity).await.unwrap();
+            (with_meta, Some(init))
+        } else {
+            (lobby_client, None)
+        };
+        let sink = TaggedSink {
+            index: i,
+            tx: event_tx.clone(),
+        };
+        let handle = lobby_client
+            .run(client.clone(), identity.clone(), init_event, sink)
+            .await
+            .unwrap();
+        participants.push(Participant {
+            client,
+            identity,
+            handle,
+        });
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    // Members 2, 3 and 4 flood junk shares at indices no honest share uses.
+    let flood_started = std::time::Instant::now();
+    for i in 0..30u32 {
+        let flooder = 2 + (i as usize % 3);
+        let secret = Scalar::<Secret, NonZero>::random(&mut rng);
+        let device = Scalar::<Secret, NonZero>::random(&mut rng);
+        let post = SharePost {
+            device_id: DeviceId::new(g!(device * G).normalize()),
+            device_name: format!("junk-{i}"),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: ShareImage {
+                index: ShareIndex::from(core::num::NonZeroU32::new(1_000 + i).unwrap()),
+                image: g!(secret * G).normalize().mark_zero(),
+            },
+            needs_consolidation: false,
+            third_party: None,
+        };
+        participants[flooder].handle.post_share(post).await.unwrap();
+    }
+    assert!(
+        flood_started.elapsed() < std::time::Duration::from_secs(30),
+        "the flood took {:?}",
+        flood_started.elapsed()
+    );
+
+    // The leader posts two honest shares and the joiner posts the third.
+    for (i, poster) in [0usize, 0, 1].into_iter().enumerate() {
+        let (device_id, backup) = &backups[i];
+        let post = SharePost {
+            device_id: *device_id,
+            device_name: format!("d-{i}"),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: backup.share_image().non_zero().unwrap(),
+            needs_consolidation: true,
+            third_party: None,
+        };
+        participants[poster].handle.post_share(post).await.unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut winning_refs: Option<Vec<EventId>> = None;
+    let mut leader_state: Option<RecoveryLobbyState> = None;
+    while std::time::Instant::now() < deadline && winning_refs.is_none() {
+        match tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await {
+            Ok(Some((0, RecoveryLobbyEvent::RecoveryAvailable(recovered))))
+                if recovered.access_structure_ref == asref
+                    && recovered.winning_share_refs.len() == 3 =>
+            {
+                winning_refs = Some(recovered.winning_share_refs);
+            }
+            Ok(Some((0, RecoveryLobbyEvent::StateChanged(snapshot)))) => {
+                leader_state = Some(snapshot.state);
+            }
+            _ => {}
+        }
+    }
+    let winning_refs = winning_refs.expect("the honest shares must still recover the key");
+    let leader_state = leader_state.expect("the leader saw the lobby");
+    assert!(!leader_state.too_many_shares);
+    assert_eq!(leader_state.shares.len(), 33, "the pool keeps every share");
+
+    participants[0].handle.finish(winning_refs).await.unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut finished = false;
+    while std::time::Instant::now() < deadline && !finished {
+        if let Ok(Some((0, RecoveryLobbyEvent::Finished(done, ..)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            assert_eq!(done.access_structure_ref, asref);
+            finished = true;
+        }
+    }
+    assert!(finished, "the leader must finish the recovery");
+}
+
+/// A member who leaves and posts again within one second is back, on every member.
+#[tokio::test]
+async fn quick_leave_and_return_marks_the_member_back() {
+    use frostsnap_core::schnorr_fun::frost::{ShareImage, ShareIndex};
+    use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+
+    let mut rng = ChaCha20Rng::from_seed([37u8; 32]);
+    let relay = MockRelay::run().await.expect("mock relay");
+    let relay_url = relay.url().await;
+    let channel_secret = ChannelSecret::random(&mut rng);
+    let (event_tx, mut event_rx) = mpsc::channel::<(usize, RecoveryLobbyEvent)>(256);
+    let mut participants: Vec<Participant> = Vec::with_capacity(2);
+    for i in 0..2 {
+        let client = Client::builder().build();
+        client.add_relay(&relay_url).await.unwrap();
+        client.connect().await;
+        let identity = NostrIdentity::Generated {
+            nsec: Nsec::generate(),
+            name: format!("p-{i}"),
+            created_at: 1_700_000_000 + i as u64,
+        };
+        let lobby_client =
+            RecoveryLobbyClient::new(lobby_invite(&channel_secret, &identity, &participants))
+                .with_fingerprint(TEST_FINGERPRINT);
+        let (lobby_client, init_event) = if i == 0 {
+            let with_meta = lobby_client.with_metadata(RecoveryChannelMetadata {
+                key_name: "return-test".into(),
+                purpose: KeyPurpose::Test,
+                threshold_hint: None,
+            });
+            let init = with_meta.build_creation_event(&identity).await.unwrap();
+            (with_meta, Some(init))
+        } else {
+            (lobby_client, None)
+        };
+        let handle = lobby_client
+            .run(
+                client.clone(),
+                identity.clone(),
+                init_event,
+                TaggedSink {
+                    index: i,
+                    tx: event_tx.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        participants.push(Participant {
+            client,
+            identity,
+            handle,
+        });
+    }
+    let joiner: PublicKey = participants[1].identity.public_key().unwrap();
+    let share = |seed: u32| {
+        let secret = Scalar::<Secret, NonZero>::from(core::num::NonZeroU32::new(seed).unwrap());
+        SharePost {
+            device_id: DeviceId::new(g!(secret * G).normalize()),
+            device_name: format!("d-{seed}"),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: ShareImage {
+                index: ShareIndex::from(core::num::NonZeroU32::new(seed).unwrap()),
+                image: g!(secret * G).normalize().mark_zero(),
+            },
+            needs_consolidation: false,
+            third_party: None,
+        }
+    };
+    participants[1].handle.post_share(share(1)).await.unwrap();
+    participants[1].handle.leave().await.unwrap();
+    participants[1].handle.post_share(share(2)).await.unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut back = false;
+    while std::time::Instant::now() < deadline && !back {
+        if let Ok(Some((0, RecoveryLobbyEvent::StateChanged(snapshot)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            back = snapshot
+                .state
+                .participants
+                .get(&joiner)
+                .is_some_and(|info| !info.left && info.posted_shares.len() == 2);
+        }
+    }
+    assert!(
+        back,
+        "the leader must see the joiner back after the second share"
+    );
+}
+
+#[tokio::test]
+async fn a_member_who_reopens_after_a_burst_and_a_leave_shows_again() {
+    let mut rng = ChaCha20Rng::from_seed([41u8; 32]);
+    let relay = MockRelay::run().await.expect("mock relay");
+    let relay_url = relay.url().await;
+    let channel_secret = ChannelSecret::random(&mut rng);
+    let (event_tx, mut event_rx) = mpsc::channel::<(usize, RecoveryLobbyEvent)>(256);
+    let identities: Vec<NostrIdentity> = (0..2)
+        .map(|i| NostrIdentity::Generated {
+            nsec: Nsec::generate(),
+            name: format!("p-{i}"),
+            created_at: 1_700_000_000 + i as u64,
+        })
+        .collect();
+    let leader = identities[0].public_key().unwrap();
+    let invite = LobbyInvite {
+        secret: channel_secret,
+        host: leader,
+    };
+    let open = |index: usize| {
+        let (invite, identity, tx) = (invite.clone(), identities[index].clone(), event_tx.clone());
+        let relay_url = relay_url.clone();
+        async move {
+            let client = Client::builder().build();
+            client.add_relay(&relay_url).await.unwrap();
+            client.connect().await;
+            let lobby_client = RecoveryLobbyClient::new(invite)
+                .with_fingerprint(TEST_FINGERPRINT)
+                .with_metadata(RecoveryChannelMetadata {
+                    key_name: "reopen-test".into(),
+                    purpose: KeyPurpose::Test,
+                    threshold_hint: None,
+                });
+            let init = if index == 0 {
+                Some(lobby_client.build_creation_event(&identity).await.unwrap())
+            } else {
+                None
+            };
+            lobby_client
+                .run(client, identity, init, TaggedSink { index, tx })
+                .await
+                .unwrap()
+        }
+    };
+    let _leader = open(0).await;
+    let joiner_handle = open(1).await;
+    let joiner = identities[1].public_key().unwrap();
+
+    // A burst and a Leave stamp the joiner's messages seconds ahead of the wall clock.
+    for _ in 0..3 {
+        joiner_handle.announce_presence().await.unwrap();
+    }
+    joiner_handle.leave().await.unwrap();
+    drop(joiner_handle);
+    assert!(
+        leader_sees(&mut event_rx, joiner, true).await,
+        "the leader sees the joiner leave"
+    );
+
+    // The new handle's Presence must sort after the Leave.
+    let reopened = open(1).await;
+    reopened.announce_presence().await.unwrap();
+    assert!(
+        leader_sees(&mut event_rx, joiner, false).await,
+        "the leader must see the joiner back"
+    );
+}
+
+/// Waits until the leader's view shows `member` with `left` set as given.
+async fn leader_sees(
+    event_rx: &mut mpsc::Receiver<(usize, RecoveryLobbyEvent)>,
+    member: PublicKey,
+    left: bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some((0, RecoveryLobbyEvent::StateChanged(snapshot)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv()).await
+        {
+            let info = snapshot.state.participants.get(&member);
+            if info.is_some_and(|info| info.left == left) {
+                return true;
+            }
+        }
+    }
+    false
 }

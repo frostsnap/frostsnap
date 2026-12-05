@@ -14,6 +14,15 @@ pub struct WaitForToUserMessage<F> {
 pub type Waiter = sync::mpsc::Receiver<bool>;
 
 impl<F> WaitForToUserMessage<F> {
+    /// Ends the wait without the message and tells the waiting caller.
+    fn stop(&mut self) {
+        self.finished.get_or_insert(false);
+        if let Some(sender) = self.sender.take() {
+            // The caller may have stopped waiting already.
+            let _ = sender.send(false);
+        }
+    }
+
     pub fn new(devices: impl IntoIterator<Item = DeviceId>, callback: F) -> (Self, Waiter) {
         let (sender, recv) = sync::mpsc::sync_channel(1);
         (
@@ -44,11 +53,13 @@ where
 
     fn disconnected(&mut self, id: frostsnap_core::DeviceId) {
         if self.cancel_on_disconnected.contains(&id) {
-            self.finished.get_or_insert(false);
-            if let Some(sender) = self.sender.take() {
-                sender.send(false).unwrap();
-            }
+            self.stop();
         }
+    }
+
+    /// A cancel, such as the one after a failed write, wakes the waiting caller.
+    fn cancel(&mut self) {
+        self.stop();
     }
 
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
@@ -72,5 +83,20 @@ where
 
     fn as_mut_any(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UiStack;
+
+    #[test]
+    fn aborting_the_stack_wakes_the_waiting_caller() {
+        let (wait, waiter) = WaitForToUserMessage::new([], |_| false);
+        let mut stack = UiStack::default();
+        stack.push(wait);
+        let _ = stack.abort_all("Saving failed");
+        assert_eq!(waiter.try_recv(), Ok(false));
     }
 }

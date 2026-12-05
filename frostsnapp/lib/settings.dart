@@ -13,6 +13,9 @@ import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/electrum_server_settings.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/logs.dart';
+import 'package:frostsnap/nostr_chat/channel_setup.dart';
+import 'package:frostsnap/nostr_chat/nostr_state.dart';
+import 'package:frostsnap/nostr_chat/profile_settings_page.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
@@ -116,6 +119,8 @@ class SettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final walletCtx = WalletContext.of(context);
     final logCtx = FrostsnapContext.of(context);
+    final devMode =
+        SettingsContext.of(context)?.settings.isInDeveloperMode() ?? false;
 
     return Scaffold(
       appBar: AppBar(title: Text('Settings')),
@@ -164,6 +169,46 @@ class SettingsPage extends StatelessWidget {
                       return CheckAddressPage();
                     },
                   ),
+                  if (devMode)
+                    SettingsItem(
+                      title: Text('Shared wallet'),
+                      icon: Icons.groups_rounded,
+                      builder: (context, title, icon) {
+                        final frostKey = walletCtx.wallet.frostKey();
+                        final nostr = NostrContext.maybeOf(context);
+                        if (frostKey == null || nostr == null) {
+                          return const SizedBox.shrink();
+                        }
+                        final asRef = frostKey
+                            .accessStructures()[0]
+                            .accessStructureRef();
+                        return StreamBuilder<bool>(
+                          stream: nostr.watchCoordinationUi(asRef),
+                          initialData: nostr.isCoordinationUiEnabled(asRef),
+                          builder: (context, snap) {
+                            return Tooltip(
+                              message:
+                                  'Co-sign remotely with other key holders',
+                              child: SwitchListTile(
+                                title: title,
+                                value: snap.data ?? false,
+                                onChanged: (value) async {
+                                  if (value) {
+                                    await enableSharedWallet(context, frostKey);
+                                  } else {
+                                    await nostr.nostrSettings
+                                        .setCoordinationUiEnabled(
+                                          accessStructureRef: asRef,
+                                          enabled: false,
+                                        );
+                                  }
+                                },
+                              ),
+                            );
+                          },
+                        );
+                      },
+                    ),
                   SettingsItem(
                     title: Text(
                       "Delete wallet",
@@ -211,6 +256,15 @@ class SettingsPage extends StatelessWidget {
             SettingsCategory(
               title: 'Advanced',
               items: [
+                // Relay settings only matter for remote wallets, which need developer mode.
+                if (devMode && NostrContext.maybeOf(context) != null)
+                  SettingsItem(
+                    title: Text('Network & relay settings'),
+                    icon: Icons.hub_outlined,
+                    bodyBuilder: (context) {
+                      return const ProfileSettingsPage();
+                    },
+                  ),
                 if (logCtx != null)
                   SettingsItem(
                     title: Text("Logs"),

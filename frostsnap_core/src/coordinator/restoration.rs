@@ -205,6 +205,8 @@ pub struct State {
     tmp_waiting_consolidate: BTreeSet<PendingConsolidation>,
 
     pub(super) tmp_waiting_save: BTreeMap<(DeviceId, ShareImage), (RestorationId, HeldShare2)>,
+    /// Backups a device is saving for a remote recovery lobby, which keeps no restoration here.
+    tmp_waiting_remote_save: BTreeSet<(DeviceId, ShareImage)>,
 }
 
 impl State {
@@ -364,6 +366,7 @@ impl State {
     pub fn clear_tmp_data(&mut self) {
         self.tmp_waiting_consolidate.clear();
         self.tmp_waiting_save.clear();
+        self.tmp_waiting_remote_save.clear();
     }
 }
 
@@ -456,11 +459,51 @@ impl FrostCoordinator {
         // Prepare the HeldShare
         let held_share = state.prepare_save_physical_backup(from, share_image);
 
-        // Save the restoration_id and held_share for when the device confirms
+        // Save the restoration_id and held_share for when the device confirms. A remote save of
+        // the same backup that never got its answer would otherwise take this answer.
+        self.restoration
+            .tmp_waiting_remote_save
+            .remove(&(from, share_image));
         self.restoration
             .tmp_waiting_save
             .insert((from, share_image), (restoration_id, held_share.clone()));
 
+        vec![CoordinatorSend::ToDevice {
+            message: CoordinatorToDeviceMessage::Restoration(
+                CoordinatorRestoration::SavePhysicalBackup2(Box::new(held_share)),
+            ),
+            destinations: [from].into(),
+        }]
+    }
+
+    /// Tells a device to save the backup it was just given for a remote recovery lobby. Until
+    /// then the device holds the backup only in memory, where a cancel, a restart or an unplug
+    /// loses it. The key isn't known yet, so the saved backup carries no key details. The device
+    /// gets those when it consolidates the backup after the lobby recovers the key. The device's
+    /// answer comes back as [`ToUserRestoration::RemotePhysicalBackupSaved`].
+    pub fn tell_device_to_save_physical_backup_for_remote(
+        &mut self,
+        phase: PhysicalBackupPhase,
+    ) -> impl IntoIterator<Item = CoordinatorSend> {
+        let PhysicalBackupPhase {
+            backup: EnteredPhysicalBackup { share_image, .. },
+            from,
+        } = phase;
+        // A local save of the same backup that never got its answer would take this answer.
+        self.restoration
+            .tmp_waiting_save
+            .remove(&(from, share_image));
+        self.restoration
+            .tmp_waiting_remote_save
+            .insert((from, share_image));
+        let held_share = HeldShare2 {
+            access_structure_ref: None,
+            share_image,
+            threshold: None,
+            purpose: None,
+            key_name: None,
+            needs_consolidation: true,
+        };
         vec![CoordinatorSend::ToDevice {
             message: CoordinatorToDeviceMessage::Restoration(
                 CoordinatorRestoration::SavePhysicalBackup2(Box::new(held_share)),
@@ -897,6 +940,19 @@ impl FrostCoordinator {
                             },
                         ),
                     )])
+                } else if self
+                    .restoration
+                    .tmp_waiting_remote_save
+                    .remove(&(from, share_image))
+                {
+                    Ok(vec![CoordinatorSend::ToUser(
+                        CoordinatorToUserMessage::Restoration(
+                            ToUserRestoration::RemotePhysicalBackupSaved {
+                                device_id: from,
+                                share_index: share_image.index,
+                            },
+                        ),
+                    )])
                 } else {
                     Err(Error::coordinator_invalid_message(
                         message.kind(),
@@ -1240,6 +1296,11 @@ pub enum ToUserRestoration {
     PhysicalBackupSaved {
         device_id: DeviceId,
         restoration_id: RestorationId,
+        share_index: ShareIndex,
+    },
+    /// A device saved a backup for a remote recovery lobby.
+    RemotePhysicalBackupSaved {
+        device_id: DeviceId,
         share_index: ShareIndex,
     },
     FinishedConsolidation {

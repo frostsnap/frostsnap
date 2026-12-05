@@ -3,9 +3,13 @@ pub mod channel_runner;
 pub mod identity;
 pub mod keygen;
 pub mod recovery;
+mod send_clock;
 pub mod signing;
 
-pub use channel::{ChannelInitData, ChannelKeys, ChannelSecret, ParticipantShares};
+pub use channel::{
+    ChannelInitData, ChannelKeys, ChannelSecret, InviteLinkError, LobbyInvite, ParticipantShares,
+    WalletInvite,
+};
 pub use channel_runner::{ChannelRunner, GroupMember, NostrProfile};
 pub use identity::{NostrIdentity, Nsec};
 pub use nostr_sdk::nips::nip19::ToBech32;

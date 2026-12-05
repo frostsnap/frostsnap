@@ -11,6 +11,9 @@ anyhow = "1"
 base64 = "0.22"
 frostsnap_coordinator = { workspace = true }
 frostsnap_core = { workspace = true }
+frostsnap_nostr = { workspace = true }
+nostr-lmdb = "0.44"
+nostr-sdk = { version = "0.44", features = ["nip44"] }
 lazy_static = "1.4"
 tracing-subscriber = { version = "0.3" }
 tracing = { workspace = true, features = ["std"] }
@@ -22,10 +25,16 @@ ur = { git = "https://github.com/nickfarrow/ur-rs", rev = "2e267e5e019b6c8129f66
 rusqlite = "0.31.0"
 sha2.workspace = true
 rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
 time = { version = "0.3.36", features = ["formatting"] }
 bip21 = {version = "0.5.0", default-features = false}
 futures.workspace = true
 frostsnapp_macros.workspace = true
+tokio = { version = "1", features = ["sync", "rt"] }
+tokio-util = { version = "0.7" }
+chacha20poly1305 = { version = "0.10", default-features = false }
+zeroize = "1"
 
 [build-dependencies]
 frostsnap_secure_boot.workspace = true
@@ -45,6 +54,18 @@ features = [
 
 [target.'cfg(target_os = "android")'.dependencies]
 tracing-logcat = "0.1"
+
+# The system keyring that keeps the key sealing the Nostr identity. Android uses its own Keystore
+# code instead, and the Linux backend talks to the Secret Service over zbus, so the AppImage needs
+# no libdbus.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 frostsnap_desktop_camera = { workspace = true }

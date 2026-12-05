@@ -5,7 +5,7 @@ use rusqlite::params;
 use std::collections::BTreeMap;
 use tracing::{event, Level};
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct BackupState {
     // Maps each access_structure_ref to a map of share_index -> complete boolean.
     runs: BTreeMap<AccessStructureRef, BTreeMap<u32, bool>>,

@@ -241,6 +241,11 @@ Future<List<EncodedSignature>?> showSigningProgressDialog(
   }
 }
 
+Future<void> showSignatureDialog(
+  BuildContext context,
+  EncodedSignature signature,
+) => _showSignatureDialog(context, signature);
+
 Future<void> _showSignatureDialog(
   BuildContext context,
   EncodedSignature signature,

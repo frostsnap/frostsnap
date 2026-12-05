@@ -103,6 +103,22 @@ impl SuperWallet {
         txs.into()
     }
 
+    /// Single-transaction lookup by hex txid. Returns `None` if the txid is
+    /// malformed, unknown, or does not touch `master_appkey`.
+    #[frb(sync)]
+    pub fn get_tx(
+        &self,
+        master_appkey: MasterAppkey,
+        txid: String,
+    ) -> Option<crate::api::bitcoin::Transaction> {
+        let parsed = bitcoin::Txid::from_str(&txid).ok()?;
+        self.inner
+            .lock()
+            .unwrap()
+            .get_transaction(master_appkey, parsed)
+            .map(Into::into)
+    }
+
     pub fn reconnect(&self) {
         self.chain_sync.reconnect();
     }

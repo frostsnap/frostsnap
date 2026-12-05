@@ -42,7 +42,9 @@ pub mod signing;
 pub use coordinator_to_user::*;
 pub use keys::BeginKeygen;
 use signing::SigningMutation;
-pub use signing::{ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness};
+pub use signing::{
+    FromBinoncesError, ParticipantBinonces, ParticipantSignatureShares, RemoteSignRandomness,
+};
 
 pub const MIN_NONCES_BEFORE_REQUEST: u32 = NONCE_BATCH_SIZE / 2;
 
@@ -455,10 +457,23 @@ impl FrostCoordinator {
                     .map(Mutation::Restoration);
             }
             RemoteSigning(inner) => {
-                return self
-                    .remote_signing
-                    .apply_mutation(inner)
-                    .map(Mutation::RemoteSigning);
+                // A log written before ConsumeNonces came first can hold a Use with no
+                // ConsumeNonces. Applying the Use spends the reservation's nonces too, so such a
+                // log can't hand them out again. In a newer log they're spent already, and this
+                // changes nothing.
+                let consume = match &inner {
+                    remote_signing::RemoteSigningMutation::UseRemoteSignSession {
+                        id,
+                        device_id,
+                        ..
+                    } => self.remote_signing.reservation_consumption(*id, *device_id),
+                    _ => None,
+                };
+                let applied = self.remote_signing.apply_mutation(inner)?;
+                if let Some(consume) = consume {
+                    self.apply_mutation(Mutation::Signing(consume));
+                }
+                return Some(Mutation::RemoteSigning(applied));
             }
         }
 
@@ -1608,7 +1623,35 @@ impl FrostCoordinator {
                     .values()
                     .map(|session| &session.init.group_request.sign_task),
             )
+            // A remote proposal takes its change index before any local session exists, so the
+            // tasks we proposed or offered to sign remotely reserve theirs too, until they're
+            // cancelled or their transaction is broadcast.
+            .chain(self.remote_signing.sign_tasks())
             .flat_map(|task| task.reserved_change_indices(master_appkey, account))
+            .collect()
+    }
+
+    /// The transactions this coordinator proposed or offered to sign remotely.
+    pub fn remote_signing_txids(&self) -> BTreeSet<bitcoin::Txid> {
+        self.remote_signing
+            .sign_tasks()
+            .filter_map(|task| match task {
+                crate::WireSignTask::BitcoinTransaction(template) => Some(template.txid()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Coins that the remote sign tasks this coordinator proposed or offered to sign spend. A
+    /// new send must not spend them again while those tasks are pending.
+    pub fn reserved_remote_outpoints(&self) -> BTreeSet<bitcoin::OutPoint> {
+        self.remote_signing
+            .sign_tasks()
+            .filter_map(|task| match task {
+                crate::WireSignTask::BitcoinTransaction(template) => Some(template),
+                _ => None,
+            })
+            .flat_map(|template| template.inputs().iter().map(|input| input.outpoint()))
             .collect()
     }
 
@@ -1637,6 +1680,11 @@ impl FrostCoordinator {
 
     pub fn finished_signing_sessions(&self) -> &BTreeMap<SignSessionId, FinishedSignSession> {
         &self.finished_signing_sessions
+    }
+
+    /// Whether a keygen with this id is in progress.
+    pub fn has_pending_keygen(&self, keygen_id: KeygenId) -> bool {
+        self.pending_keygens.contains_key(&keygen_id)
     }
 
     pub fn cancel_keygen(&mut self, keygen_id: KeygenId) {
@@ -1968,6 +2016,13 @@ pub enum StartSignError {
     /// arrived with different access structure or sign task than the
     /// first. Remote sessions commit to those values at offer time.
     ConflictingRemoteSignSession,
+    InvalidBinonces(FromBinoncesError),
+    /// The confirmed binonce set doesn't carry the binonces this device reserved, under its
+    /// own share index, so the device's share could never verify.
+    ReservationNotInSession,
+    /// The reservation is still open but its nonces were already spent, so handing them to
+    /// the device again could reuse a nonce.
+    ReservationNoncesSpent,
 }
 
 impl fmt::Display for StartSignError {
@@ -2010,6 +2065,15 @@ impl fmt::Display for StartSignError {
             StartSignError::ConflictingRemoteSignSession => write!(
                 f,
                 "a remote sign session with this id was offered with different access structure or sign task"
+            ),
+            StartSignError::InvalidBinonces(e) => write!(f, "invalid remote signing binonces: {e}"),
+            StartSignError::ReservationNotInSession => write!(
+                f,
+                "the signing session doesn't include the nonces this device reserved"
+            ),
+            StartSignError::ReservationNoncesSpent => write!(
+                f,
+                "the nonces this device reserved were already spent"
             ),
         }
     }

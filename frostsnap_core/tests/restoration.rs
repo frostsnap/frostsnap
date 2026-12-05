@@ -692,3 +692,123 @@ fn per_ref_consolidation_uses_each_wallets_own_key() {
         .consolidate_pending_physical_backups(device_id, ref_b, key_b)
         .is_ok());
 }
+
+/// Records what the coordinator tells the user about remote saves, and otherwise acts as
+/// [`TestEnv`].
+#[derive(Default)]
+struct RemoteSaveEnv {
+    inner: TestEnv,
+    saved: Vec<(
+        frostsnap_core::DeviceId,
+        frostsnap_core::schnorr_fun::frost::ShareIndex,
+    )>,
+}
+
+impl frostsnap_core::test::Env for RemoteSaveEnv {
+    fn user_react_to_coordinator(
+        &mut self,
+        run: &mut frostsnap_core::test::Run,
+        coordinator_index: usize,
+        message: frostsnap_core::coordinator::CoordinatorToUserMessage,
+        rng: &mut impl rand_chacha::rand_core::RngCore,
+    ) {
+        use frostsnap_core::coordinator::restoration::ToUserRestoration;
+        use frostsnap_core::coordinator::CoordinatorToUserMessage;
+        if let CoordinatorToUserMessage::Restoration(
+            ToUserRestoration::RemotePhysicalBackupSaved {
+                device_id,
+                share_index,
+            },
+        ) = &message
+        {
+            self.saved.push((*device_id, *share_index));
+        }
+        self.inner
+            .user_react_to_coordinator(run, coordinator_index, message, rng)
+    }
+
+    fn user_react_to_device(
+        &mut self,
+        run: &mut frostsnap_core::test::Run,
+        from: frostsnap_core::DeviceId,
+        message: frostsnap_core::device::DeviceToUserMessage,
+        rng: &mut impl rand_chacha::rand_core::RngCore,
+    ) {
+        self.inner.user_react_to_device(run, from, message, rng)
+    }
+}
+
+/// A remote recovery lobby has the device save the backup it was given before the app posts the
+/// share. The saved backup outlives the cancel that wipes what a device holds in memory, so the
+/// device can still consolidate the share once the lobby recovers the key.
+#[test]
+fn a_backup_saved_for_a_remote_lobby_survives_a_cancel() {
+    let mut rng = ChaCha20Rng::from_seed([71u8; 32]);
+    let mut env = RemoteSaveEnv::default();
+    let mut run =
+        Run::start_after_keygen_and_nonces(3, 2, &mut env.inner, &mut rng, 2, KeyPurpose::Test);
+    let device_id = *run.device_set().iter().next().unwrap();
+    let access_structure_ref = run
+        .coordinator
+        .iter_keys()
+        .next()
+        .unwrap()
+        .access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let display_backup = run
+        .coordinator
+        .request_device_display_backup(device_id, access_structure_ref, TEST_ENCRYPTION_KEY)
+        .unwrap();
+    run.extend(display_backup);
+    run.run_until_finished(&mut env, &mut rng).unwrap();
+    let (_, backup) = env.inner.backups[&device_id].clone();
+
+    // A blank device in a remote lobby, which keeps no restoration on this coordinator.
+    run.clear_coordinator();
+    let blank = run.new_device(&mut rng);
+    let unsaved = run.new_device(&mut rng);
+    env.inner.backup_to_enter.insert(blank, backup.clone());
+    env.inner.backup_to_enter.insert(unsaved, backup);
+    let mut enter = |run: &mut Run, env: &mut RemoteSaveEnv, device| {
+        let load = run
+            .coordinator
+            .tell_device_to_load_physical_backup(EnterPhysicalId::new(&mut rng), device);
+        run.extend(load);
+        run.run_until_finished(env, &mut rng).unwrap();
+        *env.inner.physical_backups_entered.last().unwrap()
+    };
+    let phase = enter(&mut run, &mut env, blank);
+    enter(&mut run, &mut env, unsaved);
+
+    // A local save of the same backup that never reached the device, as when the app went away
+    // while it was sent. Its wait must not take the remote save's answer.
+    let restoration_id = frostsnap_core::RestorationId::new(&mut rng);
+    run.coordinator
+        .start_restoring_key("abandoned".into(), None, KeyPurpose::Test, restoration_id);
+    let _never_sent = run
+        .coordinator
+        .tell_device_to_save_physical_backup(phase, restoration_id);
+
+    let save = run
+        .coordinator
+        .tell_device_to_save_physical_backup_for_remote(phase);
+    run.extend(save);
+    run.run_until_finished(&mut env, &mut ChaCha20Rng::from_seed([72u8; 32]))
+        .unwrap();
+    assert_eq!(env.saved, [(blank, phase.backup.share_image.index)]);
+
+    // What a Cancel does on the device.
+    run.device(blank).clear_tmp_data();
+    run.device(unsaved).clear_tmp_data();
+    let saved = run.device(blank).saved_backups();
+    let saved = saved
+        .get(&phase.backup.share_image)
+        .expect("the saved backup survives the cancel");
+    assert!(saved.key_name.is_none() && saved.purpose.is_none());
+    assert!(
+        run.device(unsaved).saved_backups().is_empty(),
+        "a backup the device never saved is gone"
+    );
+}

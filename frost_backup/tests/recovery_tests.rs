@@ -600,3 +600,76 @@ fn a_card_failing_its_checksum_on_the_real_key_fails_recovery() {
     let with_bad = [shares[0].clone(), shares[1].clone(), bad_checksum];
     assert!(recovery::recover_secret_fuzzy(&with_bad, WEAK_FINGERPRINT, None).is_none());
 }
+
+/// `count` images of keys nobody holds, at indices from `first_index`.
+fn junk_images(count: u32, first_index: u32, rng: &mut StdRng) -> Vec<ShareImage> {
+    (0..count)
+        .map(|i| ShareImage {
+            index: Scalar::<Public, Zero>::from(first_index + i),
+            image: g!({ Scalar::<Secret, NonZero>::random(rng) } * G)
+                .normalize()
+                .mark_zero(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_bounded_search_finds_a_large_honest_set_at_once() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let (shares, shared_key) =
+        ShareBackup::generate_shares(s!(42), 12, 12, TEST_FINGERPRINT, &mut rng);
+    let images: Vec<ShareImage> = shares.iter().map(|s| s.share_image()).collect();
+    // An unbounded search without a threshold tries thousands of subsets before size 12.
+    let found = recovery::find_valid_subset_within(&images, TEST_FINGERPRINT, None, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.shared_key.public_key(), shared_key.public_key());
+    assert_eq!(found.compatible.len(), 12);
+
+    // A 2-of-12 key holds fewer fingerprint bits than the whole fingerprint, and still comes
+    // out in one step.
+    let (shares, shared_key) =
+        ShareBackup::generate_shares(s!(43), 2, 12, TEST_FINGERPRINT, &mut rng);
+    let images: Vec<ShareImage> = shares.iter().map(|s| s.share_image()).collect();
+    let found = recovery::find_valid_subset_within(&images, TEST_FINGERPRINT, None, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.shared_key.public_key(), shared_key.public_key());
+}
+
+#[test]
+fn a_bounded_search_gives_up_past_its_work() {
+    let mut rng = StdRng::seed_from_u64(8);
+    let (shares, shared_key) =
+        ShareBackup::generate_shares(s!(42), 3, 3, TEST_FINGERPRINT, &mut rng);
+    // Seven junk images at each honest index, ahead of the honest ones.
+    let mut images: Vec<ShareImage> = (1..=3)
+        .flat_map(|index| (0..7).map(move |_| index))
+        .flat_map(|index| junk_images(1, index, &mut rng))
+        .collect();
+    images.extend(shares.iter().map(|s| s.share_image()));
+
+    assert_eq!(
+        recovery::find_valid_subset_within(&images, TEST_FINGERPRINT, Some(3), 100).unwrap_err(),
+        recovery::SearchTooLarge
+    );
+    let found = recovery::find_valid_subset_within(&images, TEST_FINGERPRINT, Some(3), 100_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.shared_key.public_key(), shared_key.public_key());
+}
+
+/// A 2-of-n key carries one coefficient's fingerprint bits, so a search without a threshold
+/// can't stop early for it. Running out of work must still give the key the search found.
+#[test]
+fn a_bounded_search_keeps_a_two_of_n_key_it_found() {
+    let mut rng = StdRng::seed_from_u64(9);
+    let (shares, shared_key) =
+        ShareBackup::generate_shares(s!(44), 2, 3, TEST_FINGERPRINT, &mut rng);
+    let mut images: Vec<ShareImage> = shares[..2].iter().map(|s| s.share_image()).collect();
+    images.extend(junk_images(9, 10, &mut rng));
+    let found = recovery::find_valid_subset_within(&images, TEST_FINGERPRINT, None, 60_000)
+        .unwrap()
+        .expect("the honest pair gives the key");
+    assert_eq!(found.shared_key.public_key(), shared_key.public_key());
+}

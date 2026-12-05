@@ -11,10 +11,11 @@ use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::schnorr_fun::fun::{KeyPair, Scalar};
 use frostsnap_core::test::Run;
 use frostsnap_nostr::{
-    channel::ChannelSecret,
+    channel::{ChannelSecret, LobbyInvite},
     keygen::{
-        DeviceKind, DeviceRegistration, LobbyChannelMetadata, LobbyClient, LobbyEvent, LobbyHandle,
-        LobbyState, ParticipantStatus, ProtocolClient, ProtocolHandle, SelectedCoordinator,
+        CancelReason, DeviceKind, DeviceRegistration, LobbyChannelMetadata, LobbyClient,
+        LobbyEvent, LobbyHandle, LobbyState, ParticipantStatus, ProtocolClient, ProtocolHandle,
+        SelectedCoordinator,
     },
     EventId, NostrIdentity, Nsec, PublicKey, ToBech32,
 };
@@ -87,6 +88,19 @@ fn identity_from_keys(keys: &Keys, name: &str) -> NostrIdentity {
     }
 }
 
+/// The invite a host built from `secret` and its own key.
+fn lobby_invite(secret: &ChannelSecret, host: &Keys) -> LobbyInvite {
+    LobbyInvite {
+        secret: secret.clone(),
+        host: host.public_key().into(),
+    }
+}
+
+fn test_device_id(i: usize) -> frostsnap_core::DeviceId {
+    let scalar = Scalar::from(core::num::NonZeroU32::new(i as u32 + 1).expect("non-zero"));
+    frostsnap_core::DeviceId::new(KeyPair::new(scalar).public_key())
+}
+
 async fn run_keygen_test(
     device_counts: &[usize],
     selected_participants: &[usize],
@@ -124,7 +138,7 @@ async fn run_keygen_test(
         client.add_relay(&relay_url).await.unwrap();
         client.connect().await;
 
-        let lobby_client = LobbyClient::new(channel_secret.clone());
+        let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys_by_index[0]));
         let init_event = if i == 0 {
             let meta = LobbyChannelMetadata {
                 key_name: "test-key".into(),
@@ -175,6 +189,7 @@ async fn run_keygen_test(
                 device_id: *id,
                 name: format!("device-{i}-{j}"),
                 kind: DeviceKind::Frostsnap,
+                third_party: None,
             })
             .collect();
         let outcome = side
@@ -252,7 +267,7 @@ async fn run_keygen_test(
                 pump(&nostr_sides, &mut run, &mut rng).await;
             }
             Ok(Some((_, TestEvent::Lobby(LobbyEvent::LobbyChanged(_))))) => continue,
-            Ok(Some((_, TestEvent::Lobby(LobbyEvent::Cancelled)))) => continue,
+            Ok(Some((_, TestEvent::Lobby(LobbyEvent::Cancelled { .. })))) => continue,
             Ok(Some((_, TestEvent::Lobby(LobbyEvent::AllAcked)))) => continue,
             Ok(Some((i, TestEvent::Keygen(message)))) => {
                 keygen_messages_seen[i] += 1;
@@ -321,7 +336,7 @@ async fn host_sees_self_on_open() {
     client.add_relay(&relay_url).await.unwrap();
     client.connect().await;
 
-    let lobby_client = LobbyClient::new(channel_secret);
+    let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys));
     let meta = LobbyChannelMetadata {
         key_name: "test-key".into(),
         purpose: KeyPurpose::Test,
@@ -399,7 +414,7 @@ async fn lobby_full_lifecycle() {
         client.add_relay(&relay_url).await.unwrap();
         client.connect().await;
 
-        let lobby_client = LobbyClient::new(channel_secret.clone());
+        let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys[0]));
         let init_event = if i == 0 {
             let meta = LobbyChannelMetadata {
                 key_name: "test-key".into(),
@@ -451,9 +466,10 @@ async fn lobby_full_lifecycle() {
     // Both participants mark themselves Ready.
     for (i, handle) in lobby_handles.iter().enumerate() {
         let regs = vec![DeviceRegistration {
-            device_id: frostsnap_core::DeviceId([i as u8; 33]),
+            device_id: test_device_id(i),
             name: format!("device-{i}"),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }];
         handle.register_devices(&nostr_keys[i], regs).await.unwrap();
     }
@@ -490,7 +506,12 @@ async fn lobby_full_lifecycle() {
             break;
         }
         match tokio::time::timeout(remaining, event_rx.recv()).await {
-            Ok(Some((i, TestEvent::Lobby(LobbyEvent::Cancelled)))) => saw_cancelled[i] = true,
+            Ok(Some((
+                i,
+                TestEvent::Lobby(LobbyEvent::Cancelled {
+                    reason: CancelReason::HostCancelled,
+                }),
+            ))) => saw_cancelled[i] = true,
             Ok(Some(_)) => continue,
             Ok(None) | Err(_) => break,
         }
@@ -532,7 +553,7 @@ async fn setup_registered_lobby(
         client.add_relay(&relay_url).await.unwrap();
         client.connect().await;
 
-        let lobby_client = LobbyClient::new(channel_secret.clone());
+        let lobby_client = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys[0]));
         let init_event = if i == 0 {
             let meta = LobbyChannelMetadata {
                 key_name: "test-key".into(),
@@ -575,9 +596,10 @@ async fn setup_registered_lobby(
     let mut register_event_ids = Vec::with_capacity(n);
     for (i, handle) in lobby_handles.iter().enumerate() {
         let regs = vec![DeviceRegistration {
-            device_id: frostsnap_core::DeviceId([i as u8; 33]),
+            device_id: test_device_id(i),
             name: format!("device-{i}"),
             kind: DeviceKind::Frostsnap,
+            third_party: None,
         }];
         let outcome = handle.register_devices(&nostr_keys[i], regs).await.unwrap();
         register_event_ids.push(outcome.inner_event_id);
@@ -742,7 +764,12 @@ async fn leave_after_start_aborts() {
             break;
         }
         match tokio::time::timeout(remaining, event_rx.recv()).await {
-            Ok(Some((i, TestEvent::Lobby(LobbyEvent::Cancelled)))) => saw_cancelled[i] = true,
+            Ok(Some((
+                i,
+                TestEvent::Lobby(LobbyEvent::Cancelled {
+                    reason: CancelReason::SelectedMemberLeft,
+                }),
+            ))) => saw_cancelled[i] = true,
             Ok(Some(_)) => continue,
             Ok(None) | Err(_) => break,
         }
@@ -806,31 +833,31 @@ async fn ack_with_wrong_etag_ignored() {
 #[tokio::test]
 async fn start_with_unmeetable_threshold_ignored() {
     let n = 2;
-    let (_relay, _clients, lobby_handles, nostr_keys, mut event_rx, selected) =
-        setup_registered_lobby(n, 19).await;
-
-    for threshold in [0, n as u16 + 1] {
+    // A host signs one start per lobby, so each threshold gets its own lobby.
+    for (seed, threshold) in [(19, 0), (20, n as u16 + 1)] {
+        let (_relay, _clients, lobby_handles, nostr_keys, mut event_rx, selected) =
+            setup_registered_lobby(n, seed).await;
         lobby_handles[0]
             .start_keygen(&nostr_keys[0], &selected, threshold)
             .await
             .unwrap();
-    }
 
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, event_rx.recv()).await {
-            Ok(Some((i, TestEvent::Lobby(LobbyEvent::LobbyChanged(snapshot))))) => {
-                assert!(
-                    snapshot.state.keygen.is_none(),
-                    "participant {i} resolved a keygen whose threshold can't be met",
-                );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, event_rx.recv()).await {
+                Ok(Some((i, TestEvent::Lobby(LobbyEvent::LobbyChanged(snapshot))))) => {
+                    assert!(
+                        snapshot.state.keygen.is_none(),
+                        "participant {i} resolved a keygen whose threshold can't be met",
+                    );
+                }
+                Ok(Some((_, TestEvent::Lobby(LobbyEvent::KeygenResolved { .. })))) => {
+                    panic!("KeygenResolved fired for a threshold that can't be met")
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
             }
-            Ok(Some((_, TestEvent::Lobby(LobbyEvent::KeygenResolved { .. })))) => {
-                panic!("KeygenResolved fired for a threshold that can't be met")
-            }
-            Ok(Some(_)) => continue,
-            Ok(None) | Err(_) => break,
         }
     }
 }
@@ -892,4 +919,534 @@ async fn pump(nostr_sides: &[NostrSide], run: &mut Run, rng: &mut ChaCha20Rng) {
         }
         run.run_until_finished(&mut DefaultEnv, rng).unwrap();
     }
+}
+
+#[tokio::test]
+async fn quick_reregister_and_rejoin_keep_the_order_the_user_chose() {
+    let n = 2;
+    let (_relay, _clients, lobby_handles, nostr_keys, mut event_rx, selected) =
+        setup_registered_lobby(n, 17).await;
+    let joiner_pk: PublicKey = nostr_keys[1].public_key().into();
+    let register = |name: &str, seed: usize| {
+        vec![DeviceRegistration {
+            device_id: test_device_id(seed),
+            name: name.into(),
+            kind: DeviceKind::Frostsnap,
+            third_party: None,
+        }]
+    };
+    let shows_register = |register_id: EventId| {
+        move |states: &[Option<LobbyState>]| {
+            states.iter().all(|s| {
+                s.as_ref().is_some_and(|st| {
+                    st.participants
+                        .get(&joiner_pk)
+                        .is_some_and(|p| p.register_event_id == Some(register_id))
+                })
+            })
+        }
+    };
+
+    // Re-registering several times within one second keeps the last Register on every member.
+    let mut last = None;
+    for (k, name) in ["r1", "r2", "r3"].into_iter().enumerate() {
+        let outcome = lobby_handles[1]
+            .register_devices(&nostr_keys[1], register(name, 10 + k))
+            .await
+            .unwrap();
+        last = Some(outcome.inner_event_id);
+    }
+    let last = last.unwrap();
+    let states = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        shows_register(last),
+    )
+    .await;
+    assert!(
+        shows_register(last)(&states),
+        "every member must keep the joiner's last Register"
+    );
+
+    // Leaving and rejoining right away keeps the joiner in a round that selects the rejoin.
+    lobby_handles[1].leave(&nostr_keys[1]).await.unwrap();
+    let rejoin = lobby_handles[1]
+        .register_devices(&nostr_keys[1], register("r4", 20))
+        .await
+        .unwrap()
+        .inner_event_id;
+    let states = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        shows_register(rejoin),
+    )
+    .await;
+    assert!(
+        shows_register(rejoin)(&states),
+        "every member must show the joiner back after a rejoin"
+    );
+    let selection = vec![
+        SelectedCoordinator {
+            register_event_id: selected[0].register_event_id,
+            pubkey: selected[0].pubkey,
+        },
+        SelectedCoordinator {
+            register_event_id: rejoin,
+            pubkey: joiner_pk,
+        },
+    ];
+    lobby_handles[0]
+        .start_keygen(&nostr_keys[0], &selection, 2)
+        .await
+        .unwrap();
+    wait_for_keygen_resolved_all(&mut event_rx, n).await;
+}
+
+#[tokio::test]
+async fn retried_start_keygen_republishes_the_same_event() {
+    let n = 2;
+    let (_relay, _clients, lobby_handles, nostr_keys, mut event_rx, selected) =
+        setup_registered_lobby(n, 19).await;
+    let first = lobby_handles[0]
+        .start_keygen(&nostr_keys[0], &selected, 2)
+        .await
+        .unwrap();
+    // The host retries, as it would after a relay stored the start without confirming.
+    let retry = lobby_handles[0]
+        .start_keygen(&nostr_keys[0], &selected, 2)
+        .await
+        .unwrap();
+    assert_eq!(retry.inner_event_id, first.inner_event_id);
+    assert_eq!(
+        wait_for_keygen_resolved_all(&mut event_rx, n).await,
+        first.inner_event_id
+    );
+}
+
+#[tokio::test]
+async fn a_new_handle_after_a_burst_still_registers_last() {
+    let n = 2;
+    let seed = 23;
+    let (relay, _clients, mut lobby_handles, nostr_keys, mut event_rx, _selected) =
+        setup_registered_lobby(n, seed).await;
+    let joiner_pk: PublicKey = nostr_keys[1].public_key().into();
+    let register = |name: &str, device: usize| {
+        vec![DeviceRegistration {
+            device_id: test_device_id(device),
+            name: name.into(),
+            kind: DeviceKind::Frostsnap,
+            third_party: None,
+        }]
+    };
+    let shows_register = |register_id: EventId| {
+        move |states: &[Option<LobbyState>]| {
+            states.iter().all(|s| {
+                s.as_ref().is_some_and(|st| {
+                    st.participants
+                        .get(&joiner_pk)
+                        .is_some_and(|p| p.register_event_id == Some(register_id))
+                })
+            })
+        }
+    };
+
+    // A burst stamps the joiner's messages seconds ahead of the wall clock.
+    let mut last = None;
+    for k in 0..3 {
+        let outcome = lobby_handles[1]
+            .register_devices(&nostr_keys[1], register("burst", 30 + k))
+            .await
+            .unwrap();
+        last = Some(outcome.inner_event_id);
+    }
+    let last = last.unwrap();
+    collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        shows_register(last),
+    )
+    .await;
+    drop(lobby_handles.remove(1));
+
+    // The joiner opens the lobby again with a new handle and a new client.
+    let channel_secret = ChannelSecret::random(&mut ChaCha20Rng::seed_from_u64(seed));
+    let client = Client::builder().build();
+    client.add_relay(relay.url().await).await.unwrap();
+    client.connect().await;
+    let (tx, mut rx) = mpsc::channel::<(usize, TestEvent)>(256);
+    let handle = LobbyClient::new(lobby_invite(&channel_secret, &nostr_keys[0]))
+        .run(
+            client,
+            identity_from_keys(&nostr_keys[1], "p-1-again"),
+            None,
+            TaggedLobbySink { index: 0, tx },
+        )
+        .await
+        .unwrap();
+    // The new handle sends at once. Its clock waits for the replay of the burst.
+    let _ = &mut rx;
+    let newest = handle
+        .register_devices(&nostr_keys[1], register("after-restart", 40))
+        .await
+        .unwrap()
+        .inner_event_id;
+    let host_shows_newest = |states: &[Option<LobbyState>]| shows_register(newest)(&states[..1]);
+    let host_state = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        host_shows_newest,
+    )
+    .await;
+    assert!(
+        host_shows_newest(&host_state),
+        "the host must keep the Register the new handle sent"
+    );
+}
+
+/// Opens the lobby again as `keys`, with a new client and a new handle.
+async fn reopen(
+    relay: &MockRelay,
+    seed: u64,
+    host: &Keys,
+    keys: &Keys,
+    name: &str,
+) -> (LobbyHandle, mpsc::Receiver<(usize, TestEvent)>) {
+    let channel_secret = ChannelSecret::random(&mut ChaCha20Rng::seed_from_u64(seed));
+    let client = Client::builder().build();
+    client.add_relay(relay.url().await).await.unwrap();
+    client.connect().await;
+    let (tx, rx) = mpsc::channel::<(usize, TestEvent)>(256);
+    let handle = LobbyClient::new(lobby_invite(&channel_secret, host))
+        .run(
+            client,
+            identity_from_keys(keys, name),
+            None,
+            TaggedLobbySink { index: 0, tx },
+        )
+        .await
+        .unwrap();
+    (handle, rx)
+}
+
+#[tokio::test]
+async fn a_member_who_reopens_after_a_burst_and_a_leave_shows_again() {
+    let n = 2;
+    let seed = 29;
+    let (relay, _clients, mut lobby_handles, nostr_keys, mut event_rx, _selected) =
+        setup_registered_lobby(n, seed).await;
+    let joiner_pk: PublicKey = nostr_keys[1].public_key().into();
+    // A burst and a Leave stamp the joiner's messages seconds ahead of the wall clock.
+    for k in 0..3 {
+        let devices = vec![DeviceRegistration {
+            device_id: test_device_id(50 + k),
+            name: "burst".into(),
+            kind: DeviceKind::Frostsnap,
+            third_party: None,
+        }];
+        lobby_handles[1]
+            .register_devices(&nostr_keys[1], devices)
+            .await
+            .unwrap();
+    }
+    lobby_handles[1].leave(&nostr_keys[1]).await.unwrap();
+    let host_lacks_joiner = |states: &[Option<LobbyState>]| {
+        states[0]
+            .as_ref()
+            .is_some_and(|st| !st.participants.contains_key(&joiner_pk))
+    };
+    let left = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(3),
+        host_lacks_joiner,
+    )
+    .await;
+    assert!(host_lacks_joiner(&left));
+    drop(lobby_handles.remove(1));
+
+    // The new handle's automatic Presence must sort after the Leave.
+    let (_handle, _rx) = reopen(&relay, seed, &nostr_keys[0], &nostr_keys[1], "back").await;
+    let host_shows_joiner = |states: &[Option<LobbyState>]| {
+        states[0]
+            .as_ref()
+            .is_some_and(|st| st.participants.contains_key(&joiner_pk))
+    };
+    let back = collect_lobby_states(
+        &mut event_rx,
+        n,
+        std::time::Duration::from_secs(5),
+        host_shows_joiner,
+    )
+    .await;
+    assert!(
+        host_shows_joiner(&back),
+        "the host must see the joiner again"
+    );
+}
+
+#[tokio::test]
+async fn a_new_host_handle_sends_the_start_an_earlier_handle_sent() {
+    let seed = 31;
+    let (relay, _clients, mut lobby_handles, nostr_keys, mut event_rx, selected) =
+        setup_registered_lobby(2, seed).await;
+    let first = lobby_handles[0]
+        .start_keygen(&nostr_keys[0], &selected, 2)
+        .await
+        .unwrap();
+    drop(lobby_handles.remove(0));
+
+    // The host opens the lobby again and retries, as after a restart.
+    let (host, _rx) = reopen(&relay, seed, &nostr_keys[0], &nostr_keys[0], "host").await;
+    let retry = host
+        .start_keygen(&nostr_keys[0], &selected, 2)
+        .await
+        .unwrap();
+    assert_eq!(retry.inner_event_id, first.inner_event_id);
+    assert!(
+        host.start_keygen(&nostr_keys[0], &selected, 1)
+            .await
+            .is_err(),
+        "a start with another threshold would split the members"
+    );
+    let joiner_resolved = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some((1, TestEvent::Lobby(LobbyEvent::KeygenResolved { resolved, .. }))) =
+                event_rx.recv().await
+            {
+                break resolved.keygen_event_id;
+            }
+        }
+    })
+    .await
+    .expect("the joiner resolves the keygen");
+    assert_eq!(joiner_resolved, first.inner_event_id);
+}
+
+#[tokio::test]
+async fn a_joiner_who_leaves_or_drops_at_once_stays_gone() {
+    let relay = MockRelay::run().await.expect("failed to start relay");
+    let relay_url = relay.url().await;
+    let connect = || async {
+        let client = Client::builder().build();
+        client.add_relay(&relay_url).await.unwrap();
+        client.connect().await;
+        client
+    };
+    let host = Keys::generate();
+    let invite = lobby_invite(&ChannelSecret([0x65; 16]), &host);
+    let creation = LobbyClient::new(invite.clone())
+        .build_creation_event(
+            &host,
+            &LobbyChannelMetadata {
+                key_name: "gone".into(),
+                purpose: KeyPurpose::Test,
+            },
+        )
+        .await
+        .unwrap();
+    let (event_tx, mut event_rx) = mpsc::channel::<(usize, TestEvent)>(256);
+    let _host = LobbyClient::new(invite.clone())
+        .run(
+            connect().await,
+            identity_from_keys(&host, "host"),
+            Some(creation),
+            TaggedLobbySink {
+                index: 0,
+                tx: event_tx.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Each joiner leaves, or drops its handle, before its automatic Presence goes out.
+    let mut gone = Vec::new();
+    for i in 0..6 {
+        let joiner = Keys::generate();
+        let handle = LobbyClient::new(invite.clone())
+            .run(
+                connect().await,
+                identity_from_keys(&joiner, &format!("j-{i}")),
+                None,
+                TaggedLobbySink {
+                    index: 1,
+                    tx: event_tx.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        if i % 2 == 0 {
+            handle.leave(&joiner).await.unwrap();
+        }
+        drop(handle);
+        gone.push(PublicKey::from(joiner.public_key()));
+    }
+    let states = collect_lobby_states(&mut event_rx, 2, std::time::Duration::from_secs(4), |_| {
+        false
+    })
+    .await;
+    let host_state = states[0].as_ref().expect("the host saw the lobby");
+    for joiner in &gone {
+        assert!(
+            !host_state.participants.contains_key(joiner),
+            "a departed joiner came back"
+        );
+    }
+}
+
+/// Wraps `inner` for the lobby the way a member would, in an outer event dated `created_at`.
+fn outer_event_at(
+    channel_keys: &frostsnap_nostr::channel::ChannelKeys,
+    inner: &nostr_sdk::Event,
+    created_at: nostr_sdk::Timestamp,
+) -> nostr_sdk::Event {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use nostr_sdk::nips::nip44::v2::{self, ConversationKey};
+    let conversation_key = ConversationKey::new(channel_keys.shared_secret);
+    let json = serde_json::to_string(inner).unwrap();
+    let encrypted = v2::encrypt_to_bytes(&conversation_key, json.as_bytes()).unwrap();
+    nostr_sdk::EventBuilder::new(nostr_sdk::Kind::Custom(4), BASE64.encode(encrypted))
+        .custom_created_at(created_at)
+        .tag(nostr_sdk::Tag::custom(
+            nostr_sdk::TagKind::SingleLetter(nostr_sdk::SingleLetterTag::lowercase(
+                nostr_sdk::Alphabet::H,
+            )),
+            [channel_keys.channel_id_hex()],
+        ))
+        .sign_with_keys(&Keys::generate())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn backdated_non_host_creation_event_cannot_start_or_cancel() {
+    use frostsnap_nostr::channel_runner::ChannelMessageDraft;
+    use frostsnap_nostr::keygen::{KeygenLobbyMessage, KIND_FROSTSNAP_KEYGEN_LOBBY};
+
+    let relay = MockRelay::run().await.expect("failed to start relay");
+    let relay_url = relay.url().await;
+    let connect = || async {
+        let client = Client::builder().build();
+        client.add_relay(&relay_url).await.unwrap();
+        client.connect().await;
+        client
+    };
+    let (host, joiner, attacker) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let invite = lobby_invite(&ChannelSecret([0x64; 16]), &host);
+    let channel_keys = invite.channel_keys();
+    let meta = LobbyChannelMetadata {
+        key_name: "real".into(),
+        purpose: KeyPurpose::Test,
+    };
+
+    // The attacker holds the link. It posts a creation event a minute older than anything the
+    // host sends, then a StartKeygen and a CancelLobby.
+    let now = nostr_sdk::Timestamp::now().as_secs();
+    let forged_creation = LobbyClient::new(invite.clone())
+        .build_creation_event(&attacker, &meta)
+        .await
+        .unwrap();
+    let forged_start = ChannelMessageDraft::app(
+        KIND_FROSTSNAP_KEYGEN_LOBBY,
+        &KeygenLobbyMessage::StartKeygen {
+            invites: vec![],
+            threshold: 1,
+        },
+        vec![EventId([0x99; 32])],
+    )
+    .unwrap()
+    .prepare(&attacker)
+    .await
+    .unwrap();
+    let forged_cancel = ChannelMessageDraft::app(
+        KIND_FROSTSNAP_KEYGEN_LOBBY,
+        &KeygenLobbyMessage::CancelLobby,
+        vec![],
+    )
+    .unwrap()
+    .prepare(&attacker)
+    .await
+    .unwrap();
+    let poster = connect().await;
+    for (inner, ago) in [
+        (&forged_creation, 60),
+        (&forged_start, 59),
+        (&forged_cancel, 58),
+    ] {
+        let outer = outer_event_at(
+            &channel_keys,
+            inner,
+            nostr_sdk::Timestamp::from_secs(now - ago),
+        );
+        assert!(!poster.send_event(&outer).await.unwrap().success.is_empty());
+    }
+
+    // The host and a joiner open the lobby after the forgeries.
+    let (event_tx, mut event_rx) = mpsc::channel::<(usize, TestEvent)>(256);
+    let host_client = LobbyClient::new(invite.clone());
+    let creation = host_client
+        .build_creation_event(&host, &meta)
+        .await
+        .unwrap();
+    let mut handles = Vec::new();
+    for (i, (keys, init)) in [(&host, Some(creation)), (&joiner, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let handle = LobbyClient::new(invite.clone())
+            .run(
+                connect().await,
+                identity_from_keys(keys, &format!("p-{i}")),
+                init,
+                TaggedLobbySink {
+                    index: i,
+                    tx: event_tx.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        handles.push(handle);
+    }
+    let host_pk: PublicKey = host.public_key().into();
+    let mut selected = Vec::new();
+    for (i, keys) in [&host, &joiner].into_iter().enumerate() {
+        let devices = vec![DeviceRegistration {
+            device_id: test_device_id(70 + i),
+            name: format!("device-{i}"),
+            kind: DeviceKind::Frostsnap,
+            third_party: None,
+        }];
+        let outcome = handles[i].register_devices(keys, devices).await.unwrap();
+        selected.push(SelectedCoordinator {
+            register_event_id: outcome.inner_event_id,
+            pubkey: keys.public_key().into(),
+        });
+    }
+    // A creator whose first lookup comes back incomplete publishes its creation event a little
+    // later, so the wait covers that.
+    let ready = collect_lobby_states(&mut event_rx, 2, std::time::Duration::from_secs(15), |ss| {
+        ss.iter().all(|s| {
+            s.as_ref()
+                .is_some_and(|s| s.all_ready() && s.initiator.is_some())
+        })
+    })
+    .await;
+    assert!(ready.iter().all(Option::is_some));
+    for state in ready.iter().flatten() {
+        assert_eq!(
+            state.initiator,
+            Some(host_pk),
+            "the joiner keeps the real host"
+        );
+        assert!(!state.cancelled);
+    }
+
+    // The joiners finish the keygen the host starts.
+    let start = handles[0].start_keygen(&host, &selected, 2).await.unwrap();
+    assert_eq!(
+        wait_for_keygen_resolved_all(&mut event_rx, 2).await,
+        start.inner_event_id
+    );
 }

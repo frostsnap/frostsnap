@@ -26,11 +26,16 @@ use schnorr_fun::{
         },
         SharedKey,
     },
-    fun::{prelude::*, KeyPair},
+    fun::KeyPair,
 };
 use sha2::Sha256;
 
 const MSG_KIND: &str = "remote_keygen";
+
+/// Most early messages of one kind buffered from one sender for later phases of a keygen. A
+/// party sends one of each kind, and the second slot leaves room for a stray copy. One sender
+/// can never crowd out the others.
+const MAX_BUFFERED_PER_SENDER_AND_KIND: usize = 2;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct State {
@@ -71,6 +76,20 @@ impl RemoteKeygenState {
             keygen_id,
             buffered: vec![],
             phase,
+        }
+    }
+
+    /// Holds a message for a later phase, unless its sender already fills its share of the
+    /// buffer for that kind of message.
+    fn buffer_early(&mut self, msg: RemoteKeygenMessage) {
+        let kind = core::mem::discriminant(&msg.payload);
+        let held = self
+            .buffered
+            .iter()
+            .filter(|m| m.from == msg.from && core::mem::discriminant(&m.payload) == kind)
+            .count();
+        if held < MAX_BUFFERED_PER_SENDER_AND_KIND {
+            self.buffered.push(msg);
         }
     }
 }
@@ -231,15 +250,28 @@ fn process_remote_keygen_msg(
                 ref mut certifier, ..
             } = state.phase
             else {
-                state.buffered.push(RemoteKeygenMessage {
-                    from,
-                    payload: RemoteKeygenPayload::Certification(vrf_cert),
-                });
+                if let RemoteKeygenPhase::WaitingForInputs {
+                    ref coordinator_ids,
+                    ..
+                } = state.phase
+                {
+                    let is_known_party =
+                        coordinator_ids.contains(&from) || state.devices_in_order.contains(&from);
+                    if is_known_party {
+                        state.buffer_early(RemoteKeygenMessage {
+                            from,
+                            payload: RemoteKeygenPayload::Certification(vrf_cert),
+                        });
+                    }
+                }
                 return Ok(vec![]);
             };
 
+            let from_pk = from
+                .try_pubkey()
+                .ok_or_else(|| err("invalid sender device id"))?;
             certifier
-                .receive_certificate(from.pubkey(), vrf_cert)
+                .receive_certificate(from_pk, vrf_cert)
                 .map_err(|_| err("invalid VRF proof received"))?;
 
             let mut outgoing = vec![];
@@ -293,10 +325,17 @@ fn process_remote_keygen_msg(
                 ref mut acks,
             } = state.phase
             else {
-                state.buffered.push(RemoteKeygenMessage {
-                    from,
-                    payload: RemoteKeygenPayload::Ack(session_hash),
-                });
+                let is_future_phase = matches!(
+                    state.phase,
+                    RemoteKeygenPhase::WaitingForInputs { .. }
+                        | RemoteKeygenPhase::WaitingForCertificates { .. }
+                );
+                if is_future_phase && state.devices_in_order.contains(&from) {
+                    state.buffer_early(RemoteKeygenMessage {
+                        from,
+                        payload: RemoteKeygenPayload::Ack(session_hash),
+                    });
+                }
                 return Ok(vec![]);
             };
 
@@ -346,9 +385,11 @@ fn needs_finalize(
         .iter()
         .zip(verified_agg_input.receiver_keys())
         .map(|(device, (share_index, receiver_key))| {
+            // `begin_remote_keygen` refused any id that isn't a point, and `pubkey` would hide one
+            // behind a fallback key.
             assert_eq!(
-                device.pubkey(),
-                receiver_key,
+                device.try_pubkey(),
+                Some(receiver_key),
                 "device order must match keygen receiver order"
             );
             (*device, share_index)
@@ -412,24 +453,55 @@ impl super::FrostCoordinator {
             devices_in_order,
         } = begin_keygen;
 
+        let n_devices = devices_in_order.len();
+        if threshold == 0 || n_devices < threshold as usize {
+            return Err(ActionError::StateInconsistent(format!(
+                "invalid threshold {threshold} for {n_devices} devices",
+            )));
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        let mut coordinator_public_keys = Vec::with_capacity(coordinator_ids.len());
+        for id in coordinator_ids {
+            let pk = id.try_pubkey().ok_or_else(|| {
+                ActionError::StateInconsistent("invalid coordinator device id".into())
+            })?;
+            if !seen_ids.insert(*id) {
+                return Err(ActionError::StateInconsistent(
+                    "duplicate coordinator device id".into(),
+                ));
+            }
+            coordinator_public_keys.push(pk);
+        }
+
+        let mut receiver_keys = Vec::with_capacity(n_devices);
+        for id in &devices_in_order {
+            let pk = id.try_pubkey().ok_or_else(|| {
+                ActionError::StateInconsistent("invalid receiver device id".into())
+            })?;
+            if !seen_ids.insert(*id) {
+                return Err(ActionError::StateInconsistent(
+                    "duplicate or colliding device id".into(),
+                ));
+            }
+            receiver_keys.push(pk);
+        }
+
+        if !local_devices.iter().all(|d| devices_in_order.contains(d)) {
+            return Err(ActionError::StateInconsistent(
+                "local device not part of the keygen".into(),
+            ));
+        }
+
         let my_device_id = DeviceId(my_keypair.public_key().to_bytes());
         let my_coordinator_index = coordinator_ids
             .iter()
             .position(|id| *id == my_device_id)
-            .expect("my_keypair must correspond to an id in coordinator_ids")
-            as u32;
-
-        let n_devices = devices_in_order.len();
-
-        if n_devices < threshold as usize {
-            panic!(
-                "caller needs to ensure that threshold <= devices.len(). Tried {threshold}-of-{n_devices}",
-            );
-        }
-
-        let coordinator_public_keys: Vec<Point> =
-            coordinator_ids.iter().map(|id| id.pubkey()).collect();
-        let receiver_keys: Vec<Point> = devices_in_order.iter().map(|d| d.pubkey()).collect();
+            .ok_or_else(|| {
+                ActionError::StateInconsistent(
+                    "my_keypair must correspond to an id in coordinator_ids".into(),
+                )
+            })? as u32;
         let schnorr = schnorr_fun::new_with_deterministic_nonces::<Sha256>();
         let mut input_aggregator = certpedpop::Coordinator::new(
             threshold.into(),
@@ -582,13 +654,18 @@ impl super::FrostCoordinator {
 
         while core::mem::discriminant(&state.phase) != phase_tag && !state.buffered.is_empty() {
             phase_tag = core::mem::discriminant(&state.phase);
-            let buffered = core::mem::take(&mut state.buffered);
-            for msg in buffered {
+            let mut buffered = core::mem::take(&mut state.buffered).into_iter();
+            while let Some(msg) = buffered.next() {
                 let tag = core::mem::discriminant(&state.phase);
-                let extra =
-                    process_remote_keygen_msg(state, keygen_id, msg, self.keygen_fingerprint)?;
-                outgoing.extend(extra);
+                match process_remote_keygen_msg(state, keygen_id, msg, self.keygen_fingerprint) {
+                    Ok(extra) => outgoing.extend(extra),
+                    // Drop invalid buffered messages rather than aborting: the triggering
+                    // message already mutated `state.phase` and queued `outgoing`, so
+                    // returning `Err` here would discard those sends and deadlock DKG.
+                    Err(_) => continue,
+                }
                 if core::mem::discriminant(&state.phase) != tag {
+                    state.buffered.extend(buffered);
                     break;
                 }
             }
@@ -641,5 +718,44 @@ impl super::FrostCoordinator {
             keygen_id,
             device_to_share_index,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(byte: u8) -> DeviceId {
+        DeviceId([byte; 33])
+    }
+
+    fn ack(from: DeviceId, byte: u8) -> RemoteKeygenMessage {
+        RemoteKeygenMessage {
+            from,
+            payload: RemoteKeygenPayload::Ack(SessionHash([byte; 32])),
+        }
+    }
+
+    #[test]
+    fn early_buffer_holds_two_messages_of_a_kind_per_sender() {
+        let (flooder, other) = (device(1), device(2));
+        let mut state = RemoteKeygenState::new(
+            vec![flooder, other],
+            BTreeSet::new(),
+            "buffer".into(),
+            KeyPurpose::Test,
+            KeygenId([0; 16]),
+            RemoteKeygenPhase::Transitioning,
+        );
+        for byte in 0..10 {
+            state.buffer_early(ack(flooder, byte));
+        }
+        state.buffer_early(ack(other, 0xAA));
+
+        let from = |sender| state.buffered.iter().filter(|m| m.from == sender).count();
+        assert_eq!(from(flooder), MAX_BUFFERED_PER_SENDER_AND_KIND);
+        assert_eq!(from(other), 1);
+        // The flooder's first two acks stay and later ones are dropped.
+        assert_eq!(state.buffered[..2], [ack(flooder, 0), ack(flooder, 1)]);
     }
 }

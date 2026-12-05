@@ -15,6 +15,11 @@ pub trait UiProtocol: Send + Any + 'static {
         core::any::type_name_of_val(self)
     }
     fn cancel(&mut self) {}
+    /// Stops the protocol and tells the user `reason`. Protocols without a place to show a
+    /// reason just cancel.
+    fn abort_with(&mut self, _reason: &str) {
+        self.cancel()
+    }
     fn is_complete(&self) -> Option<Completion>;
     fn connected(&mut self, _id: DeviceId, _state: DeviceMode) {}
     fn disconnected(&mut self, _id: DeviceId) {}
@@ -157,6 +162,16 @@ impl UiStack {
         }
 
         send_cancel_to_all
+    }
+
+    /// Stops every protocol with `reason` for the user. Returns whether the devices need a
+    /// cancel, as [`UiStack::clean_finished`] does.
+    #[must_use]
+    pub fn abort_all(&mut self, reason: &str) -> bool {
+        for protocol in self.protocols.iter_mut().rev() {
+            protocol.abort_with(reason);
+        }
+        self.clean_finished()
     }
 
     #[must_use]

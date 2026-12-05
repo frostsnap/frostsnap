@@ -20,6 +20,7 @@ use frostsnap_coordinator::frostsnap_persist::DeviceNames;
 use frostsnap_coordinator::genuine_check::GenuineCheck;
 use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
 use frostsnap_coordinator::persist::{Persist, Persisted, TakeStaged};
+use frostsnap_coordinator::remote_keygen::RemoteKeyGen;
 use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::verify_address::{VerifyAddressProtocol, VerifyAddressProtocolState};
 use frostsnap_coordinator::wait_for_single_device::{
@@ -29,12 +30,13 @@ use frostsnap_coordinator::{
     AppMessageBody, DeviceChange, DeviceMode, FirmwareVersion, Sink, UiProtocol, UiStack,
     UsbSender, UsbSerialManager, ValidatedFirmwareBin, WaitForToUserMessage,
 };
+use frostsnap_core::coordinator::remote_keygen::RemoteKeygenPayload;
 use frostsnap_core::coordinator::restoration::{
     PhysicalBackupPhase, RecoverShare, RestorationState, ToUserRestoration,
 };
 use frostsnap_core::coordinator::{
-    BeginKeygen, CoordAccessStructure, CoordFrostKey, CoordinatorSend, CoordinatorToUserMessage,
-    FrostCoordinator, NonceReplenishRequest,
+    BeginKeygen, BroadcastPayload, CoordAccessStructure, CoordFrostKey, CoordinatorSend,
+    CoordinatorToUserMessage, FrostCoordinator, NonceReplenishRequest, SendFinalizeKeygen,
 };
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::schnorr_fun::fun::{marker::EvenY, Point};
@@ -48,8 +50,32 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{event, Level};
 const N_NONCE_STREAMS: usize = 4;
+
+/// Outbound routing slot for the active remote keygen ceremony so `CoordinatorSend::Broadcast`
+/// outputs from the sync USB loop reach the async Nostr keygen task.
+pub(crate) struct RemoteBroadcastRegistration {
+    pub keygen_id: KeygenId,
+    pub tx: mpsc::UnboundedSender<(DeviceId, RemoteKeygenPayload)>,
+    pub cancel: CancellationToken,
+}
+
+/// What a step in progress shows when the coordinator couldn't save its changes.
+const SAVE_FAILED_MESSAGE: &str = "Saving failed, so this step stopped. Start it again.";
+
+/// Reorders core output so every remote broadcast comes before the rest, which keep their order.
+/// Local sessions produce no broadcasts, so their output is unchanged.
+pub(crate) fn broadcasts_first(
+    sends: impl IntoIterator<Item = CoordinatorSend>,
+) -> VecDeque<CoordinatorSend> {
+    let (broadcasts, rest): (VecDeque<_>, VecDeque<_>) = sends
+        .into_iter()
+        .partition(|send| matches!(send, CoordinatorSend::Broadcast { .. }));
+    broadcasts.into_iter().chain(rest).collect()
+}
 
 /// Lock order: when holding more than one of these at once, take them in this order:
 ///
@@ -59,12 +85,14 @@ const N_NONCE_STREAMS: usize = 4;
 /// poll, so taking them in any other order from an API call can deadlock it (#652).
 /// `backup_state` goes before `db` and is never taken while holding `coordinator`.
 /// `key_event_stream` goes after `coordinator` (and `db` if held), as in `emit_key_state` (#660).
+/// `active_remote_broadcast` goes after `ui_stack`, as in the USB loop.
+#[derive(Clone)]
 pub struct FfiCoordinator {
-    usb_manager: Mutex<Option<UsbSerialManager>>,
+    usb_manager: Arc<Mutex<Option<UsbSerialManager>>>,
     key_event_stream: Arc<Mutex<Option<Box<dyn Sink<KeyState>>>>>,
     signing_session_signals: Arc<Mutex<HashMap<KeyId, Signal>>>,
-    thread_handle: Mutex<Option<JoinHandle<()>>>,
-    ui_stack: Arc<Mutex<UiStack>>,
+    thread_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
+    pub(crate) ui_stack: Arc<Mutex<UiStack>>,
     pub(crate) usb_sender: UsbSender,
     firmware_bin: Option<ValidatedFirmwareBin>,
     firmware_upgrade_progress: Arc<Mutex<Option<Box<dyn Sink<f32>>>>>,
@@ -79,6 +107,7 @@ pub struct FfiCoordinator {
     // backup management
     pub(crate) backup_state: Arc<Mutex<Persisted<BackupState>>>,
     pub(crate) backup_run_streams: Arc<Mutex<BTreeMap<KeyId, StreamSink<BackupRun>>>>,
+    pub(crate) active_remote_broadcast: Arc<Mutex<Option<RemoteBroadcastRegistration>>>,
 }
 
 type Signal = Box<dyn Sink<()>>;
@@ -93,6 +122,49 @@ pub(crate) struct SignerDevice {
 pub(crate) struct Signers {
     pub threshold: u16,
     pub devices: Vec<SignerDevice>,
+}
+
+/// Why a firmware upgrade has to wait: a key generation or a signing session, local or
+/// remote, is using the devices. An upgrade reboots every device, so it would break the
+/// ceremony part way, and a remote ceremony carries on over Nostr without them. The app asks
+/// before it starts an upgrade, and the worker asks again right before it flashes, since a
+/// ceremony can start in between. Locks `ui_stack`, then `active_remote_broadcast`.
+fn ceremony_blocking_upgrade(
+    ui_stack: &Mutex<UiStack>,
+    active_remote_broadcast: &Mutex<Option<RemoteBroadcastRegistration>>,
+) -> Option<String> {
+    let busy = {
+        let mut ui_stack = ui_stack.lock().unwrap();
+        ui_stack
+            .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+            .is_some()
+            || ui_stack.get_mut::<RemoteKeyGen>().is_some()
+            || ui_stack
+                .get_mut::<frostsnap_coordinator::signing::SigningDispatcher>()
+                .is_some()
+            || active_remote_broadcast.lock().unwrap().is_some()
+    };
+    busy.then(|| {
+        "A key generation or signing is using your devices. Finish or cancel the session before \
+         you upgrade."
+            .to_string()
+    })
+}
+
+/// Names the type of `value`, such as a protocol built around a closure, so it can be found on
+/// the UI stack later.
+fn type_of<T>(_value: &T) -> std::marker::PhantomData<T> {
+    std::marker::PhantomData
+}
+
+/// Cancels the protocol on the UI stack whose type [`type_of`] named.
+fn cancel_protocol_of<T: UiProtocol>(
+    ui_stack: &Mutex<UiStack>,
+    _type: std::marker::PhantomData<T>,
+) {
+    if let Some(protocol) = ui_stack.lock().unwrap().get_mut::<T>() {
+        protocol.cancel();
+    }
 }
 
 fn best_nonce_stream(coordinator: &FrostCoordinator, id: DeviceId) -> u32 {
@@ -113,7 +185,13 @@ impl FfiCoordinator {
         let mut db_ = db.lock().unwrap();
 
         event!(Level::DEBUG, "loading core coordinator");
-        let coordinator = Persisted::<FrostCoordinator>::new(&mut db_, ())?;
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut db_, ())?;
+        // No chat composer holds a send yet, so a draft proposal was left behind by an app that
+        // stopped between building the send and sending its request. Its coins are free again.
+        coordinator.staged_mutate(&mut db_, |coordinator| {
+            coordinator.forget_draft_remote_proposals();
+            Ok(())
+        })?;
         event!(Level::DEBUG, "loading device names");
         let device_names = Persisted::<DeviceNames>::new(&mut db_, ())?;
         let genuine_check = match genuine_cert_key {
@@ -130,7 +208,7 @@ impl FfiCoordinator {
         let usb_sender = usb_manager.usb_sender();
         let firmware_bin = usb_manager.upgrade_bin();
 
-        let usb_manager = Mutex::new(Some(usb_manager));
+        let usb_manager = Arc::new(Mutex::new(Some(usb_manager)));
         drop(db_);
 
         Ok(Self {
@@ -150,6 +228,7 @@ impl FfiCoordinator {
             genuine_check,
             backup_state: Arc::new(Mutex::new(backup_state)),
             backup_run_streams: Default::default(),
+            active_remote_broadcast: Default::default(),
         })
     }
 
@@ -178,6 +257,7 @@ impl FfiCoordinator {
         let device_list = self.device_list.clone();
         let device_list_stream = self.device_list_stream.clone();
         let genuine_check = self.genuine_check.clone();
+        let active_remote_broadcast = self.active_remote_broadcast.clone();
 
         let handle = std::thread::spawn(move || {
             loop {
@@ -188,40 +268,47 @@ impl FfiCoordinator {
                 let mut firmware_upgrade_progress_loop = firmware_upgrade_progress.lock().unwrap();
                 if let Some(firmware_upgrade_pogress) = &mut *firmware_upgrade_progress_loop {
                     // We're in a firmware upgrade.
-                    // Do the firmware upgrade and then carry on as usual
-                    let mut error = Ok(());
-                    match usb_manager.run_firmware_upgrade() {
-                        Ok(progress_iter) => {
-                            for progress in progress_iter {
-                                match progress {
-                                    Ok(progress) => {
-                                        firmware_upgrade_pogress.send(progress);
-                                    }
-                                    Err(e) => {
-                                        error = Err(e);
-                                        break;
+                    // Do the firmware upgrade and then carry on as usual. A ceremony that started
+                    // after the app asked for the upgrade wins: ending the progress short of done
+                    // tells the app the upgrade failed, and no device reboots mid-ceremony.
+                    if let Some(reason) =
+                        ceremony_blocking_upgrade(&ui_stack, &active_remote_broadcast)
+                    {
+                        event!(Level::WARN, reason, "the upgrade waits for a ceremony");
+                    } else {
+                        let mut error = Ok(());
+                        match usb_manager.run_firmware_upgrade() {
+                            Ok(progress_iter) => {
+                                for progress in progress_iter {
+                                    match progress {
+                                        Ok(progress) => {
+                                            firmware_upgrade_pogress.send(progress);
+                                        }
+                                        Err(e) => {
+                                            error = Err(e);
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            Err(e) => {
+                                error = Err(e);
+                            }
                         }
-                        Err(e) => {
-                            error = Err(e);
+                        match error {
+                            Ok(_) => {
+                                event!(Level::INFO, "firmware upgrade completed")
+                            }
+                            Err(e) => {
+                                event!(
+                                    Level::ERROR,
+                                    error = e.to_string(),
+                                    "firmware upgrade error'd out"
+                                );
+                            }
                         }
                     }
-
                     *firmware_upgrade_progress_loop = None;
-                    match error {
-                        Ok(_) => {
-                            event!(Level::INFO, "firmware upgrade completed")
-                        }
-                        Err(e) => {
-                            event!(
-                                Level::ERROR,
-                                error = e.to_string(),
-                                "firmware upgrade error'd out"
-                            );
-                        }
-                    }
                 }
 
                 // NOTE: Never hold locks on anything over poll_ports because poll ports makes
@@ -324,6 +411,8 @@ impl FfiCoordinator {
                             }
                             DeviceChange::GenuineCheck { from, message } => {
                                 if let Some(g) = &mut genuine {
+                                    // The next request goes out only once the check's state is
+                                    // saved, so a device never answers a step the database lost.
                                     let result = g.mutate2(&mut *db, |check, update| {
                                         match check.recv(
                                             from,
@@ -331,29 +420,34 @@ impl FfiCoordinator {
                                             update,
                                             &mut rand::thread_rng(),
                                         ) {
-                                            Ok(Some(request)) => {
-                                                usb_sender.send(CoordinatorSendMessage::to(
-                                                    from,
-                                                    request.into(),
-                                                ));
+                                            Ok(request) => Ok(request),
+                                            Err(error) => {
+                                                event!(
+                                                    Level::WARN,
+                                                    device = from.to_string(),
+                                                    error = error.to_string(),
+                                                    "ignoring a genuine check response that did not verify"
+                                                );
+                                                Ok(None)
                                             }
-                                            Ok(None) => {}
-                                            Err(error) => event!(
-                                                Level::WARN,
-                                                device = from.to_string(),
-                                                error = error.to_string(),
-                                                "ignoring a genuine check response that did not verify"
-                                            ),
                                         }
-                                        Ok(())
                                     });
-                                    if let Err(e) = result {
-                                        event!(
-                                            Level::ERROR,
-                                            device = from.to_string(),
-                                            error = e.to_string(),
-                                            "failed to persist the genuine check"
-                                        );
+                                    match result {
+                                        Ok(Some(request)) => {
+                                            usb_sender.send(CoordinatorSendMessage::to(
+                                                from,
+                                                request.into(),
+                                            ));
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            event!(
+                                                Level::ERROR,
+                                                device = from.to_string(),
+                                                error = e.to_string(),
+                                                "failed to persist the genuine check"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -377,32 +471,38 @@ impl FfiCoordinator {
                     match app_message.body {
                         AppMessageBody::Core(core_message) => {
                             let core_message = *core_message;
+                            // Replies go out only once the changes behind them are saved. A failed
+                            // write rolls the coordinator back, and its replies would describe
+                            // state the coordinator no longer has.
                             let result = coordinator.staged_mutate(&mut *db, |coordinator| {
-                                match coordinator
+                                let messages = coordinator
                                     .recv_device_message(app_message.from, core_message)
-                                {
-                                    Ok(messages) => {
-                                        coordinator_outbox.extend(messages);
-                                    }
-                                    Err(e) => {
+                                    .unwrap_or_else(|e| {
                                         event!(
                                             Level::ERROR,
                                             from = app_message.from.to_string(),
                                             "Failed to process message: {}",
                                             e
                                         );
-                                    }
-                                }
-
-                                Ok(())
+                                        Vec::new()
+                                    });
+                                Ok(messages)
                             });
 
-                            if let Err(e) = result {
-                                event!(
-                                    Level::ERROR,
-                                    error = e.to_string(),
-                                    "failed to persist changes from device message"
-                                );
+                            match result {
+                                Ok(messages) => coordinator_outbox.extend(messages),
+                                Err(e) => {
+                                    event!(
+                                        Level::ERROR,
+                                        error = e.to_string(),
+                                        "failed to persist changes from device message, so its replies were dropped"
+                                    );
+                                    // The coordinator went back to its saved state, so a keygen
+                                    // or restoration in progress lost its place.
+                                    if ui_stack.abort_all(SAVE_FAILED_MESSAGE) {
+                                        usb_sender.send_cancel_all();
+                                    }
+                                }
                             }
                         }
                         AppMessageBody::Misc(comms_misc) => {
@@ -415,6 +515,10 @@ impl FfiCoordinator {
                 drop(coordinator);
                 drop(db);
 
+                // Broadcasts go first. A remote keygen's ack reaches the UI as a `ToUser`, and the
+                // user can confirm as soon as the UI hears of the last ack, so its broadcast must
+                // already be queued for the session to publish before finalizing.
+                let mut coordinator_outbox = broadcasts_first(coordinator_outbox);
                 while let Some(message) = coordinator_outbox.pop_front() {
                     match message {
                         CoordinatorSend::ToDevice {
@@ -431,14 +535,29 @@ impl FfiCoordinator {
                         CoordinatorSend::ToUser(msg) => {
                             ui_stack.process_to_user_message(msg);
                         }
-                        CoordinatorSend::Broadcast { channel, .. } => {
-                            // Only remote (nostr) sessions emit these and the app has no
-                            // transport for them yet.
-                            event!(
-                                Level::WARN,
-                                keygen_id = channel.to_string(),
-                                "dropping broadcast with no remote transport"
-                            );
+                        CoordinatorSend::Broadcast {
+                            channel,
+                            from,
+                            payload: BroadcastPayload::RemoteKeygen(payload),
+                        } => {
+                            if let Some(reg) = &*active_remote_broadcast.lock().unwrap() {
+                                if reg.keygen_id == channel {
+                                    let _ = reg.tx.send((from, payload));
+                                } else {
+                                    event!(
+                                        Level::WARN,
+                                        keygen_id = channel.to_string(),
+                                        registered = reg.keygen_id.to_string(),
+                                        "remote broadcast for non-active keygen, dropping"
+                                    );
+                                }
+                            } else {
+                                event!(
+                                    Level::WARN,
+                                    keygen_id = channel.to_string(),
+                                    "remote broadcast with no active registration, dropping"
+                                );
+                            }
                         }
                     }
                 }
@@ -606,10 +725,24 @@ impl FfiCoordinator {
         })
     }
 
+    fn ceremony_blocking_upgrade(&self) -> Option<String> {
+        ceremony_blocking_upgrade(&self.ui_stack, &self.active_remote_broadcast)
+    }
+
     pub fn begin_upgrade_firmware(
         &self,
         sink: impl Sink<FirmwareUpgradeConfirmState>,
     ) -> anyhow::Result<()> {
+        if let Some(reason) = self.ceremony_blocking_upgrade() {
+            sink.send(FirmwareUpgradeConfirmState {
+                confirmations: vec![],
+                devices: vec![],
+                need_upgrade: vec![],
+                abort: Some(reason),
+                upgrade_ready_to_start: false,
+            });
+            return Ok(());
+        }
         let firmware_bin = self.firmware_bin.ok_or(anyhow!(
             "App wasn't compiled with BUNDLE_FIRMWARE so it can't do firmware upgrades"
         ))?;
@@ -671,17 +804,50 @@ impl FfiCoordinator {
         let keygen_id = ui_stack
             .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
             .map(|k| k.keygen_id());
-        if ui_stack.cancel_all() {
+        let remote_keygen_id = ui_stack.get_mut::<RemoteKeyGen>().map(|k| k.keygen_id());
+        let send_cancel_to_all = ui_stack.cancel_all();
+        if send_cancel_to_all {
             if let Some(keygen_id) = keygen_id {
                 coordinator.MUTATE_NO_PERSIST().cancel_keygen(keygen_id);
             }
-            drop(ui_stack);
-            drop(coordinator);
+        }
+        // A remote keygen's UI protocol going away isn't enough: its session task would keep
+        // feeding relay messages into the core, which would keep prompting our devices.
+        if let Some(remote_keygen_id) = remote_keygen_id {
+            coordinator
+                .MUTATE_NO_PERSIST()
+                .cancel_remote_keygen(remote_keygen_id);
+        }
+        drop(ui_stack);
+        drop(coordinator);
+        if let Some(remote_keygen_id) = remote_keygen_id {
+            self.cancel_remote_keygen_session(remote_keygen_id);
+        }
+        if send_cancel_to_all {
             self.usb_sender.send_cancel_all();
         }
     }
 
+    /// Stops the session task of the remote keygen `keygen_id`, which releases its slot and
+    /// cancels our devices when it exits.
+    fn cancel_remote_keygen_session(&self, keygen_id: KeygenId) {
+        let slot = self.active_remote_broadcast.lock().unwrap();
+        if let Some(registration) = slot.as_ref().filter(|r| r.keygen_id == keygen_id) {
+            registration.cancel.cancel();
+        }
+    }
+
     pub fn enter_firmware_upgrade_mode(&self, sink: impl Sink<f32>) -> Result<()> {
+        // A ceremony that started after the devices confirmed the upgrade still wins. Dropping
+        // the sink ends the progress short of done, which the app shows as a failed upgrade.
+        if let Some(reason) = self.ceremony_blocking_upgrade() {
+            event!(
+                Level::WARN,
+                reason,
+                "refused to enter firmware upgrade mode"
+            );
+            return Ok(());
+        }
         match &mut *self.firmware_upgrade_progress.lock().unwrap() {
             Some(_) => {
                 event!(
@@ -742,19 +908,34 @@ impl FfiCoordinator {
             let mut coordinator = self.coordinator.lock().unwrap();
             let mut db = self.db.lock().unwrap();
             let mut ui_stack = self.ui_stack.lock().unwrap();
-            let keygen = ui_stack
+            let participant_set: BTreeSet<DeviceId> = ui_stack
                 .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
-                .ok_or(anyhow!("somehow UI was not in KeyGen state"))?;
+                .ok_or(anyhow!("somehow UI was not in KeyGen state"))?
+                .devices()
+                .iter()
+                .copied()
+                .collect();
 
-            let participant_set: BTreeSet<DeviceId> = keygen.devices().iter().copied().collect();
-
-            let finalized_keygen = coordinator.staged_mutate(&mut db, |coordinator| {
+            let finalized = coordinator.staged_mutate(&mut db, |coordinator| {
                 Ok(coordinator.finalize_keygen(
                     keygen_id,
                     symmetric_key,
                     &mut rand::thread_rng(),
                 )?)
-            })?;
+            });
+            let finalized_keygen = match finalized {
+                Ok(finalized_keygen) => finalized_keygen,
+                Err(e) => {
+                    // A failed write reloads the saved state, which has no keygen in progress,
+                    // so the keygen on screen can't finish.
+                    if !coordinator.has_pending_keygen(keygen_id)
+                        && ui_stack.abort_all(SAVE_FAILED_MESSAGE)
+                    {
+                        self.usb_sender.send_cancel_all();
+                    }
+                    return Err(e);
+                }
+            };
             let access_structure_ref = finalized_keygen.access_structure_ref;
 
             self.usb_sender.send_from_core(finalized_keygen);
@@ -771,7 +952,9 @@ impl FfiCoordinator {
                 self.commit_device_name_locally(&mut db, commit.id, &commit.name);
             }
 
-            keygen.keygen_finalized(access_structure_ref);
+            if let Some(keygen) = ui_stack.get_mut::<frostsnap_coordinator::keygen::KeyGen>() {
+                keygen.keygen_finalized(access_structure_ref);
+            }
             access_structure_ref
         };
 
@@ -1247,6 +1430,86 @@ impl FfiCoordinator {
         }
     }
 
+    /// Has a device save the backup it was just given for a remote recovery lobby, and keeps the
+    /// device's name, so the share it posts survives a cancel, a restart or an unplug before the
+    /// lobby finishes. Fails when the device doesn't confirm the save.
+    // XXX: Cannot be called during another UI protocol
+    pub fn tell_device_to_save_physical_backup_for_remote(
+        &self,
+        phase: PhysicalBackupPhase,
+        device_name: String,
+    ) -> Result<()> {
+        // The waiter goes on the stack before the save goes out, so a fast answer can't reach
+        // the open backup entry first and leave the waiter with nothing to hear.
+        let (waiter_protocol, waiter) = WaitForToUserMessage::new([phase.from], move |to_user| {
+            matches!(
+                &to_user,
+                CoordinatorToUserMessage::Restoration(
+                    ToUserRestoration::RemotePhysicalBackupSaved {
+                        device_id,
+                        share_index,
+                    }
+                ) if *device_id == phase.from && *share_index == phase.backup.share_image.index
+            )
+        });
+        let waiter_type = type_of(&waiter_protocol);
+        self.start_protocol(waiter_protocol);
+        {
+            // Checked once the waiter is on the stack, so an unplug either shows up here or
+            // reaches the waiter. `coordinator` stays held from the check until the save is
+            // queued, so the worker can't handle an unplug in between. A device unplugged after
+            // it entered the backup lost the backup, and a save it can't carry out would make the
+            // device fail. Locks `coordinator`, then `ui_stack`, then `device_list`.
+            let mut coord = self.coordinator.lock().unwrap();
+            let holds_backup = self
+                .ui_stack
+                .lock()
+                .unwrap()
+                .get_mut::<EnterPhysicalBackup>()
+                .is_some_and(|entry| entry.holds_entered_backup(phase.from))
+                && self
+                    .device_list
+                    .lock()
+                    .unwrap()
+                    .get_device(phase.from)
+                    .is_some();
+            if !holds_backup {
+                drop(coord);
+                cancel_protocol_of(&self.ui_stack, waiter_type);
+                return Err(anyhow!(
+                    "The device was unplugged, so it no longer holds the backup. Enter the backup again."
+                ));
+            }
+            let messages = coord
+                .MUTATE_NO_PERSIST()
+                .tell_device_to_save_physical_backup_for_remote(phase);
+            self.usb_sender.send_from_core(messages);
+        }
+
+        if !waiter.recv().expect("unreachable") {
+            return Err(anyhow!(
+                "The device didn't save the backup. Plug it in and try again."
+            ));
+        }
+        {
+            let mut db = self.db.lock().unwrap();
+            self.commit_device_name_locally(&mut db, phase.from, &device_name);
+        }
+        if let Some(entry) = self
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<EnterPhysicalBackup>()
+        {
+            entry.backup_saved(phase.from);
+        }
+        self.device_list.lock().unwrap().set_recovery_mode(
+            phase.from,
+            api::device_list::RecoveryMode::On { pending: vec![] },
+        );
+        Ok(())
+    }
+
     /// This is for telling a device that a physical backup it just entered is ready to be used
     /// right away. It never enters recovery mode.
     // XXX: Cannot be called during another UI protocol
@@ -1467,6 +1730,105 @@ impl FfiCoordinator {
         BackupRun { devices }
     }
 
+    /// Persist a remotely recovered wallet atomically, drive consolidation on any
+    /// local devices that posted shares, and notify the UI.
+    pub(crate) fn finalize_remote_recovery_from_transport(
+        &self,
+        ras: &frostsnap_core::coordinator::restoration::RecoveringAccessStructure,
+        key_name: String,
+        purpose: frostsnap_core::device::KeyPurpose,
+        my_local_devices: &std::collections::BTreeSet<DeviceId>,
+        encryption_key: SymmetricKey,
+        rng: &mut impl frostsnap_core::schnorr_fun::fun::rand_core::RngCore,
+    ) -> Result<AccessStructureRef> {
+        let asr = {
+            let mut coord = self.coordinator.lock().unwrap();
+            let mut db = self.db.lock().unwrap();
+            coord.staged_mutate(&mut *db, |coord| {
+                Ok(coord.finalize_remote_recovery(
+                    ras,
+                    key_name.clone(),
+                    purpose,
+                    my_local_devices,
+                    encryption_key,
+                    rng,
+                )?)
+            })?
+        };
+
+        for device_id in my_local_devices.iter().copied() {
+            self.exit_recovery_mode(device_id, asr, encryption_key);
+        }
+
+        self.emit_key_state();
+        Ok(asr)
+    }
+
+    /// Finalize remote keygen, send USB finalize messages to local devices,
+    /// emit key state, and perform best-effort backup run initialization.
+    pub(crate) fn finalize_remote_keygen_with_side_effects(
+        &self,
+        keygen_id: KeygenId,
+        encryption_key: SymmetricKey,
+    ) -> Result<(AccessStructureRef, BTreeMap<DeviceId, ShareIndex>)> {
+        let (asr, device_to_share_index) = {
+            let mut coord = self.coordinator.lock().unwrap();
+            let mut db = self.db.lock().unwrap();
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            let kg = ui_stack
+                .get_mut::<RemoteKeyGen>()
+                .filter(|kg| kg.keygen_id() == keygen_id)
+                .ok_or_else(|| anyhow!("This key generation is no longer running."))?;
+
+            let finalized: SendFinalizeKeygen = coord.staged_mutate(&mut *db, |coord| {
+                Ok(coord.finalize_remote_keygen(
+                    keygen_id,
+                    encryption_key,
+                    &mut rand::thread_rng(),
+                )?)
+            })?;
+            let asr = finalized.access_structure_ref;
+            let d2si = finalized.device_to_share_index.clone();
+            self.usb_sender.send_from_core(finalized);
+            kg.keygen_finalized(asr);
+            (asr, d2si)
+        };
+
+        self.emit_key_state();
+
+        if let Err(e) = (|| -> Result<()> {
+            let share_indices: Vec<u32> = {
+                let coord = self.coordinator.lock().unwrap();
+                let access_structure = coord
+                    .get_access_structure(asr)
+                    .ok_or_else(|| anyhow!("access structure missing after finalize"))?;
+                access_structure
+                    .iter_shares()
+                    .map(|(_, si)| {
+                        u32::try_from(si).map_err(|_| anyhow!("share index out of u32 range"))
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            };
+
+            let mut backup_state = self.backup_state.lock().unwrap();
+            let mut db = self.db.lock().unwrap();
+            backup_state.mutate2(&mut *db, |state, mutations| {
+                state.start_run(asr, share_indices, mutations);
+                Ok(())
+            })?;
+            Ok(())
+        })() {
+            tracing::warn!(error = %e, "best-effort backup setup failed after remote finalize");
+        }
+
+        let backup_run = self.build_backup_run(asr.key_id);
+        if let Some(stream) = self.backup_run_streams.lock().unwrap().get(&asr.key_id) {
+            let _ = stream.add(backup_run);
+        }
+
+        Ok((asr, device_to_share_index))
+    }
+
     pub(crate) fn backup_stream_emit(&self, key_id: KeyId) -> Result<()> {
         let backup_run = self.build_backup_run(key_id);
         self.backup_run_streams
@@ -1493,32 +1855,131 @@ fn key_state(coordinator: &FrostCoordinator) -> api::coordinator::KeyState {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use super::*;
     use frostsnap_coordinator::DesktopSerial;
 
-    fn ffi_coordinator() -> Arc<FfiCoordinator> {
+    pub(crate) fn ffi_coordinator() -> Arc<FfiCoordinator> {
         let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
         // The worker is never started, so no ports are ever polled.
         let usb_manager = UsbSerialManager::new(Box::new(DesktopSerial));
         Arc::new(FfiCoordinator::new(db, usb_manager, None).unwrap())
     }
 
+    /// An app killed between building a send and sending its request finds the send's draft
+    /// proposal when it starts again, and lets go of the draft. A proposal whose request was about
+    /// to go out keeps holding its coin, since the request may have reached a relay.
+    #[test]
+    fn startup_lets_go_of_draft_proposals_only() {
+        use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
+        use frostsnap_core::coordinator::remote_signing::RemoteSignSessionId;
+        use frostsnap_core::schnorr_fun::fun::{g, G};
+        use frostsnap_core::tweak::{BitcoinBip32Path, NormalIndex};
+
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let start = || {
+            FfiCoordinator::new(
+                db.clone(),
+                UsbSerialManager::new(Box::new(DesktopSerial)),
+                None,
+            )
+            .unwrap()
+        };
+        let master_appkey =
+            frostsnap_core::MasterAppkey::derive_from_rootkey(g!(42 * G).normalize());
+        let access_structure_ref = AccessStructureRef {
+            key_id: KeyId([3; 32]),
+            access_structure_id: frostsnap_core::AccessStructureId([4; 32]),
+        };
+        let send = |input: u32| {
+            let mut template = TransactionTemplate::new();
+            template.push_imaginary_owned_input(
+                LocalSpk {
+                    master_appkey,
+                    bip32_path: BitcoinBip32Path::external(NormalIndex::new(input).unwrap()),
+                },
+                bitcoin::Amount::from_sat(100_000),
+            );
+            let coin = template.inputs()[0].outpoint();
+            let id =
+                RemoteSignSessionId::new(bitcoin::hashes::Hash::to_byte_array(template.txid()));
+            (id, coin, WireSignTask::BitcoinTransaction(template))
+        };
+        let (draft, _, draft_task) = send(0);
+        let (sent, sent_coin, sent_task) = send(1);
+
+        let ffi = start();
+        {
+            let mut coordinator = ffi.coordinator.lock().unwrap();
+            let mut db = ffi.db.lock().unwrap();
+            coordinator
+                .staged_mutate(&mut *db, |coordinator| {
+                    coordinator.propose_remote_sign(draft, access_structure_ref, draft_task);
+                    coordinator.propose_remote_sign(sent, access_structure_ref, sent_task);
+                    coordinator.start_publishing_remote_proposal(sent);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            ffi.coordinator
+                .lock()
+                .unwrap()
+                .reserved_remote_outpoints()
+                .len(),
+            2
+        );
+        drop(ffi);
+
+        for _ in 0..2 {
+            let restarted = start();
+            assert_eq!(
+                restarted
+                    .coordinator
+                    .lock()
+                    .unwrap()
+                    .reserved_remote_outpoints(),
+                [sent_coin].into()
+            );
+        }
+    }
+
     /// Runs `call` on another thread while this thread holds `coordinator`, as the worker does
     /// on every poll before it takes `db` and `ui_stack`. `call` must wait for `coordinator`
     /// without holding either of those, or the worker would deadlock with it (#652).
+    /// How long a test lets a call run before it checks what the call holds. Far longer than any
+    /// call works before it blocks, so a call that hasn't blocked by then never will.
+    const BLOCKED_FOR: Duration = Duration::from_millis(300);
+
+    /// Waits [`BLOCKED_FOR`] and then requires the call on `handle` to still be running. That is
+    /// the evidence it is waiting on the lock the test holds. A call that finished, or never got
+    /// that far, fails the test instead of passing it.
+    fn wait_until_blocked<T>(handle: &std::thread::JoinHandle<T>) {
+        std::thread::sleep(BLOCKED_FOR);
+        assert!(
+            !handle.is_finished(),
+            "the call finished without waiting on the lock the test holds"
+        );
+    }
+
     fn assert_takes_coordinator_first(
         ffi: &Arc<FfiCoordinator>,
         call: impl FnOnce(&FfiCoordinator) + Send + 'static,
     ) {
+        let started = Arc::new(std::sync::Barrier::new(2));
         let coordinator = ffi.coordinator.lock().unwrap();
         let handle = std::thread::spawn({
             let ffi = ffi.clone();
-            move || call(&ffi)
+            let started = started.clone();
+            move || {
+                started.wait();
+                call(&ffi);
+            }
         });
-        // Give `call` time to take whatever it takes before blocking on `coordinator`.
-        std::thread::sleep(Duration::from_millis(200));
-
+        started.wait();
+        wait_until_blocked(&handle);
+        // Only what the call holds while it waits matters. It may take and release other locks
+        // before it reaches `coordinator`.
         let db_free = ffi.db.try_lock().is_ok();
         let ui_stack_free = ffi.ui_stack.try_lock().is_ok();
         let key_event_stream_free = ffi.key_event_stream.try_lock().is_ok();
@@ -1580,8 +2041,37 @@ mod test {
             session_id,
             Box::new(state.clone()),
         );
-        let mut handle =
-            crate::api::signing::SigningSessionHandle::install(&ffi, dispatcher, commands, state);
+        let mut handle = crate::api::signing::SigningSessionHandle::install(
+            &ffi, dispatcher, commands, state, None,
+        );
+
+        assert_takes_coordinator_first(&ffi, move |_| {
+            let _ = handle.request_device_sign(device_id, SymmetricKey([3; 32]));
+        });
+    }
+
+    #[test]
+    fn remote_request_device_sign_takes_coordinator_first() {
+        let ffi = ffi_coordinator();
+        let key_id = KeyId([1; 32]);
+        let session_id = SignSessionId([2; SignSessionId::LEN]);
+        let device_id = DeviceId([2; 33]);
+        let state = crate::api::broadcast::BehaviorBroadcast::empty();
+        let (dispatcher, commands) = frostsnap_coordinator::signing::SigningDispatcher::new_remote(
+            [device_id].into(),
+            key_id,
+            session_id,
+            Default::default(),
+            Box::new(state.clone()),
+        );
+        let mut handle = crate::api::signing::SigningSessionHandle::install_remote_for_test(
+            &ffi,
+            dispatcher,
+            commands,
+            state,
+            frostsnap_core::coordinator::signing::RemoteSignSessionId([9; 32]),
+            frostsnap_core::coordinator::signing::RemoteSignRandomness([8; 32]),
+        );
 
         assert_takes_coordinator_first(&ffi, move |_| {
             let _ = handle.request_device_sign(device_id, SymmetricKey([3; 32]));
@@ -1591,7 +2081,13 @@ mod test {
     #[test]
     fn api_calls_take_coordinator_before_db() {
         let ssid = SignSessionId([2; SignSessionId::LEN]);
+        let remote_id = frostsnap_core::coordinator::signing::RemoteSignSessionId([7; 32]);
         let restoration_id = RestorationId([4; 16]);
+        let as_ref = AccessStructureRef {
+            key_id: KeyId([1; 32]),
+            access_structure_id: frostsnap_core::AccessStructureId([2; 32]),
+        };
+        let device_id = DeviceId([2; 33]);
         type ApiCall = Box<dyn FnOnce(&FfiCoordinator) + Send>;
         let calls: Vec<(&str, ApiCall)> = vec![
             (
@@ -1616,6 +2112,23 @@ mod test {
                     drop(ffi.start_restoring_wallet("w".into(), Some(2), KeyPurpose::Test))
                 }),
             ),
+            (
+                "reserve_nonces",
+                Box::new(move |ffi| {
+                    let coord = crate::api::coordinator::Coordinator(ffi.clone());
+                    let task = WireSignTask::Test {
+                        message: "test".into(),
+                    };
+                    drop(coord.reserve_nonces(remote_id, as_ref, &task, device_id));
+                }),
+            ),
+            (
+                "cancel_remote_sign_session",
+                Box::new(move |ffi| {
+                    let coord = crate::api::coordinator::Coordinator(ffi.clone());
+                    drop(coord.cancel_remote_sign_session(remote_id));
+                }),
+            ),
         ];
         for (name, call) in calls {
             let ffi = ffi_coordinator();
@@ -1624,5 +2137,382 @@ mod test {
             }));
             assert!(result.is_ok(), "{name} took db before coordinator");
         }
+    }
+
+    fn seed_remote_sign_reservation(
+        ffi: &FfiCoordinator,
+        remote_id: frostsnap_core::coordinator::signing::RemoteSignSessionId,
+        as_ref: AccessStructureRef,
+        device_id: DeviceId,
+    ) -> frostsnap_core::coordinator::ParticipantBinonces {
+        use frostsnap_core::coordinator::remote_signing::{
+            RemoteSignSession, RemoteSignStatus, RemoteSigningMutation,
+        };
+        use frostsnap_core::nonce_stream::{CoordNonceStreamState, NonceStreamId};
+        use frostsnap_core::schnorr_fun::binonce::Nonce;
+        use frostsnap_core::schnorr_fun::frost::ShareIndex;
+        use frostsnap_core::schnorr_fun::fun::Point;
+
+        let nonce = Nonce([Point::generator(), Point::generator()]);
+        let session = RemoteSignSession {
+            access_structure_ref: as_ref,
+            sign_task: WireSignTask::Test {
+                message: "lock-order-test".into(),
+            },
+            binonces: vec![nonce],
+            nonce_state: CoordNonceStreamState {
+                stream_id: NonceStreamId([5; 16]),
+                index: 0,
+                remaining: 1,
+            },
+            status: RemoteSignStatus::Open,
+        };
+        let mut coordinator = ffi.coordinator.lock().unwrap();
+        let mut db = ffi.db.lock().unwrap();
+        coordinator
+            .staged_mutate(&mut *db, |c| {
+                let applied =
+                    c.apply_mutation(frostsnap_core::coordinator::Mutation::RemoteSigning(
+                        RemoteSigningMutation::NewRemoteSignSession {
+                            id: remote_id,
+                            device_id,
+                            session,
+                        },
+                    ));
+                assert!(applied.is_some());
+                Ok(())
+            })
+            .unwrap();
+        frostsnap_core::coordinator::ParticipantBinonces {
+            share_index: ShareIndex::from(core::num::NonZeroU32::new(1).unwrap()),
+            binonces: vec![nonce],
+        }
+    }
+
+    #[test]
+    fn sub_remote_sign_session_takes_coordinator_then_drops_before_ui_stack() {
+        let remote_id = frostsnap_core::coordinator::signing::RemoteSignSessionId([7; 32]);
+        let as_ref = AccessStructureRef {
+            key_id: KeyId([1; 32]),
+            access_structure_id: frostsnap_core::AccessStructureId([2; 32]),
+        };
+        let device_id = DeviceId([2; 33]);
+        let randomness = frostsnap_core::coordinator::signing::RemoteSignRandomness([8; 32]);
+
+        // 1) Must not hold `db`, `ui_stack`, or `key_event_stream` while waiting for `coordinator`,
+        //    and must succeed end-to-end through `SigningSessionHandle::install`.
+        let ffi = ffi_coordinator();
+        let binonce = seed_remote_sign_reservation(&ffi, remote_id, as_ref, device_id);
+        let succeeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let succeeded_inner = succeeded.clone();
+        assert_takes_coordinator_first(&ffi, move |ffi| {
+            let coord = crate::api::coordinator::Coordinator(ffi.clone());
+            let res = coord.sub_remote_sign_session(
+                remote_id,
+                vec![crate::frb_generated::RustAutoOpaque::new(binonce)],
+                randomness,
+                vec![device_id],
+                vec![],
+            );
+            succeeded_inner.store(res.is_ok(), std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(
+            succeeded.load(std::sync::atomic::Ordering::SeqCst),
+            "sub_remote_sign_session must reach SigningSessionHandle::install with a real reservation"
+        );
+
+        // 2) Must drop `coordinator` before `SigningSessionHandle::install` locks `ui_stack`.
+        let ffi = ffi_coordinator();
+        let binonce = seed_remote_sign_reservation(&ffi, remote_id, as_ref, device_id);
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let ui_stack = ffi.ui_stack.lock().unwrap();
+        let handle = std::thread::spawn({
+            let ffi = ffi.clone();
+            let started = started.clone();
+            move || {
+                started.wait();
+                let coord = crate::api::coordinator::Coordinator((*ffi).clone());
+                coord
+                    .sub_remote_sign_session(
+                        remote_id,
+                        vec![crate::frb_generated::RustAutoOpaque::new(binonce)],
+                        randomness,
+                        vec![device_id],
+                        vec![],
+                    )
+                    .is_ok()
+            }
+        });
+        started.wait();
+        wait_until_blocked(&handle);
+        let coordinator_free = ffi.coordinator.try_lock().is_ok();
+        drop(ui_stack);
+        assert!(
+            coordinator_free,
+            "sub_remote_sign_session held coordinator while waiting on ui_stack"
+        );
+        assert!(handle.join().unwrap());
+    }
+
+    fn register_remote_keygen(ffi: &FfiCoordinator, keygen_id: KeygenId) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        *ffi.active_remote_broadcast.lock().unwrap() = Some(RemoteBroadcastRegistration {
+            keygen_id,
+            tx,
+            cancel: cancel.clone(),
+        });
+        cancel
+    }
+
+    fn remote_keygen_ui(keygen_id: KeygenId) -> RemoteKeyGen {
+        RemoteKeyGen::new(
+            (),
+            keygen_id,
+            2,
+            vec![],
+            Default::default(),
+            Default::default(),
+            || {},
+        )
+    }
+
+    /// Starts a firmware upgrade and returns the states it sent, or the error it returned.
+    fn begin_upgrade(ffi: &FfiCoordinator) -> Result<Vec<FirmwareUpgradeConfirmState>, String> {
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let seen = states.clone();
+        ffi.begin_upgrade_firmware(().inspect(move |state: &FirmwareUpgradeConfirmState| {
+            seen.lock().unwrap().push(state.clone())
+        }))
+        .map_err(|e| e.to_string())?;
+        let states = states.lock().unwrap().clone();
+        Ok(states)
+    }
+
+    fn assert_upgrade_waits(ffi: &FfiCoordinator) {
+        let states = begin_upgrade(ffi).expect("the refusal comes as a state");
+        let abort = states.last().and_then(|state| state.abort.clone());
+        assert!(
+            abort.is_some_and(|reason| reason.contains("Finish or cancel the session")),
+            "the upgrade says what it waits for"
+        );
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<FirmwareUpgradeProtocol>()
+            .is_none());
+
+        ffi.enter_firmware_upgrade_mode(()).unwrap();
+        assert!(
+            ffi.firmware_upgrade_progress.lock().unwrap().is_none(),
+            "the USB loop never starts flashing"
+        );
+    }
+
+    #[test]
+    fn a_firmware_upgrade_waits_for_a_remote_keygen() {
+        let ffi = ffi_coordinator();
+        let _session = register_remote_keygen(&ffi, KeygenId([1; 16]));
+        assert_upgrade_waits(&ffi);
+    }
+
+    #[test]
+    fn a_firmware_upgrade_waits_for_a_signing_session() {
+        let ffi = ffi_coordinator();
+        let state = crate::api::broadcast::BehaviorBroadcast::empty();
+        let (dispatcher, _commands) = frostsnap_coordinator::signing::SigningDispatcher::new_remote(
+            [DeviceId([2; 33])].into(),
+            KeyId([1; 32]),
+            SignSessionId([2; SignSessionId::LEN]),
+            Default::default(),
+            Box::new(state),
+        );
+        ffi.start_protocol(dispatcher);
+        assert_upgrade_waits(&ffi);
+    }
+
+    #[test]
+    fn a_firmware_upgrade_goes_ahead_with_no_ceremony_running() {
+        let ffi = ffi_coordinator();
+        // The test build carries no firmware, so getting as far as that check is the evidence.
+        let error = begin_upgrade(&ffi).unwrap_err();
+        assert!(error.contains("BUNDLE_FIRMWARE"), "{error}");
+
+        ffi.enter_firmware_upgrade_mode(()).unwrap();
+        assert!(ffi.firmware_upgrade_progress.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn cancel_protocol_stops_the_remote_keygen_session() {
+        let ffi = ffi_coordinator();
+        let keygen_id = KeygenId([1; 16]);
+        let cancel = register_remote_keygen(&ffi, keygen_id);
+        ffi.start_protocol(remote_keygen_ui(keygen_id));
+
+        ffi.cancel_protocol();
+
+        assert!(
+            cancel.is_cancelled(),
+            "the session task must be told to stop"
+        );
+        assert!(ffi
+            .ui_stack
+            .lock()
+            .unwrap()
+            .get_mut::<RemoteKeyGen>()
+            .is_none());
+    }
+
+    /// A local keygen cancels exactly as before, and a remote session that isn't on screen
+    /// keeps running.
+    #[test]
+    fn cancel_protocol_still_cancels_a_local_keygen() {
+        use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+        let ffi = ffi_coordinator();
+        let remote = register_remote_keygen(&ffi, KeygenId([9; 16]));
+        let devices: Vec<DeviceId> = (1..=2u32)
+            .map(|i| {
+                let s = Scalar::<Secret, NonZero>::from(core::num::NonZeroU32::new(i).unwrap());
+                DeviceId::new(g!(s * G).normalize())
+            })
+            .collect();
+        let begin = BeginKeygen::new_with_id(
+            devices.clone(),
+            2,
+            "local".into(),
+            KeyPurpose::Test,
+            KeygenId([1; 16]),
+        );
+        let local = {
+            let mut coordinator = ffi.coordinator.lock().unwrap();
+            frostsnap_coordinator::keygen::KeyGen::new(
+                (),
+                coordinator.MUTATE_NO_PERSIST(),
+                devices.iter().copied().collect(),
+                begin,
+                &mut rand::thread_rng(),
+            )
+        };
+        ffi.start_protocol(local);
+
+        ffi.cancel_protocol();
+
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        assert!(ui_stack
+            .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+            .is_none());
+        assert!(!remote.is_cancelled());
+    }
+
+    #[test]
+    fn cancel_protocol_leaves_remote_sessions_alone_when_none_is_on_screen() {
+        let ffi = ffi_coordinator();
+        let cancel = register_remote_keygen(&ffi, KeygenId([1; 16]));
+
+        ffi.cancel_protocol();
+
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[test]
+    fn finalize_refuses_a_different_ceremonys_keygen() {
+        let ffi = ffi_coordinator();
+        let on_screen = KeygenId([1; 16]);
+        ffi.start_protocol(remote_keygen_ui(on_screen));
+
+        let result =
+            ffi.finalize_remote_keygen_with_side_effects(KeygenId([2; 16]), SymmetricKey([3; 32]));
+
+        assert!(result.is_err());
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        let kg = ui_stack.get_mut::<RemoteKeyGen>().unwrap();
+        assert!(
+            !kg.is_finalized(),
+            "the other ceremony must not be marked finished"
+        );
+    }
+
+    /// A reservation the confirmed round can never use is released, and only for that device.
+    #[test]
+    fn a_reservation_the_round_refused_frees_its_device() {
+        use crate::api::signing::release_unusable_reservation;
+        use frostsnap_core::coordinator::StartSignError;
+        let ffi = ffi_coordinator();
+        let id = frostsnap_core::coordinator::signing::RemoteSignSessionId([7; 32]);
+        let as_ref = AccessStructureRef {
+            key_id: KeyId([1; 32]),
+            access_structure_id: frostsnap_core::AccessStructureId([2; 32]),
+        };
+        let refused = DeviceId([2; 33]);
+        let other = DeviceId([3; 33]);
+        seed_remote_sign_reservation(&ffi, id, as_ref, refused);
+        seed_remote_sign_reservation(&ffi, id, as_ref, other);
+
+        let mut coordinator = ffi.coordinator.lock().unwrap();
+        let coordinator = coordinator.MUTATE_NO_PERSIST();
+        release_unusable_reservation(
+            coordinator,
+            id,
+            refused,
+            &StartSignError::ReservationNotInSession,
+        );
+        release_unusable_reservation(
+            coordinator,
+            id,
+            other,
+            &StartSignError::NoSuchRemoteSignSession,
+        );
+
+        assert!(coordinator.get_remote_sign_session(id, refused).is_none());
+        assert!(
+            coordinator.get_remote_sign_session(id, other).is_some(),
+            "other errors leave the reservation alone"
+        );
+    }
+
+    /// Output without broadcasts keeps its order, so local sessions see no change.
+    #[test]
+    fn broadcasts_go_first_and_everything_else_keeps_its_order() {
+        use frostsnap_core::coordinator::{
+            CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage,
+        };
+        let ack = |seed: u8| {
+            CoordinatorSend::ToUser(CoordinatorToUserMessage::KeyGen {
+                keygen_id: KeygenId([seed; 16]),
+                inner: CoordinatorToUserKeyGenMessage::KeyGenAck {
+                    from: DeviceId([seed; 33]),
+                    all_acks_received: false,
+                },
+            })
+        };
+        let order = |sends: VecDeque<CoordinatorSend>| -> Vec<u8> {
+            sends
+                .into_iter()
+                .map(|send| match send {
+                    CoordinatorSend::ToUser(CoordinatorToUserMessage::KeyGen {
+                        keygen_id, ..
+                    }) => keygen_id.0[0],
+                    CoordinatorSend::Broadcast { channel, .. } => 100 + channel.0[0],
+                    _ => 0,
+                })
+                .collect()
+        };
+        assert_eq!(
+            order(broadcasts_first([ack(1), ack(2), ack(3)])),
+            vec![1, 2, 3]
+        );
+
+        let broadcast = CoordinatorSend::Broadcast {
+            channel: KeygenId([4; 16]),
+            from: DeviceId([4; 33]),
+            payload: BroadcastPayload::RemoteKeygen(RemoteKeygenPayload::Ack(
+                frostsnap_core::SessionHash([0; 32]),
+            )),
+        };
+        assert_eq!(
+            order(broadcasts_first([ack(1), broadcast, ack(2)])),
+            vec![104, 1, 2]
+        );
     }
 }

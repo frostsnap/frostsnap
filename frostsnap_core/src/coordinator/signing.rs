@@ -2,7 +2,8 @@ use crate::{
     nonce_stream::{NonceStreamId, NonceStreamSegment},
     DeviceId, KeyId, Kind, SignSessionId,
 };
-use alloc::vec::Vec;
+use alloc::{collections::BTreeSet, vec::Vec};
+use core::fmt;
 use frostsnap_macros::Kind as KindDerive;
 use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
 use schnorr_fun::frost::{self, SignatureShare};
@@ -62,6 +63,35 @@ impl RemoteSignRandomness {
     }
 }
 
+/// Validation errors returned by [`crate::message::GroupSignReq::from_binonces`] and
+/// remote signing session builders when peer-supplied binonces are malformed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FromBinoncesError {
+    EmptyParticipants,
+    EmptyBinonces,
+    MismatchedBinonceCount { expected: usize, got: usize },
+    DuplicateShareIndex(frost::ShareIndex),
+}
+
+impl fmt::Display for FromBinoncesError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FromBinoncesError::EmptyParticipants => write!(f, "no participant binonces provided"),
+            FromBinoncesError::EmptyBinonces => write!(f, "participant provided zero binonces"),
+            FromBinoncesError::MismatchedBinonceCount { expected, got } => write!(
+                f,
+                "participant provided {got} binonces, expected {expected}"
+            ),
+            FromBinoncesError::DuplicateShareIndex(index) => {
+                write!(f, "duplicate share index {index} in binonces")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for FromBinoncesError {}
+
 impl crate::message::GroupSignReq {
     /// Build a `GroupSignReq` from collected participant binonces. The aggregate nonces carry the
     /// same blinding point the coordinators' sessions add (see `build_sign_sessions`).
@@ -70,10 +100,32 @@ impl crate::message::GroupSignReq {
         access_structure_id: crate::AccessStructureId,
         all_binonces: &[ParticipantBinonces],
         randomness: &RemoteSignRandomness,
-    ) -> Self {
+    ) -> Result<Self, FromBinoncesError> {
         use schnorr_fun::{binonce::Nonce as Binonce, fun::g, fun::Scalar, fun::G};
 
-        let n_signatures = all_binonces.first().map(|b| b.binonces.len()).unwrap_or(0);
+        let Some(first) = all_binonces.first() else {
+            return Err(FromBinoncesError::EmptyParticipants);
+        };
+        let n_signatures = first.binonces.len();
+        if n_signatures == 0 {
+            return Err(FromBinoncesError::EmptyBinonces);
+        }
+
+        let mut parties = BTreeSet::new();
+        for participant in all_binonces {
+            if participant.binonces.len() != n_signatures {
+                return Err(FromBinoncesError::MismatchedBinonceCount {
+                    expected: n_signatures,
+                    got: participant.binonces.len(),
+                });
+            }
+            if !parties.insert(participant.share_index) {
+                return Err(FromBinoncesError::DuplicateShareIndex(
+                    participant.share_index,
+                ));
+            }
+        }
+
         let agg_nonces: Vec<_> = (0..n_signatures)
             .map(|i| {
                 // Must draw the scalar exactly as `randomized_coordinator_sign_session` does.
@@ -85,12 +137,12 @@ impl crate::message::GroupSignReq {
             })
             .collect();
 
-        Self {
+        Ok(Self {
             sign_task,
-            parties: all_binonces.iter().map(|b| b.share_index).collect(),
+            parties,
             agg_nonces,
             access_structure_id,
-        }
+        })
     }
 }
 

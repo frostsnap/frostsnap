@@ -160,7 +160,8 @@ pub fn recover_secret_fuzzy(
                 || share.clone().extract_secret(key).is_ok()
         })
     };
-    let subset = find_valid_subset_with(&share_images, fingerprint, known_threshold, fits)?;
+    let subset =
+        find_valid_subset_with(&share_images, fingerprint, known_threshold, fits, None).ok()??;
     let shared_key = subset.shared_key;
     let full_secret_image = subset
         .includes_full_secret_backup
@@ -231,7 +232,66 @@ pub fn find_valid_subset(
     fingerprint: Fingerprint,
     known_threshold: Option<usize>,
 ) -> Option<ValidSubset> {
-    find_valid_subset_with(images, fingerprint, known_threshold, |_| true)
+    // Without a work limit the search never gives up.
+    find_valid_subset_with(images, fingerprint, known_threshold, |_| true, None).unwrap_or(None)
+}
+
+/// [`find_valid_subset_within`] ran out of work before it found a key that matches the whole
+/// fingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchTooLarge;
+
+/// Like [`find_valid_subset`], but gives up once the search has done `max_work` work. A
+/// candidate subset of `k` shares costs `k²`, about what interpolating it costs. Before it
+/// searches, it tries every share at once, which finds the key in one step when every share
+/// lies on it.
+pub fn find_valid_subset_within(
+    images: &[ShareImage],
+    fingerprint: Fingerprint,
+    known_threshold: Option<usize>,
+    max_work: usize,
+) -> Result<Option<ValidSubset>, SearchTooLarge> {
+    if let Some(found) = whole_set_match(images, fingerprint, known_threshold) {
+        return Ok(Some(found));
+    }
+    find_valid_subset_with(
+        images,
+        fingerprint,
+        known_threshold,
+        |_| true,
+        Some(max_work),
+    )
+}
+
+/// The key through every share, when the shares sit at distinct indices and the key carries
+/// every fingerprint bit its coefficients can hold. A key of threshold `t` holds
+/// `(t - 1) * bits_per_coeff` bits up to `max_bits_total`. When every share lies on one key, no
+/// subset gives another key, so the search would find the same one.
+fn whole_set_match(
+    images: &[ShareImage],
+    fingerprint: Fingerprint,
+    known_threshold: Option<usize>,
+) -> Option<ValidSubset> {
+    let distinct: BTreeSet<ShareImage> = images.iter().copied().collect();
+    let indices: BTreeSet<ShareIndex> = distinct.iter().map(|image| image.index).collect();
+    if distinct.len() < 2 || indices.len() != distinct.len() {
+        return None;
+    }
+    let shared_key = schnorr_fun_shim::shared_key_from_share_images(distinct);
+    let threshold = shared_key.point_polynomial().len();
+    if threshold < 2 || known_threshold.is_some_and(|known| threshold != known) {
+        return None;
+    }
+    let bits = shared_key.check_fingerprint::<sha2::Sha256>(fingerprint)?;
+    (bits >= carried_bits(&shared_key, fingerprint)).then(|| valid_subset(images, shared_key))
+}
+
+/// The fingerprint bits a key of this threshold can carry: one coefficient's worth for each
+/// coefficient past the first, up to the whole fingerprint.
+fn carried_bits(shared_key: &SharedKey<Normal, Zero>, fingerprint: Fingerprint) -> usize {
+    let threshold = shared_key.point_polynomial().len();
+    (threshold.saturating_sub(1) * fingerprint.bits_per_coeff as usize)
+        .min(fingerprint.max_bits_total as usize)
 }
 
 fn find_valid_subset_with(
@@ -239,15 +299,17 @@ fn find_valid_subset_with(
     fingerprint: Fingerprint,
     known_threshold: Option<usize>,
     accept: impl Fn(&SharedKey<Normal, Zero>) -> bool,
-) -> Option<ValidSubset> {
+    max_work: Option<usize>,
+) -> Result<Option<ValidSubset>, SearchTooLarge> {
     // We need at least 2 images for the fingerprint to actually filter anything
     // -- unless we know explicitly that it's the trivial 1-of-n case then we
     // can just go ahead and choose one. A lone `#0` is let through to the
     // fallback below.
     let min_shares_needed = known_threshold.unwrap_or(1);
     if images.len() < min_shares_needed {
-        return None;
+        return Ok(None);
     }
+    let mut work = 0usize;
 
     // Group shares by index to handle duplicates
     let mut shares_by_index: BTreeMap<ShareIndex, Vec<ShareImage>> = BTreeMap::new();
@@ -270,6 +332,21 @@ fn find_valid_subset_with(
         for index_combo in generate_combinations(&indices, subset_size) {
             // For this combination of indices, try all possible share selections
             for share_combo in generate_share_combinations(&index_combo, &shares_by_index) {
+                work = work.saturating_add(subset_size * subset_size);
+                if max_work.is_some_and(|max_work| work > max_work) {
+                    // A key that carries every fingerprint bit its threshold can hold is the
+                    // answer an unbounded search gives too, unless a larger key matched more
+                    // bits by chance. A 2-of-n key carries one coefficient's bits, short of the
+                    // whole fingerprint, so a search over many shares never stops early for it.
+                    match &best_match {
+                        Some((key, bits))
+                            if *bits > 0 && *bits >= carried_bits(key, fingerprint) =>
+                        {
+                            break 'outer;
+                        }
+                        _ => return Err(SearchTooLarge),
+                    }
+                }
                 // Try to reconstruct SharedKey from this combination
                 let shared_key =
                     schnorr_fun_shim::shared_key_from_share_images(share_combo.clone());
@@ -312,27 +389,36 @@ fn find_valid_subset_with(
         // No fingerprint can vouch for a lone point, but a `#0` is a key by
         // itself: the 1-of-1 key `[s·G]`
         None if known_threshold.is_none() => {
-            let full_secret = images.iter().find(|image| image.index.is_zero())?;
+            let Some(full_secret) = images.iter().find(|image| image.index.is_zero()) else {
+                return Ok(None);
+            };
             let key = schnorr_fun_shim::shared_key_from_share_images([*full_secret]);
-            accept(&key).then_some(key)?
+            if !accept(&key) {
+                return Ok(None);
+            }
+            key
         }
-        None => return None,
+        None => return Ok(None),
     };
+    Ok(Some(valid_subset(images, shared_key)))
+}
 
+/// The inputs that lie on `shared_key`.
+fn valid_subset(images: &[ShareImage], shared_key: SharedKey<Normal, Zero>) -> ValidSubset {
     let compatible: Vec<ShareImage> = images
         .iter()
         .cloned()
         .filter(|image| schnorr_fun_shim::share_image(&shared_key, image.index) == *image)
         .collect();
 
-    Some(ValidSubset {
+    ValidSubset {
         includes_full_secret_backup: compatible.iter().any(|image| image.index.is_zero()),
         compatible: compatible
             .into_iter()
             .filter_map(ShareImage::non_zero)
             .collect(),
         shared_key,
-    })
+    }
 }
 
 /// Generate all combinations of k elements from a slice

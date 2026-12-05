@@ -73,6 +73,7 @@ pub enum GenuineCheckMutation {
     Remove(DeviceId),
 }
 
+#[derive(Clone)]
 struct Session {
     firmware_supports_check: bool,
     proven: bool,
@@ -82,6 +83,7 @@ struct Session {
     pending: Option<(FactoryAttestation, CertificateBody)>,
 }
 
+#[derive(Clone)]
 pub struct GenuineCheck {
     factory_key: Point<EvenY>,
     /// Only attestations that verified against `factory_key` are kept, so holding one is holding
@@ -408,10 +410,12 @@ impl Persist<rusqlite::Connection> for GenuineCheck {
         conn: &mut rusqlite::Connection,
         update: Self::Update,
     ) -> anyhow::Result<()> {
+        // One transaction, so a failed write keeps none of the batch.
+        let tx = conn.transaction()?;
         for mutation in update {
             match mutation {
                 GenuineCheckMutation::Insert { attestation, .. } => {
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR REPLACE INTO fs_genuine_attested_devices (id, attestation) \
                          VALUES (?1, ?2)",
                         params![
@@ -421,13 +425,14 @@ impl Persist<rusqlite::Connection> for GenuineCheck {
                     )?;
                 }
                 GenuineCheckMutation::Remove(device_id) => {
-                    conn.execute(
+                    tx.execute(
                         "DELETE FROM fs_genuine_attested_devices WHERE id = ?1",
                         params![device_id],
                     )?;
                 }
             }
         }
+        tx.commit()?;
         Ok(())
     }
 }

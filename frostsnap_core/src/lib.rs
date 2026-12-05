@@ -81,10 +81,14 @@ impl DeviceId {
         Self(point.to_bytes())
     }
 
+    pub fn try_pubkey(&self) -> Option<Point> {
+        Point::from_bytes(self.0)
+    }
+
     pub fn pubkey(&self) -> Point {
         // ⚠ if the device id is invalid we give it nullish public key.
         // Honest device ids will never suffer this problem
-        let point = Point::from_bytes(self.0);
+        let point = self.try_pubkey();
         debug_assert!(point.is_some());
         point.unwrap_or(schnorr_fun::fun::G.normalize())
     }
