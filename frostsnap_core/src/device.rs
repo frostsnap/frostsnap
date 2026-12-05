@@ -308,6 +308,9 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
         }
     }
 
+    /// Never inlined: the device loop calls this for every coordinator message, and inlined
+    /// into `DeviceLoop::poll` its locals push that frame over the device's stack budget.
+    #[inline(never)]
     pub fn recv_coordinator_message(
         &mut self,
         message: CoordinatorToDeviceMessage,
