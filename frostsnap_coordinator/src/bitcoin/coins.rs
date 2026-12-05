@@ -6,10 +6,11 @@
 //! links them on-chain, irreversibly. So a frozen coin is not spent until the user unfreezes it:
 //! automatic coin selection, the gap-stranded rescue, whole-wallet consolidation and fee bumps
 //! (see [`super::fee_bump`]) all leave it where it is, a plan that names it is refused, and so is
-//! a PSBT that spends it (see [`CoordSuperWallet::template_from_psbt`]) or a built transaction
-//! about to start signing (see [`CoordSuperWallet::frozen_input`]). A signing session already
-//! under way when a coin is frozen is left as it is: the devices have its transaction, and the
-//! user can cancel it.
+//! a PSBT or built transaction that spends a frozen coin or replaces a wallet transaction paying
+//! a frozen coin (see [`CoordSuperWallet::template_from_psbt`], [`CoordSuperWallet::frozen_input`]
+//! and [`CoordSuperWallet::frozen_replaced_coin`]). A signing session already under way when a
+//! coin is frozen stays active because the devices already hold its transaction, and the user can
+//! cancel the session.
 //!
 //! Freezing is a preference of this app's database and nothing else. It is not part of a key's
 //! backup and is not shared with another coordinator holding the same key: restore the key
@@ -31,8 +32,9 @@ use frostsnap_core::{
 use rusqlite::params;
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
+    sync::Arc,
 };
 use tracing::{event, Level};
 
@@ -56,7 +58,7 @@ pub struct Coin {
     pub possible_dust_attack: bool,
 }
 
-/// A frozen coin a transaction would spend, as a refusal names it to the user.
+/// A frozen coin a transaction would spend or drop through replacement, formatted for a refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrozenSpend {
     pub outpoint: OutPoint,
@@ -120,6 +122,10 @@ pub enum FrozenCoinsMutation {
 }
 
 impl FrozenCoins {
+    pub fn is_empty(&self) -> bool {
+        self.outpoints.is_empty()
+    }
+
     pub fn contains(&self, outpoint: &OutPoint) -> bool {
         self.outpoints.contains(outpoint)
     }
@@ -329,13 +335,14 @@ impl CoordSuperWallet {
         })
     }
 
-    /// Read a PSBT `master_appkey` is asked to sign, refusing one that spends a frozen coin.
+    /// Read a PSBT `master_appkey` is asked to sign, refusing any transaction that spends a frozen
+    /// coin or replaces a wallet transaction paying a frozen coin.
     ///
     /// A PSBT is built elsewhere, often by a watch-only wallet that knows nothing of this app's
-    /// freezes, and the device that signs it shows where the money goes, not which coins it comes
-    /// from. Reading it here is the last moment a frozen coin can be noticed. Every input is
-    /// checked, not only the ones this key signs: a frozen outpoint is always a coin this app
-    /// holds, and a transaction spending it links it whichever key signs the rest.
+    /// freezes, and the signing device shows where the money goes rather than which coins fund the
+    /// spend. Reading the PSBT here catches frozen coins before review. Every input is checked,
+    /// not only the inputs this key signs, because a frozen outpoint is always a coin this app
+    /// holds and replacing a conflicting wallet transaction would end its coin's freeze too.
     pub fn template_from_psbt(
         &mut self,
         psbt: &Psbt,
@@ -345,20 +352,29 @@ impl CoordSuperWallet {
         // later asks that the wallet track the key, and a PSBT can be the first thing to read it.
         self.lazily_initialize_key(master_appkey);
         let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
-        match self.frozen_input(&template) {
-            Some(frozen) => {
-                event!(
-                    Level::DEBUG,
-                    outpoint = frozen.outpoint.to_string(),
-                    "refusing a PSBT that spends a frozen coin"
-                );
-                Err(PsbtValidationError::Other(format!(
-                    "This PSBT spends the frozen coin of {frozen}. To sign this PSBT, unfreeze \
-                     the coin on the Coins page."
-                )))
-            }
-            None => Ok(template),
+        if let Some(frozen) = self.frozen_input(&template) {
+            event!(
+                Level::DEBUG,
+                outpoint = frozen.outpoint.to_string(),
+                "refusing a PSBT that spends a frozen coin"
+            );
+            return Err(PsbtValidationError::Other(format!(
+                "This PSBT spends the frozen coin of {frozen}. To sign this PSBT, unfreeze \
+                 the coin on the Coins page."
+            )));
         }
+        if let Some(frozen) = self.frozen_replaced_coin(&template) {
+            event!(
+                Level::DEBUG,
+                outpoint = frozen.outpoint.to_string(),
+                "refusing a PSBT that would replace a transaction paying a frozen coin"
+            );
+            return Err(PsbtValidationError::Other(format!(
+                "This PSBT would replace a transaction that pays the frozen coin of {frozen}, \
+                 ending the freeze. To sign this PSBT, unfreeze the coin on the Coins page."
+            )));
+        }
+        Ok(template)
     }
 
     /// The first coin `template` spends that is frozen now, if any.
@@ -373,11 +389,74 @@ impl CoordSuperWallet {
             .iter()
             .map(|input| input.outpoint())
             .find(|outpoint| self.is_frozen(outpoint))?;
+        Some(self.describe_frozen(outpoint))
+    }
+
+    /// The first frozen coin `template` would drop by replacing a canonical transaction in this
+    /// wallet, or `None` when no conflicting transaction pays a frozen coin.
+    ///
+    /// Any transaction that spends an input already spent by a canonical wallet transaction
+    /// conflicts with that wallet transaction and with every canonical descendant of the conflict.
+    /// Signing a replacement would drop those transactions and end the freeze on any frozen coin
+    /// they pay. A template with the same txid as an existing transaction does not conflict with
+    /// the existing transaction.
+    pub fn frozen_replaced_coin(&self, template: &TransactionTemplate) -> Option<FrozenSpend> {
+        if self.frozen.is_empty() {
+            return None;
+        }
+        let txid = template.txid();
+        let graph = self.tx_graph.graph();
+        let has_conflict = template.inputs().iter().any(|input| {
+            graph
+                .outspends(input.outpoint())
+                .iter()
+                .any(|&spender| spender != txid)
+        });
+        if !has_conflict {
+            return None;
+        }
+        let canonical: HashMap<Txid, Arc<bitcoin::Transaction>> = graph
+            .list_canonical_txs(
+                self.chain.as_ref(),
+                self.chain.tip().block_id(),
+                CanonicalizationParams::default(),
+            )
+            .map(|canonical| (canonical.tx_node.txid, canonical.tx_node.tx))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        for input in template.inputs() {
+            for &conflict in graph.outspends(input.outpoint()) {
+                if conflict != txid && canonical.contains_key(&conflict) && seen.insert(conflict) {
+                    queue.push_back(conflict);
+                }
+            }
+        }
+        while let Some(conflict) = queue.pop_front() {
+            let tx = &canonical[&conflict];
+            for (vout, _) in (0u32..).zip(&tx.output) {
+                let outpoint = OutPoint::new(conflict, vout);
+                if self.is_frozen(&outpoint) {
+                    return Some(self.describe_frozen(outpoint));
+                }
+            }
+            for (_, spenders) in graph.tx_spends(conflict) {
+                for &spender in spenders {
+                    if spender != txid && canonical.contains_key(&spender) && seen.insert(spender) {
+                        queue.push_back(spender);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn describe_frozen(&self, outpoint: OutPoint) -> FrozenSpend {
         let shown_as = self.get_txout(outpoint).and_then(|txout| {
             let address = bitcoin::Address::from_script(&txout.script_pubkey, self.network).ok()?;
             Some((txout.value.to_sat(), address))
         });
-        Some(FrozenSpend { outpoint, shown_as })
+        FrozenSpend { outpoint, shown_as }
     }
 
     /// Every unspent coin of the key, frozen or not, in the indexer's terms — the one query each

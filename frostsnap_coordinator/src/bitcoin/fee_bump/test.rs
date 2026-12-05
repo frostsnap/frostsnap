@@ -1592,3 +1592,72 @@ fn commit_refuses_a_child_whose_planned_coin_was_frozen_while_another_remains() 
 
     assert!(f.commit(&plan).is_err());
 }
+
+#[test]
+fn frozen_replaced_coin_catches_direct_and_descendant_freezes_on_canonical_conflicts() {
+    let mut f = Fixture::new();
+    let (txid, _) = pending_send(&mut f);
+    let change = OutPoint::new(txid, 0);
+    let plan = f.increase_fee(txid, 5.0).unwrap();
+    let replacement = f.commit(&plan).unwrap();
+    assert_eq!(f.wallet.frozen_replaced_coin(&replacement), None);
+
+    // Freezing the original's change after commit is caught before signing starts.
+    f.freeze(change);
+    let found = f
+        .wallet
+        .frozen_replaced_coin(&replacement)
+        .expect("the replacement drops the original's frozen change");
+    assert_eq!(found.outpoint, change);
+    assert_eq!(found.shown_as.map(|(value, _)| value), Some(49_716));
+
+    // Unfreezing clears the conflict.
+    f.wallet.set_coin_frozen(f.key, change, false).unwrap();
+    assert_eq!(f.wallet.frozen_replaced_coin(&replacement), None);
+
+    // A pending child spending the original's change whose own output is frozen is also dropped
+    // if the original is replaced.
+    let child_plan = f.cpfp(txid, 10.0).unwrap();
+    let child_tx = signed(&f.commit(&child_plan).unwrap());
+    let child_out = OutPoint::new(child_tx.compute_txid(), 0);
+    f.broadcast(child_tx);
+    f.freeze(child_out);
+    let found = f
+        .wallet
+        .frozen_replaced_coin(&replacement)
+        .expect("replacing the original drops the child and its frozen coin");
+    assert_eq!(found.outpoint, child_out);
+}
+
+#[test]
+fn frozen_replaced_coin_ignores_replaced_originals_and_non_conflicting_cpfp_children() {
+    let mut f = Fixture::new();
+    let (first_txid, _) = pending_send(&mut f);
+    let first_change = OutPoint::new(first_txid, 0);
+    let first_bump = f.increase_fee(first_txid, 5.0).unwrap();
+    let second_tx = signed(&f.commit(&first_bump).unwrap());
+    let second_txid = second_tx.compute_txid();
+    // Freeze the first transaction's change, then replace it so the first transaction is no
+    // longer canonical. Its stale freeze row must not block bumping the live replacement.
+    f.freeze(first_change);
+    f.broadcast(second_tx);
+    let third_bump = f.increase_fee(second_txid, 10.0).unwrap();
+    let third_template = f.commit(&third_bump).unwrap();
+    assert_eq!(
+        f.wallet.frozen_replaced_coin(&third_template),
+        None,
+        "an already-replaced non-canonical transaction cannot block a new replacement"
+    );
+
+    // A CPFP child spends an unfrozen output of a transaction that also pays a frozen coin. The
+    // child does not conflict with its parent and keeps the frozen coin intact.
+    let parent_txid = send_with_two_coins_back(&mut f);
+    f.freeze(OutPoint::new(parent_txid, 0));
+    let child_plan = f.cpfp(parent_txid, 10.0).unwrap();
+    let child_template = f.commit(&child_plan).unwrap();
+    assert_eq!(
+        f.wallet.frozen_replaced_coin(&child_template),
+        None,
+        "a child transaction does not conflict with its parent"
+    );
+}

@@ -22,6 +22,7 @@ use frostsnap_core::{
     tweak::{AppTweak, AppTweakKind, BitcoinBip32Path, NormalIndex},
     MasterAppkey,
 };
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const NETWORK: Network = Network::Bitcoin;
@@ -112,6 +113,55 @@ impl TestWallet {
             .unwrap()
             .set_coin_frozen(self.master_appkey, coin, frozen)
             .unwrap();
+    }
+
+    /// Broadcast a pending spend of `coin` paying `change_value` to change `change_index` and
+    /// `payment_value` to a foreign address. Returns the transaction id.
+    pub(crate) fn broadcast_spend(
+        &self,
+        coin: OutPoint,
+        change_index: u32,
+        change_value: u64,
+        payment_value: u64,
+    ) -> Txid {
+        let change_spk = LocalSpk {
+            master_appkey: self.master_appkey,
+            bip32_path: BitcoinBip32Path::internal(
+                NormalIndex::new(change_index).expect("test index is below 2^31"),
+            ),
+        }
+        .spk();
+        let foreign = bitcoin::Address::from_str("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4")
+            .unwrap()
+            .require_network(NETWORK)
+            .unwrap()
+            .script_pubkey();
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: coin,
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: bitcoin::Witness::from_slice(&[[7u8; 64]]),
+                ..Default::default()
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(change_value),
+                    script_pubkey: change_spk,
+                },
+                TxOut {
+                    value: Amount::from_sat(payment_value),
+                    script_pubkey: foreign,
+                },
+            ],
+        };
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .broadcast_success(tx.clone());
+        tx.compute_txid()
     }
 
     /// A signer selection with no devices in it, for reading a PSBT where who signs is beside the

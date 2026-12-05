@@ -2778,6 +2778,65 @@ pub(crate) mod test {
             .expect("and again once it is unfrozen");
     }
 
+    /// A replacement PSBT built elsewhere can conflict with a wallet transaction that pays a
+    /// frozen coin. Importing the PSBT refuses the replacement and names that frozen coin.
+    #[test]
+    fn a_psbt_replacing_a_transaction_that_pays_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let mut f = Fixture::new();
+        let path = BitcoinBip32Path::external(NormalIndex::new(3).unwrap());
+        let coin = f.fund(3, 500_000, 100);
+        let plan = f.plan_from([coin], Some(100_000), 1.0).unwrap();
+        let original = f
+            .wallet
+            .commit_send(&plan, [])
+            .unwrap()
+            .to_rust_bitcoin_tx();
+        let change_value = original.output[0].value.to_sat();
+        let change_address =
+            bitcoin::Address::from_script(&original.output[0].script_pubkey, NETWORK)
+                .unwrap()
+                .to_string();
+        let change = OutPoint::new(original.compute_txid(), 0);
+        f.wallet.broadcast_success(original);
+
+        let psbt = f.psbt_spending(&[PsbtInput {
+            coin,
+            path,
+            value: 500_000,
+            claimed: true,
+        }]);
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("no output of the original is frozen yet");
+
+        f.freeze(change);
+        let err = f
+            .wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .unwrap_err();
+        let n = change_address.len();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "This PSBT would replace a transaction that pays the frozen coin of {} sats at \
+                 {} {} … {} {}, ending the freeze. To sign this PSBT, unfreeze the coin on the \
+                 Coins page.",
+                group_digits(change_value),
+                &change_address[..4],
+                &change_address[4..8],
+                &change_address[n - 8..n - 4],
+                &change_address[n - 4..],
+            )
+        );
+
+        f.wallet
+            .set_coin_frozen(f.master_appkey, change, false)
+            .unwrap();
+        f.wallet
+            .template_from_psbt(&psbt, f.master_appkey)
+            .expect("the replacement PSBT is accepted once the coin is unfrozen");
+    }
+
     /// The check covers every input, not just the first: a frozen coin second in line is found.
     #[test]
     fn a_psbt_whose_second_input_is_frozen_is_refused() {

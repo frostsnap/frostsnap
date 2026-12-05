@@ -444,13 +444,12 @@ impl CoordSuperWallet {
         }
     }
 
-    /// The commit-time check for a replacement: the original is still replaceable with no coin it
-    /// spends or pays frozen, the plan still fits its size limit, and every coin the plan adds is
-    /// still a confirmed, unspent coin of this wallet that isn't frozen.
+    /// The commit-time check for a replacement ensures the original is still replaceable with no
+    /// frozen input or output, the plan still fits the size limit, and every added coin is still a
+    /// confirmed, unspent coin of this wallet that is not frozen.
     ///
-    /// Signing start checks again for frozen coins, but only among the replacement's inputs. It
-    /// misses a freeze of one of the original's outputs that lands after this check and before the
-    /// start takes the wallet lock.
+    /// Signing start checks again under the wallet lock for both frozen inputs and frozen coins
+    /// paid by any conflicting wallet transaction, closing the window between commit and signing.
     pub(super) fn check_replacement_inputs(&mut self, plan: &FeeBumpPlan) -> Result<()> {
         let original = self
             .replaceable(plan.master_appkey, plan.target)
