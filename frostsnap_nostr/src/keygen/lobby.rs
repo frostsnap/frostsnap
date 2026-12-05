@@ -2266,6 +2266,24 @@ mod tests {
         assert!(!lobby.participants.contains_key(&joiner.public_key().into()));
         assert!(lobby.keygen.is_none());
 
+        // A good prefix whose x isn't on the curve, since 5³ + 7 has no square root mod p.
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        off_curve[32] = 5;
+        assert!(DeviceId(off_curve).try_pubkey().is_none());
+        let joiner_off_curve = lobby_event(
+            &joiner,
+            KeygenLobbyMessage::Register {
+                devices: vec![reg(DeviceId(off_curve))],
+            },
+            vec![],
+        )
+        .await;
+        let start = make_start(&host_ok, &joiner_off_curve, 2).await;
+        let lobby = run_case(vec![host_ok.clone(), joiner_off_curve, start]).await;
+        assert!(!lobby.participants.contains_key(&joiner.public_key().into()));
+        assert!(lobby.keygen.is_none());
+
         // 2. Cross-participant duplicate DeviceId rejected on StartKeygen.
         let joiner_dup = lobby_event(
             &joiner,

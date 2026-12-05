@@ -385,9 +385,11 @@ fn needs_finalize(
         .iter()
         .zip(verified_agg_input.receiver_keys())
         .map(|(device, (share_index, receiver_key))| {
+            // `begin_remote_keygen` refused any id that isn't a point, and `pubkey` would hide one
+            // behind a fallback key.
             assert_eq!(
-                device.pubkey(),
-                receiver_key,
+                device.try_pubkey(),
+                Some(receiver_key),
                 "device order must match keygen receiver order"
             );
             (*device, share_index)

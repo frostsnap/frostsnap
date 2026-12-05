@@ -449,6 +449,17 @@ fn duplicate_device_ack_dedupes() {
     );
 }
 
+/// Ids a peer could send that aren't points: a bad prefix, and a good prefix whose x isn't on the
+/// curve, since 5³ + 7 has no square root mod p.
+fn invalid_ids() -> [DeviceId; 2] {
+    let mut off_curve = [0u8; 33];
+    off_curve[0] = 0x02;
+    off_curve[32] = 5;
+    let ids = [DeviceId([0u8; 33]), DeviceId(off_curve)];
+    assert!(ids.iter().all(|id| id.try_pubkey().is_none()));
+    ids
+}
+
 #[test]
 fn begin_remote_keygen_rejects_invalid_device_id() {
     use frostsnap_core::coordinator::FrostCoordinator;
@@ -460,24 +471,25 @@ fn begin_remote_keygen_rejects_invalid_device_id() {
     let my_keypair = KeyPair::new(Scalar::random(&mut rng));
     let my_coord_id = DeviceId::new(my_keypair.public_key());
     let valid_dev = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
-    let invalid_dev = DeviceId([0u8; 33]);
 
-    let begin = BeginKeygen::new(
-        vec![valid_dev, invalid_dev],
-        2,
-        "bad dev".into(),
-        KeyPurpose::Test,
-        &mut rng,
-    );
-    let mut coord = FrostCoordinator::new();
-    let res = coord.begin_remote_keygen(
-        begin,
-        &[my_coord_id],
-        &BTreeSet::from([valid_dev]),
-        my_keypair,
-        &mut rng,
-    );
-    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+    for invalid_dev in invalid_ids() {
+        let begin = BeginKeygen::new(
+            vec![valid_dev, invalid_dev],
+            2,
+            "bad dev".into(),
+            KeyPurpose::Test,
+            &mut rng,
+        );
+        let mut coord = FrostCoordinator::new();
+        let res = coord.begin_remote_keygen(
+            begin,
+            &[my_coord_id],
+            &BTreeSet::from([valid_dev]),
+            my_keypair,
+            &mut rng,
+        );
+        assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+    }
 }
 
 #[test]
@@ -490,19 +502,20 @@ fn begin_remote_keygen_rejects_invalid_coordinator_id() {
     let mut rng = ChaCha20Rng::seed_from_u64(102);
     let my_keypair = KeyPair::new(Scalar::random(&mut rng));
     let my_coord_id = DeviceId::new(my_keypair.public_key());
-    let invalid_coord = DeviceId([0x04; 33]);
     let dev = DeviceId::new(KeyPair::new(Scalar::random(&mut rng)).public_key());
 
-    let begin = BeginKeygen::new(vec![dev], 1, "bad coord".into(), KeyPurpose::Test, &mut rng);
-    let mut coord = FrostCoordinator::new();
-    let res = coord.begin_remote_keygen(
-        begin,
-        &[my_coord_id, invalid_coord],
-        &BTreeSet::from([dev]),
-        my_keypair,
-        &mut rng,
-    );
-    assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+    for invalid_coord in [DeviceId([0x04; 33]), invalid_ids()[1]] {
+        let begin = BeginKeygen::new(vec![dev], 1, "bad coord".into(), KeyPurpose::Test, &mut rng);
+        let mut coord = FrostCoordinator::new();
+        let res = coord.begin_remote_keygen(
+            begin,
+            &[my_coord_id, invalid_coord],
+            &BTreeSet::from([dev]),
+            my_keypair,
+            &mut rng,
+        );
+        assert!(matches!(res, Err(ActionError::StateInconsistent(_))));
+    }
 }
 
 #[test]
@@ -673,18 +686,22 @@ fn certification_from_invalid_device_id_returns_error() {
     .unwrap();
     let proof = stolen_proof.expect("should reach WaitingForCertificates");
 
-    let res = run.inject_keygen_message(
-        0,
-        keygen_id,
-        RemoteKeygenMessage {
-            from: DeviceId([0u8; 33]),
-            payload: RemoteKeygenPayload::Certification(proof),
-        },
-    );
-    assert!(
-        res.is_err(),
-        "certification with invalid DeviceId must return Err instead of panicking"
-    );
+    for invalid_id in invalid_ids() {
+        let res = run.inject_keygen_message(
+            0,
+            keygen_id,
+            RemoteKeygenMessage {
+                from: invalid_id,
+                payload: RemoteKeygenPayload::Certification(proof.clone()),
+            },
+        );
+        // The id check itself must refuse the sender. A fallback key would fail the proof too.
+        let err = res.expect_err("certification with invalid DeviceId must return Err");
+        assert!(
+            err.to_string().contains("invalid sender device id"),
+            "refused for another reason: {err}"
+        );
+    }
 }
 
 #[test]
