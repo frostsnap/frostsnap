@@ -22,6 +22,7 @@ Address _address(String text) =>
 class _Shared {
   final copied = <String>[];
   final shownQr = <(String, RequestedAmount?)>[];
+  final requests = <AmountRequest>[];
 
   /// Whether the page's copies work.
   bool copyWorks = true;
@@ -51,6 +52,7 @@ Future<void> _pumpBody(
         minNonDust: 330,
         allowAmount: allowAmount,
         onCopy: shared.copy,
+        onRequestChanged: shared.requests.add,
         onShowQr: (data, amount) => shared.shownQr.add((data, amount)),
       ),
     ),
@@ -328,5 +330,21 @@ void main() {
 
     expect(find.text('Copied'), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
+  });
+
+  testWidgets('the card reports every request it asks for', (tester) async {
+    await _pumpBody(tester, shared);
+
+    await _addAmount(tester, '100');
+    expect(shared.requests.last, const InvalidAmount());
+    await tester.enterText(find.byType(TextField), '25000');
+    await tester.pump();
+    expect(
+      shared.requests.last,
+      const RequestedAmount(25000, AmountUnit.satoshi),
+    );
+    await tester.tap(find.byTooltip('Remove amount'));
+    await tester.pump();
+    expect(shared.requests.last, const NoAmount());
   });
 }

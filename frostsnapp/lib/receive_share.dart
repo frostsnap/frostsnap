@@ -21,6 +21,9 @@ class ReceiveShareBody extends StatefulWidget {
   /// whether the copy worked.
   final Future<bool> Function(String text) onCopy;
 
+  /// Told what the card asks a payer for after every change.
+  final ValueChanged<AmountRequest>? onRequestChanged;
+
   /// Shows [data] as a QR code, with the amount it requests.
   final void Function(String data, RequestedAmount? amount) onShowQr;
 
@@ -30,6 +33,7 @@ class ReceiveShareBody extends StatefulWidget {
     required this.minNonDust,
     required this.allowAmount,
     required this.onCopy,
+    this.onRequestChanged,
     required this.onShowQr,
   });
 
@@ -89,6 +93,11 @@ class _ReceiveShareBodyState extends State<ReceiveShareBody> {
     });
   }
 
+  void _onRequestChanged(AmountRequest request) {
+    setState(() => _request = request);
+    widget.onRequestChanged?.call(request);
+  }
+
   void _showQr() {
     final request = _request;
     widget.onShowQr(
@@ -119,7 +128,7 @@ class _ReceiveShareBodyState extends State<ReceiveShareBody> {
             padding: const EdgeInsets.symmetric(horizontal: 20),
             child: ReceiveAmountControl(
               minNonDust: widget.minNonDust,
-              onChanged: (request) => setState(() => _request = request),
+              onChanged: _onRequestChanged,
             ),
           ),
         Padding(

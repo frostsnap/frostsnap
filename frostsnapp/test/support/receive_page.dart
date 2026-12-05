@@ -219,12 +219,24 @@ Finder get copyAgain => find.byTooltip('Copy again').hitTestable();
 Finder copyAgainIcon(IconData icon) =>
     find.descendant(of: copyAgain, matching: find.byIcon(icon));
 
-Future<void> copyFromShareCard(WidgetTester tester) async {
+/// Taps the Share card's Copy, which says [label], and lets the page move on.
+Future<void> copyFromShareCard(
+  WidgetTester tester, {
+  String label = 'Copy',
+}) async {
   // Large text can push the button below the screen.
-  await tester.ensureVisible(find.text('Copy'));
+  await tester.ensureVisible(find.text(label));
   await tester.pump();
-  await tester.tap(find.text('Copy'));
+  await tester.tap(find.text(label));
   await letPageMoveOn(tester);
+}
+
+/// Asks for [amount] on the Share card.
+Future<void> addAmount(WidgetTester tester, String amount) async {
+  await tester.tap(find.text('Add amount'));
+  await tester.pump();
+  await tester.enterText(find.byType(TextField), amount);
+  await tester.pump();
 }
 
 /// Opens the address picker from the chip labelled [chip] and picks the

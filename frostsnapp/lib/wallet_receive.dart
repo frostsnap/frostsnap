@@ -217,7 +217,9 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool verificationSuccess = false;
 
   ReceivePageFocus _focus = ReceivePageFocus.share;
-  bool _copyJustHit = false;
+
+  /// What the last copy that worked put on the clipboard, for a short while.
+  String? _flashed;
   Timer? _copyRevertTimer;
   Timer? _verifyTimer;
 
@@ -311,8 +313,9 @@ class _ReceiverPageState extends State<ReceivePage> {
   bool get isReady => _address != null;
   Wallet get wallet => widget.wallet;
 
-  /// The text the last copy on this page put on the clipboard.
-  String? _lastCopied;
+  /// What the Share card asks a payer for, so Copy again copies what the
+  /// card's Copy copies.
+  AmountRequest _request = const NoAmount();
 
   /// The most of the screen's width the collapsed card's chip may take, so
   /// the title beside it keeps room at large text sizes.
@@ -365,25 +368,28 @@ class _ReceiverPageState extends State<ReceivePage> {
     final addr = wallet.getAddressInfo(index);
     if (mounted) {
       setState(() {
-        // Copy again only repeats, or flashes over, a copy of the address on
-        // the card.
-        if (index != _address?.index) {
-          _lastCopied = null;
-          _copyJustHit = false;
-        }
         _address = addr;
         if (next != null) _focus = next;
       });
     }
   }
 
+  /// What Copy on the Share card copies now: the address, or the request
+  /// while the card asks for an amount. Null while the amount shows an error,
+  /// because the card shares nothing then.
+  String? get shareText {
+    final address = _address?.address;
+    final request = _request;
+    if (address == null || request is InvalidAmount) return null;
+    final sats = request is RequestedAmount ? request.sats : null;
+    return receiveCopyText(address, sats);
+  }
+
   /// Every copy on this page goes through here. When the copy works, it marks
-  /// the address shared. If the card still shows that address, it also
-  /// flashes "Copied" and remembers [text], so Copy again puts the exact same
-  /// text back on the clipboard. When the copy fails, the page says so. Only
-  /// the newest copy flashes or says it failed. Returns whether the copy
-  /// worked.
-  Future<bool> copyAndRemember(String text) async {
+  /// the address shared, and Copy again flashes "Copied" while the card still
+  /// asks for [text]. When the copy fails, the page says so. Only the newest
+  /// copy flashes or says it failed. Returns whether the copy worked.
+  Future<bool> copy(String text) async {
     final address = _address!;
     final copyNumber = ++_copiesStarted;
     final copied = await copyToClipboardQuietly(text);
@@ -392,29 +398,24 @@ class _ReceiverPageState extends State<ReceivePage> {
     if (!copied) {
       if (isNewest) {
         // Clears the flash of an earlier copy that worked.
-        setState(() => _copyJustHit = false);
+        setState(() => _flashed = null);
         showCopyFailed();
       }
       return false;
     }
-    // The user may have picked another address while the copy ran. The copy
-    // still hands out the old address, but the card now shows another one.
-    if (isNewest && address.index == _address?.index) {
-      _lastCopied = text;
-      flashCopied();
-    }
+    if (isNewest) flashCopied(text);
     markAddressShared(context, address);
     return true;
   }
 
-  void flashCopied() {
+  void flashCopied(String text) {
     // Outlasts the pause before Verify and the cross-fade, so the label
     // doesn't flip mid-transition.
     const copyRevert = Duration(milliseconds: 800);
-    setState(() => _copyJustHit = true);
+    setState(() => _flashed = text);
     _copyRevertTimer?.cancel();
     _copyRevertTimer = Timer(copyRevert, () {
-      if (mounted) setState(() => _copyJustHit = false);
+      if (mounted) setState(() => _flashed = null);
     });
   }
 
@@ -428,32 +429,30 @@ class _ReceiverPageState extends State<ReceivePage> {
   /// Copies [text] and moves on to Verify after a short pause. Completes with
   /// whether the copy worked as soon as the copy ends, so the Share card can
   /// say "Copied" during the pause. The page stays on Share if the copy fails,
-  /// or the user picks another address, copies again or moves elsewhere
-  /// meanwhile.
+  /// or the user picks another address, changes the amount, copies again or
+  /// moves elsewhere meanwhile.
   Future<bool> copyThenVerify(String text) async {
     const beforeVerify = Duration(milliseconds: 300);
-    final address = _address!;
     final moves = _moves;
     // This copy supersedes the pause of an earlier one, even if it fails.
     _verifyTimer?.cancel();
-    final copying = copyAndRemember(text);
+    final copying = copy(text);
     // Read once the copy has counted itself.
     final copyNumber = _copiesStarted;
     final copied = await copying;
     // A copy that ends after the page closed, or after the user picked
-    // another address, copied again or moved, leaves the page alone.
+    // another address, changed the amount, copied again or moved, leaves the
+    // page alone.
     if (!copied ||
         !mounted ||
-        address.index != _address?.index ||
+        shareText != text ||
         copyNumber != _copiesStarted ||
         moves != _moves) {
       return copied;
     }
     _verifyTimer?.cancel();
     _verifyTimer = Timer(beforeVerify, () {
-      if (mounted && address.index == _address?.index) {
-        focus = ReceivePageFocus.verify;
-      }
+      if (mounted && shareText == text) focus = ReceivePageFocus.verify;
     });
     return true;
   }
@@ -537,19 +536,21 @@ class _ReceiverPageState extends State<ReceivePage> {
       );
     }
 
-    final copyIcon = _copyJustHit ? Icons.check_rounded : Icons.copy_rounded;
-    final copyIconColor = _copyJustHit ? theme.colorScheme.primary : null;
     // Copy moves the page on and collapses this card to its header, so the
-    // header keeps a way to copy again.
+    // header keeps a way to copy again. It copies what the card's Copy copies,
+    // so a request goes out with its amount, and it's off while Copy is.
+    final shareText = this.shareText;
+    // The check shows only while the card still asks for what was copied. The
+    // user may pick another address, or change the amount, during the flash.
+    final copyJustHit = _flashed != null && _flashed == shareText;
+    final copyIcon = copyJustHit ? Icons.check_rounded : Icons.copy_rounded;
+    final copyIconColor = copyJustHit ? theme.colorScheme.primary : null;
     final copyAgain = Tooltip(
       message: 'Copy again',
       // The icon carries the label, so a screen reader reads it once.
       excludeFromSemantics: true,
       child: IconButton(
-        onPressed: _address == null
-            ? null
-            : () =>
-                  copyAndRemember(_lastCopied ?? _address!.address.toString()),
+        onPressed: shareText == null ? null : () => copy(shareText),
         icon: Icon(copyIcon, color: copyIconColor, semanticLabel: 'Copy again'),
       ),
     );
@@ -587,6 +588,7 @@ class _ReceiverPageState extends State<ReceivePage> {
             // Change addresses are never handed out, so never with a request.
             allowAmount: !isChange,
             onCopy: copyThenVerify,
+            onRequestChanged: (request) => setState(() => _request = request),
             onShowQr: (data, amount) =>
                 showAddressQr(context, address, data, amount),
           );

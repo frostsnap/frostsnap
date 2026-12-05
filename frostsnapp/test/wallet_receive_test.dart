@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
+import 'package:frostsnap/receive_amount.dart';
+import 'package:frostsnap/receive_share.dart';
+import 'package:frostsnap/wallet_send_controllers.dart';
 import 'package:frostsnap/wallet_receive.dart';
 
 import 'support/receive_page.dart';
@@ -78,21 +81,57 @@ void main() {
     expect(waitingForTxs, findsOneWidget);
   });
 
-  testWidgets('Copy again puts back the exact text the page last copied', (
+  testWidgets('Copy again copies the request the card asks for', (
+    tester,
+  ) async {
+    final clipboard = recordClipboard(tester);
+    final address = SuperWallet.testAddressInfo();
+    final wallet = await pumpReceivePage(tester, address);
+    final request = 'bitcoin:${address.address}?amount=0.00025';
+    await addAmount(tester, '25000');
+
+    await copyFromShareCard(tester, label: 'Copy request');
+    await tester.tap(copyAgain);
+    await letPageMoveOn(tester);
+
+    expect(clipboard.texts, [request, request]);
+    expect(wallet.shared, [address.index, address.index]);
+  });
+
+  testWidgets('Copy again copies a request shared as a QR code', (
     tester,
   ) async {
     final clipboard = recordClipboard(tester);
     final address = SuperWallet.testAddressInfo();
     await pumpReceivePage(tester, address);
-    final request = 'bitcoin:${address.address}?amount=0.00025';
+    await addAmount(tester, '25000');
 
-    await receivePageState(tester).copyAndRemember(request);
-    await tester.tap(find.text('Verify Address'));
+    await tester.tap(find.text('QR Code'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Done'));
     await letPageMoveOn(tester);
     await tester.tap(copyAgain);
     await letPageMoveOn(tester);
 
-    expect(clipboard.texts, [request, request]);
+    expect(clipboard.texts, ['bitcoin:${address.address}?amount=0.00025']);
+  });
+
+  testWidgets('Copy again is off while the amount shows an error', (
+    tester,
+  ) async {
+    final clipboard = recordClipboard(tester);
+    await pumpReceivePage(tester, SuperWallet.testAddressInfo());
+    await addAmount(tester, '100');
+
+    await tester.tap(find.text('Verify Address'));
+    await letPageMoveOn(tester);
+
+    final button = find.descendant(
+      of: copyAgain,
+      matching: find.byType(IconButton),
+    );
+    expect(tester.widget<IconButton>(button).onPressed, isNull);
+    expect(clipboard.texts, isEmpty);
   });
 
   testWidgets('Copy again copies the address the card shows now', (
@@ -369,5 +408,39 @@ void main() {
     await letPageMoveOn(tester);
 
     expect(receivePageState(tester).focus, ReceivePageFocus.share);
+  });
+
+  testWidgets('Copy again stops showing the check once the request changes', (
+    tester,
+  ) async {
+    recordClipboard(tester);
+    await pumpReceivePage(tester, SuperWallet.testAddressInfo());
+    await copyFromShareCard(tester);
+    await tester.tap(copyAgain);
+    await tester.pump();
+    expect(copyAgainIcon(Icons.check_rounded), findsOneWidget);
+
+    final card = tester.widget<ReceiveShareBody>(find.byType(ReceiveShareBody));
+    card.onRequestChanged!(const RequestedAmount(25000, AmountUnit.satoshi));
+    await tester.pump();
+
+    expect(copyAgainIcon(Icons.copy_rounded), findsOneWidget);
+    await letPageMoveOn(tester);
+  });
+
+  testWidgets('a request changed during the copy stays on Share', (
+    tester,
+  ) async {
+    final clipboard = recordClipboard(tester);
+    await pumpReceivePage(tester, SuperWallet.testAddressInfo());
+    final write = clipboard.holdNextWrite = Completer<void>();
+    await tester.tap(find.text('Copy'));
+    await tester.pump();
+
+    await addAmount(tester, '25000');
+    write.complete();
+    await letPageMoveOn(tester);
+
+    expect(find.text(verifyPrompt), findsNothing);
   });
 }
