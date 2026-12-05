@@ -1,5 +1,5 @@
 use super::signer_selection::SignerSelection;
-use super::super_wallet::{PsbtValidationError, SuperWallet};
+use super::super_wallet::{CoordSuperWallet, PsbtValidationError, SuperWallet};
 use super::{
     bitcoin::{Psbt, RTransaction, Transaction, TxOutInfo},
     broadcast::BehaviorBroadcast,
@@ -22,7 +22,7 @@ use frostsnap_core::{
 };
 use frostsnapp_macros::broadcast_handle;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::{mpsc::Sender, Arc, Mutex};
+use std::sync::{mpsc::Sender, Arc, Mutex, MutexGuard};
 use tracing::{event, Level};
 
 /// An outgoing Bitcoin transaction that has not been successfully broadcast.
@@ -128,13 +128,15 @@ impl UnsignedTx {
             })
     }
 
+    /// Read through `wallet`, which refuses a PSBT that spends one of its frozen coins.
     #[frb(ignore)]
     pub(crate) fn from_psbt(
         psbt: &Psbt,
         master_appkey: MasterAppkey,
+        wallet: &mut CoordSuperWallet,
         signers: &mut SignerSelection,
     ) -> Result<Self, PsbtValidationError> {
-        let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
+        let template = wallet.template_from_psbt(psbt, master_appkey)?;
 
         // Unreachable while one key goes in: `from_psbt` returning `Ok` already means that key
         // owns an input. It is the guard for the day more than one does.
@@ -393,32 +395,63 @@ impl Coordinator {
             access_structure_ref,
             devices.into_iter().collect(),
             WireSignTask::Test { message },
+            || Ok(()),
         )
     }
 
-    /// Borrows rather than takes: frb disposes the Dart handle for a value it moves, and the
-    /// caller still needs this one — the same transaction answers for the review screen and
-    /// receives the signatures when they arrive.
+    /// Borrows rather than takes, because frb disposes the Dart handle for a moved value and the
+    /// caller still needs this transaction for the review screen and for attaching signatures.
+    ///
+    /// Refuses to start when the transaction spends a frozen coin of `super_wallet` or conflicts
+    /// with a canonical wallet transaction whose outputs include a frozen coin (see
+    /// [`refuse_frozen_inputs`]). Once the devices have the transaction, nothing else stands
+    /// between the freeze and a signature. A session already started is not stopped by a later
+    /// freeze. Also refuses a `super_wallet` that does not track the transaction's key, because
+    /// its frozen coins say nothing about this key's transactions.
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
         unsigned_tx: &UnsignedTx,
+        super_wallet: &SuperWallet,
         devices: Vec<DeviceId>,
     ) -> Result<SigningSessionHandle> {
-        self.start_signing_task(
+        self.start_signing_unfrozen(
             access_structure_ref,
             devices.into_iter().collect(),
             WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
+            || refuse_frozen_inputs(super_wallet.inner.lock().unwrap(), unsigned_tx),
         )
     }
 
-    fn start_signing_task(
+    /// [`Self::start_signing_task`] for a transaction that must not spend a frozen coin.
+    ///
+    /// The only thing `check` can return is an [`UnfrozenInputs`], made only by
+    /// [`refuse_frozen_inputs`] and holding the wallet lock that check ran under. It is kept until
+    /// the session is staged, so no freeze can land between the check and the start. The type,
+    /// not a convention, is what keeps it.
+    ///
+    /// Takes `coordinator`, then the wallet, then `db`.
+    fn start_signing_unfrozen<'w>(
         &self,
         access_structure_ref: AccessStructureRef,
         devices: BTreeSet<DeviceId>,
         task: WireSignTask,
+        check: impl FnOnce() -> Result<UnfrozenInputs<'w>>,
+    ) -> Result<SigningSessionHandle> {
+        self.start_signing_task(access_structure_ref, devices, task, check)
+    }
+
+    /// `check` runs once `coordinator` is held, and what it returns is held until the session is
+    /// staged.
+    fn start_signing_task<Held>(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        devices: BTreeSet<DeviceId>,
+        task: WireSignTask,
+        check: impl FnOnce() -> Result<Held>,
     ) -> Result<SigningSessionHandle> {
         let mut coordinator = self.0.coordinator.lock().unwrap();
+        let held = check()?;
         let session_id =
             coordinator.staged_mutate(&mut self.0.db.lock().unwrap(), |coordinator| {
                 Ok(coordinator.start_sign(
@@ -428,6 +461,7 @@ impl Coordinator {
                     &mut rand::thread_rng(),
                 )?)
             })?;
+        drop(held);
         let key_id = access_structure_ref.key_id;
         let state = BehaviorBroadcast::empty();
         let (dispatcher, commands) = SigningDispatcher::new(
@@ -661,4 +695,444 @@ pub struct EffectOfTx {
     /// `Option`, so a script with no address form is a row the caller renders rather than a
     /// panic — and one entry per output means two payments to one address stay two rows.
     pub foreign_outputs: Vec<TxOutInfo>,
+}
+
+/// Proof that a transaction spends no frozen coin and replaces no wallet transaction paying a
+/// frozen coin, holding the wallet lock that keeps the check valid.
+///
+/// Only [`refuse_frozen_inputs`] creates this proof from the guard it checked under, and the start
+/// behind [`Coordinator::start_signing_tx`] accepts nothing else, so a signing start cannot
+/// release the wallet lock between the check and staging the session.
+pub(crate) struct UnfrozenInputs<'w>(#[allow(dead_code)] MutexGuard<'w, CoordSuperWallet>);
+
+/// Runs the signing-start freeze check under the wallet lock, refusing any transaction that spends
+/// a frozen coin of `wallet` or conflicts with a canonical wallet transaction paying a frozen
+/// coin. The error names the coin the way the coin list shows the coin, and when nothing is frozen
+/// the guard is returned inside the proof so the lock outlives the check.
+///
+/// First it refuses a `wallet` that does not track the transaction's key. Frozen coins are kept
+/// per wallet, so another wallet's set says nothing about this key's coins.
+pub(crate) fn refuse_frozen_inputs<'w>(
+    wallet: MutexGuard<'w, CoordSuperWallet>,
+    unsigned_tx: &UnsignedTx,
+) -> Result<UnfrozenInputs<'w>> {
+    if !wallet.tracks_key(unsigned_tx.master_appkey) {
+        return Err(anyhow!("This transaction does not spend from this wallet."));
+    }
+    if let Some(frozen) = wallet.frozen_input(&unsigned_tx.template_tx) {
+        event!(
+            Level::DEBUG,
+            outpoint = frozen.outpoint.to_string(),
+            "refusing to sign a transaction that spends a frozen coin"
+        );
+        return Err(anyhow!(
+            "This transaction spends the frozen coin of {frozen}. To sign this \
+             transaction, unfreeze the coin on the Coins page."
+        ));
+    }
+    if let Some(frozen) = wallet.frozen_replaced_coin(&unsigned_tx.template_tx) {
+        event!(
+            Level::DEBUG,
+            outpoint = frozen.outpoint.to_string(),
+            "refusing to sign a replacement that would end a coin's freeze"
+        );
+        return Err(anyhow!(
+            "This transaction would replace a transaction that pays the frozen coin of {frozen}, \
+             ending the freeze. To sign this transaction, unfreeze the coin on the Coins page."
+        ));
+    }
+    Ok(UnfrozenInputs(wallet))
+}
+
+#[cfg(test)]
+mod test {
+    use super::{refuse_frozen_inputs, CoordSuperWallet, SuperWallet, UnsignedTx};
+    use crate::api::coordinator::Coordinator;
+    use crate::coordinator::FfiCoordinator;
+    use crate::test_signer::TestSigner;
+    use crate::test_wallet::{TestWallet, NETWORK};
+    use anyhow::Result;
+    use bitcoin::OutPoint;
+    use frostsnap_coordinator::{DesktopSerial, Sink, UsbSerialManager};
+    use frostsnap_core::{AccessStructureId, AccessStructureRef, KeyId, SignSessionId};
+    use rusqlite::hooks::Action;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Long enough for a start on another thread to take whatever it takes before it blocks.
+    const SETTLE: Duration = Duration::from_millis(200);
+
+    /// How long a start on another thread gets to take the wallet before the test gives up.
+    const TAKE_WALLET_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Never started, so no port is ever polled.
+    fn coordinator() -> Coordinator {
+        Coordinator(
+            FfiCoordinator::new(
+                Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap())),
+                UsbSerialManager::new(Box::new(DesktopSerial)),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn unsigned_tx_spending(w: &TestWallet, coin: OutPoint) -> UnsignedTx {
+        w.super_wallet
+            .psbt_to_unsigned_tx(
+                &w.psbt_spending(coin, 3, 500_000),
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+            .unwrap()
+    }
+
+    /// Made up, so a start that gets as far as staging fails there.
+    fn made_up_access_structure(w: &TestWallet) -> AccessStructureRef {
+        AccessStructureRef {
+            key_id: w.master_appkey.key_id(),
+            access_structure_id: AccessStructureId([0; 32]),
+        }
+    }
+
+    /// `start_signing_tx` hands the devices nothing until this passes. The transaction was checked
+    /// when it was built, but a coin it spends can be frozen before signing starts.
+    #[test]
+    fn signing_does_not_start_on_a_coin_frozen_since_the_transaction_was_built() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned_tx = unsigned_tx_spending(&w, coin);
+        let check = |w: &TestWallet| {
+            refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &unsigned_tx).map(drop)
+        };
+        check(&w).expect("nothing is frozen yet");
+
+        w.set_frozen(coin, true);
+        let err = check(&w).expect_err("the coin it spends is frozen now");
+        assert!(
+            err.to_string()
+                .starts_with("This transaction spends the frozen coin of 500,000 sats at "),
+            "got: {err}"
+        );
+    }
+
+    /// The whole start through its entry point: a transaction spending a coin frozen since it
+    /// was built is refused before anything is staged, so no session exists to sign it.
+    #[test]
+    fn a_refused_signing_start_stages_no_session() {
+        let coordinator = coordinator();
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned_tx = unsigned_tx_spending(&w, coin);
+        w.set_frozen(coin, true);
+
+        let err = coordinator
+            .start_signing_tx(
+                // The refusal comes before the access structure is ever looked up.
+                made_up_access_structure(&w),
+                &unsigned_tx,
+                &w.super_wallet,
+                vec![],
+            )
+            .err()
+            .expect("the coin it spends is frozen");
+        assert!(
+            err.to_string()
+                .starts_with("This transaction spends the frozen coin of 500,000 sats at "),
+            "got: {err}"
+        );
+        assert_eq!(coordinator.0.inner().active_signing_sessions().count(), 0);
+    }
+
+    /// A wallet that does not track the transaction's key keeps a different set of frozen coins,
+    /// so its answer would mean nothing. The start refuses it before asking.
+    #[test]
+    fn a_signing_start_refuses_a_wallet_that_does_not_track_the_key() {
+        let coordinator = coordinator();
+        let w = TestWallet::new();
+        let other = TestWallet::new();
+        let unsigned_tx = unsigned_tx_spending(&w, w.fund(3, 500_000));
+
+        let err = coordinator
+            .start_signing_tx(
+                made_up_access_structure(&w),
+                &unsigned_tx,
+                &other.super_wallet,
+                vec![],
+            )
+            .err()
+            .expect("the wallet does not track the key");
+        assert_eq!(
+            err.to_string(),
+            "This transaction does not spend from this wallet."
+        );
+        assert_eq!(coordinator.0.inner().active_signing_sessions().count(), 0);
+    }
+
+    /// Whether `wallet` gets locked by another thread within [`TAKE_WALLET_TIMEOUT`].
+    fn locked_soon(wallet: &Mutex<CoordSuperWallet>) -> bool {
+        let deadline = Instant::now() + TAKE_WALLET_TIMEOUT;
+        while wallet.try_lock().is_ok() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Records, at each write to the coordinator's database, whether `wallet` is locked then.
+    /// The writer is the thread holding it, which `try_lock` reports as locked.
+    fn wallet_at_each_db_write(
+        coordinator: &Coordinator,
+        wallet: Arc<Mutex<CoordSuperWallet>>,
+    ) -> Arc<Mutex<Vec<bool>>> {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let record = seen.clone();
+        let hook = move |_: Action, _: &str, _: &str, _: i64| {
+            record.lock().unwrap().push(wallet.try_lock().is_err());
+        };
+        coordinator.0.db.lock().unwrap().update_hook(Some(hook));
+        seen
+    }
+
+    /// Records, at each signing signal for `key_id`, whether `wallet` is free then. A start sends
+    /// the first one as it installs its session.
+    fn wallet_at_each_signal(
+        coordinator: &Coordinator,
+        key_id: KeyId,
+        wallet: Arc<Mutex<CoordSuperWallet>>,
+    ) -> Arc<Mutex<Vec<bool>>> {
+        let seen = Arc::new(Mutex::new(vec![]));
+        let record = seen.clone();
+        let sink = ().inspect(move |_| record.lock().unwrap().push(wallet.try_lock().is_ok()));
+        coordinator.0.sub_signing_session_signals(key_id, sink);
+        // Subscribing signals once straight away, before any start.
+        seen.lock().unwrap().clear();
+        seen
+    }
+
+    /// What a start running on another thread did with the wallet while this one held first
+    /// `coordinator`, then `db`.
+    struct Observed {
+        free_while_waiting_for_coordinator: bool,
+        held_while_waiting_for_db: bool,
+        started: Result<SignSessionId>,
+    }
+
+    /// Asserts nothing: it lets go of every guard and joins the start before returning, so a
+    /// failing check cannot leave the start blocked on a lock the test holds.
+    fn start_between_locks(
+        signer: &TestSigner,
+        super_wallet: &SuperWallet,
+        unsigned_tx: &UnsignedTx,
+    ) -> Observed {
+        let wallet = &super_wallet.inner;
+        let coordinator = &signer.coordinator;
+        let held_coordinator = coordinator.0.coordinator.lock().unwrap();
+        let held_db = coordinator.0.db.lock().unwrap();
+        let (started_tx, started) = mpsc::channel();
+        std::thread::scope(|s| {
+            let start = s.spawn(move || {
+                started_tx.send(()).unwrap();
+                let devices = vec![signer.device_id];
+                let asr = signer.access_structure_ref;
+                let handle = coordinator.start_signing_tx(asr, unsigned_tx, super_wallet, devices);
+                handle.map(|handle| handle.session_id())
+            });
+            started.recv().unwrap();
+            // A start that took the wallet before `coordinator` would hold it from here on.
+            std::thread::sleep(SETTLE);
+            let free_while_waiting_for_coordinator = wallet.try_lock().is_ok();
+            drop(held_coordinator);
+            // After the check the start waits for `db`, which this thread holds, so a start that
+            // keeps the wallet keeps it from then on.
+            let held_while_waiting_for_db = locked_soon(wallet) && {
+                std::thread::sleep(SETTLE);
+                wallet.try_lock().is_err()
+            };
+            drop(held_db);
+            Observed {
+                free_while_waiting_for_coordinator,
+                held_while_waiting_for_db,
+                started: start.join().unwrap(),
+            }
+        })
+    }
+
+    /// A start takes the wallet only once `coordinator` is held, keeps it while it waits for
+    /// `db` and while it writes the session there, and lets go of it before it installs the
+    /// session. That is the coordinator, wallet, db order, with no gap between the check and the
+    /// written session for a freeze to land in, and no wallet held across the install.
+    #[test]
+    fn a_signing_start_holds_the_wallet_from_the_check_until_the_session_is_written() {
+        let signer = TestSigner::new(NETWORK);
+        let w = TestWallet::with_key(signer.master_appkey);
+        let unsigned_tx = unsigned_tx_spending(&w, w.fund(3, 500_000));
+        let wallet = &w.super_wallet.inner;
+        let at_db_writes = wallet_at_each_db_write(&signer.coordinator, wallet.clone());
+        let key_id = signer.master_appkey.key_id();
+        let at_signals = wallet_at_each_signal(&signer.coordinator, key_id, wallet.clone());
+
+        let observed = start_between_locks(&signer, &w.super_wallet, &unsigned_tx);
+
+        assert!(
+            observed.free_while_waiting_for_coordinator,
+            "took the wallet before coordinator"
+        );
+        assert!(
+            observed.held_while_waiting_for_db,
+            "did not hold the wallet while waiting for db"
+        );
+        let session_id = observed.started.expect("core accepts the session");
+        let staged = signer
+            .coordinator
+            .0
+            .inner()
+            .active_signing_sessions_by_ssid()
+            .contains_key(&session_id);
+        assert!(staged, "the session is staged");
+        let at_db_writes = at_db_writes.lock().unwrap().clone();
+        assert!(
+            !at_db_writes.is_empty() && at_db_writes.iter().all(|held| *held),
+            "let go of the wallet before writing the session: {at_db_writes:?}"
+        );
+        let at_signals = at_signals.lock().unwrap().clone();
+        assert!(
+            !at_signals.is_empty() && at_signals.iter().all(|free| *free),
+            "held the wallet while installing the session: {at_signals:?}"
+        );
+    }
+
+    /// A wallet loaded afresh tracks a key only once something reads it, and a PSBT can be the
+    /// first thing that does. Reading one starts tracking its key, or the signing start that
+    /// follows would refuse a valid PSBT as one that does not spend from this wallet.
+    #[test]
+    fn a_psbt_read_by_a_freshly_loaded_wallet_can_start_signing() {
+        let signer = TestSigner::new(NETWORK);
+        let mut w = TestWallet::with_key(signer.master_appkey);
+        let coin = w.fund(3, 500_000);
+        let psbt = w.psbt_spending(coin, 3, 500_000);
+        w.reload();
+        let tracked = |w: &TestWallet| {
+            w.super_wallet
+                .inner
+                .lock()
+                .unwrap()
+                .tracks_key(signer.master_appkey)
+        };
+        assert!(!tracked(&w), "nothing has read the key since the reload");
+
+        let unsigned_tx = w
+            .super_wallet
+            .psbt_to_unsigned_tx(&psbt, signer.master_appkey, &mut TestWallet::no_signers())
+            .unwrap();
+        let started = signer.coordinator.start_signing_tx(
+            signer.access_structure_ref,
+            &unsigned_tx,
+            &w.super_wallet,
+            vec![signer.device_id],
+        );
+        assert!(started.is_ok(), "got: {:?}", started.err());
+    }
+
+    /// A replacement committed before the original's change was frozen must still be refused when
+    /// signing starts, naming the frozen coin and staging no session.
+    #[test]
+    fn signing_does_not_start_on_a_fee_bump_whose_original_pays_a_frozen_coin() {
+        let coordinator = coordinator();
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let original = w.broadcast_spend(coin, 0, 399_500, 100_000);
+        let change = OutPoint::new(original, 0);
+        let replacement = {
+            let mut wallet = w.super_wallet.inner.lock().unwrap();
+            let plan = wallet
+                .plan_increase_fee(w.master_appkey, original, 10.0, None)
+                .unwrap();
+            let template = wallet.commit_fee_bump(&plan, []).unwrap();
+            UnsignedTx::new(template, w.master_appkey).unwrap()
+        };
+        let check = |w: &TestWallet| {
+            refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &replacement).map(drop)
+        };
+        check(&w).expect("nothing is frozen yet");
+
+        w.set_frozen(change, true);
+        let err = check(&w).expect_err("the original's change is frozen now");
+        assert!(
+            err.to_string().starts_with(
+                "This transaction would replace a transaction that pays the frozen coin of \
+                 399,500 sats at "
+            ),
+            "got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .ends_with("To sign this transaction, unfreeze the coin on the Coins page."),
+            "got: {err}"
+        );
+
+        let start_err = coordinator
+            .start_signing_tx(
+                made_up_access_structure(&w),
+                &replacement,
+                &w.super_wallet,
+                vec![],
+            )
+            .err()
+            .expect("starting a replacement that ends a freeze must fail");
+        assert_eq!(start_err.to_string(), err.to_string());
+        assert_eq!(coordinator.0.inner().active_signing_sessions().count(), 0);
+
+        w.set_frozen(change, false);
+        check(&w).expect("the replacement passes once the coin is unfrozen");
+    }
+
+    /// An RBF PSBT imported from another wallet before a freeze must also be refused when signing
+    /// starts, and a frozen coin paid by a pending descendant of the replaced transaction counts
+    /// as well.
+    #[test]
+    fn signing_does_not_start_on_an_rbf_psbt_replacing_a_frozen_coin_or_descendant() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let original = w.broadcast_spend(coin, 0, 399_500, 100_000);
+        let orig_change = OutPoint::new(original, 0);
+        let child = w.broadcast_spend(orig_change, 1, 299_000, 100_000);
+        let child_change = OutPoint::new(child, 0);
+        let replacement = unsigned_tx_spending(&w, coin);
+        let check = |w: &TestWallet| {
+            refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &replacement).map(drop)
+        };
+        check(&w).expect("nothing is frozen yet");
+
+        w.set_frozen(child_change, true);
+        let err = check(&w).expect_err("replacing the original drops the child and its freeze");
+        assert!(
+            err.to_string().starts_with(
+                "This transaction would replace a transaction that pays the frozen coin of \
+                 299,000 sats at "
+            ),
+            "got: {err}"
+        );
+
+        w.set_frozen(child_change, false);
+        check(&w).expect("the replacement passes once the descendant's coin is unfrozen");
+    }
+
+    /// Re-signing the exact transaction that already pays a frozen coin keeps the same txid and
+    /// does not replace that coin.
+    #[test]
+    fn signing_allows_the_same_transaction_when_its_output_is_frozen() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned_tx = unsigned_tx_spending(&w, coin);
+        let tx = unsigned_tx.template_tx.to_rust_bitcoin_tx();
+        let output = OutPoint::new(tx.compute_txid(), 0);
+        w.super_wallet.inner.lock().unwrap().broadcast_success(tx);
+        w.set_frozen(output, true);
+
+        refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &unsigned_tx)
+            .expect("the same transaction does not replace itself");
+    }
 }

@@ -19,11 +19,13 @@ import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/lib.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
+import 'package:frostsnap/src/rust/api/fee_bump.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
 import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet.dart';
+import 'package:frostsnap/wallet_fee_bump.dart';
 import 'package:glowy_borders/glowy_borders.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -57,16 +59,21 @@ sealed class TxNeedsSignatures extends TxSigningParams {
 
 /// Signing a transaction the caller has just built.
 class StartSigning extends TxNeedsSignatures {
+  /// The wallet whose coins it spends, asked at the start whether any has been frozen since.
+  final SuperWallet superWallet;
+
   const StartSigning({
     required super.accessStructureRef,
     required super.devices,
     required super.unsignedTx,
+    required this.superWallet,
   });
 
   @override
   Future<SigningSessionHandle> startSigning() => coord.startSigningTx(
     accessStructureRef: accessStructureRef,
     unsignedTx: unsignedTx,
+    superWallet: superWallet,
     devices: devices,
   );
 }
@@ -390,7 +397,34 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
 
   onTxStateData(TxState data) {
     final tx = data.txs.firstWhereOrNull((tx) => tx.txid == txDetails.tx.txid);
-    if (tx != null && mounted) setState(() => txDetails.update(tx));
+    if (!mounted) return;
+    if (tx != null) setState(() => txDetails.update(tx));
+    _refreshBumpOptions();
+  }
+
+  /// Which fee bumps the wallet allows on this transaction. Asked again on every wallet update,
+  /// since a sync can confirm or replace the transaction.
+  FeeBumpOptions? bumpOptions;
+
+  /// Answers can arrive out of order, and only the latest question's answer counts.
+  int bumpOptionsAsked = 0;
+
+  Future<void> _refreshBumpOptions() async {
+    final walletCtx = WalletContext.of(context)!;
+    final asked = ++bumpOptionsAsked;
+    final options = await walletCtx.superWallet.feeBumpOptions(
+      masterAppkey: walletCtx.masterAppkey,
+      txid: txDetails.tx.txid,
+    );
+    if (mounted && asked == bumpOptionsAsked) {
+      setState(() => bumpOptions = options);
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _refreshBumpOptions();
   }
 
   bool isFirstRun = true;
@@ -966,6 +1000,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
 
   Widget buildActionsRow(BuildContext context) {
     final psbt = this.psbt;
+    final bumpOptions = this.bumpOptions;
     return Padding(
       padding: const EdgeInsets.all(16.0),
       child: Align(
@@ -980,6 +1015,12 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
                 avatar: Icon(Icons.description),
                 label: Text('Show PSBT'),
                 onPressed: () => showExportPsbtDialog(context, psbt),
+              ),
+            if (bumpOptions != null)
+              ...feeBumpChips(
+                context,
+                txid: txDetails.tx.txid,
+                options: bumpOptions,
               ),
             if (!txDetails.isConfirmed && signingDone)
               ActionChip(
@@ -1070,57 +1111,70 @@ Widget buildDetailsColumn(
         }),
       if (txDetails.isSend)
         CopyListTile(
-          data: '$fee',
+          // Null when the fee is unknown, which disables the row rather than copying "null".
+          data: fee?.toString(),
           dense: dense,
           contentPadding: contentPadding,
-          leading: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('Fee '),
-              // Omitted rather than shown empty: a transaction with an input we cannot
-              // witness has no knowable signed size, and interpolating the null printed
-              // "null sat/vB".
-              if (feerate != null)
-                Card.filled(
-                  color: theme.colorScheme.surfaceContainerHigh,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6.0,
-                      vertical: 2.0,
-                    ),
-                    child: Text(
-                      '${feerate.toStringAsFixed(1)} sat/vB',
-                      style: theme.textTheme.labelSmall,
-                    ),
-                  ),
-                ),
-            ],
-          ),
+          leading: Text('Fee'),
           title: fee == null ? Text('Unknown') : SatoshiText(value: fee),
         ),
-      if (showConfirmations)
-        CopyListTile(
-          data: '${txDetails.confirmations}',
-          dense: dense,
-          contentPadding: contentPadding,
-          leading: Text('Confirmations'),
-          title: Text(
-            txDetails.isConfirmed
-                ? '${txDetails.confirmations} Block(s)'
-                : 'None',
-            textAlign: TextAlign.end,
+      // Who was paid, how much and what it cost come first. The rest is for checking the
+      // transaction elsewhere, so it stays one tap away instead of up front.
+      ExpansionTile(
+        // Keeps the tile open when the page's list drops it while scrolled out of view.
+        key: PageStorageKey('tx-details-${txDetails.tx.txid}'),
+        // Styled as the label of a row, like "Fee" above it, not as a value.
+        title: Text(
+          'Details',
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
           ),
         ),
-      CopyListTile(
-        data: txDetails.tx.txid,
+        iconColor: theme.colorScheme.onSurfaceVariant,
+        collapsedIconColor: theme.colorScheme.onSurfaceVariant,
         dense: dense,
-        contentPadding: contentPadding,
-        leading: Text('Txid'),
-        title: Text(
-          txDetails.tx.txid,
-          style: monospaceTextStyle,
-          textAlign: TextAlign.end,
-        ),
+        tilePadding: contentPadding,
+        shape: const Border(),
+        collapsedShape: const Border(),
+        children: [
+          // Omitted rather than shown empty: a transaction with an input we cannot witness
+          // has no knowable signed size, and interpolating the null printed "null sat/vB".
+          if (txDetails.isSend && feerate != null)
+            CopyListTile(
+              data: feerate.toStringAsFixed(1),
+              dense: dense,
+              contentPadding: contentPadding,
+              leading: Text('Fee rate'),
+              title: Text(
+                '${feerate.toStringAsFixed(1)} sat/vB',
+                textAlign: TextAlign.end,
+              ),
+            ),
+          if (showConfirmations)
+            CopyListTile(
+              data: '${txDetails.confirmations}',
+              dense: dense,
+              contentPadding: contentPadding,
+              leading: Text('Confirmations'),
+              title: Text(
+                txDetails.isConfirmed
+                    ? '${txDetails.confirmations} Block(s)'
+                    : 'None',
+                textAlign: TextAlign.end,
+              ),
+            ),
+          CopyListTile(
+            data: txDetails.tx.txid,
+            dense: dense,
+            contentPadding: contentPadding,
+            leading: Text('Txid'),
+            title: Text(
+              txDetails.tx.txid,
+              style: monospaceTextStyle,
+              textAlign: TextAlign.end,
+            ),
+          ),
+        ],
       ),
     ],
   );
@@ -1181,6 +1235,11 @@ void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
     },
     child: Text('Save PSBT'),
   );
+  final copyButton = CopyTapTarget(
+    data: psbtToBase64(psbt: psbt),
+    builder: (context, onCopy, _) =>
+        TextButton(onPressed: onCopy, child: Text('Copy PSBT')),
+  );
   final doneButton = FilledButton(
     onPressed: () => Navigator.pop(context),
     child: Text('Done'),
@@ -1202,6 +1261,7 @@ void showExportPsbtDialog(BuildContext context, Psbt psbt) async {
               spacing: 16,
               children: [
                 AspectRatio(aspectRatio: 1, child: animatedQr),
+                copyButton,
                 saveButton,
                 doneButton,
               ],

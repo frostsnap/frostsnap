@@ -1,5 +1,6 @@
 use anyhow::Result;
 use base64::prelude::*;
+use bitcoin::hex::FromHex;
 pub use bitcoin::Transaction as RTransaction;
 pub use bitcoin::{
     psbt::Error as PsbtError, Address, Network as BitcoinNetwork, OutPoint, Psbt, ScriptBuf, TxOut,
@@ -397,6 +398,14 @@ pub struct _OutPoint {
     pub vout: u32,
 }
 
+#[frb(external)]
+impl OutPoint {
+    /// `txid:vout` — what the app keys a coin by, since the bridge gives each decoded outpoint its
+    /// own identity and `==` cannot tell two of the same coin apart.
+    #[frb(sync)]
+    pub fn to_string(&self) -> String {}
+}
+
 #[frb(mirror(ConfirmationTime, unignore))]
 pub struct _ConfirmationTime {
     pub height: u32,
@@ -546,8 +555,8 @@ impl Psbt {
     pub fn serialize(&self) -> Vec<u8> {}
 }
 
-/// Parses a file the user picked in the file picker: a binary PSBT, or the Base64 text
-/// form that Bitcoin Core and other wallets export.
+/// Parses a PSBT the user picked in the file picker or pasted: a binary PSBT, the Base64
+/// text form that Bitcoin Core and other wallets export, or the hex form some tools print.
 ///
 /// The encoding is decided by its first bytes, not by trial-decoding the whole input: a
 /// file that is not a PSBT at all is rejected on a magic-byte compare, whatever its size.
@@ -564,18 +573,44 @@ pub fn parse_imported_psbt(bytes: &[u8]) -> std::result::Result<Psbt, PsbtError>
         .strip_prefix(b"\xEF\xBB\xBF")
         .unwrap_or(bytes)
         .trim_ascii_start();
-    if text.starts_with(b"cHNidP") {
-        let compact: Vec<u8> = text
-            .iter()
+    let compact = || -> Vec<u8> {
+        text.iter()
             .copied()
             .filter(|b| !b.is_ascii_whitespace())
-            .collect();
-        if let Ok(decoded) = BASE64_STANDARD.decode(&compact) {
+            .collect()
+    };
+    // The magic bytes `psbt\xff` as Base64 begin `cHNidP`, and spelled in hex they're
+    // `70736274ff`, in either case since tools differ. A narrow wrap can split either, so the
+    // prefix is read past whitespace.
+    const BASE64_MAGIC: &[u8] = b"cHNidP";
+    const HEX_MAGIC: &[u8] = b"70736274ff";
+    let prefix: Vec<u8> = text
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .take(HEX_MAGIC.len())
+        .collect();
+    if prefix.starts_with(BASE64_MAGIC) {
+        if let Ok(decoded) = BASE64_STANDARD.decode(compact()) {
+            return Psbt::deserialize(&decoded);
+        }
+    }
+    if prefix.eq_ignore_ascii_case(HEX_MAGIC) {
+        let decoded = String::from_utf8(compact())
+            .ok()
+            .and_then(|hex| Vec::<u8>::from_hex(&hex).ok());
+        if let Some(decoded) = decoded {
             return Psbt::deserialize(&decoded);
         }
     }
 
     Psbt::deserialize(bytes)
+}
+
+/// The Base64 text form of `psbt`, which BIP174 names for text and other wallets paste.
+#[frb(sync)]
+pub fn psbt_to_base64(psbt: &Psbt) -> String {
+    BASE64_STANDARD.encode(psbt.serialize())
 }
 
 #[frb(external)]
@@ -778,11 +813,27 @@ mod test {
             }],
         });
         selection.select(device).unwrap();
+        // A PSBT is read through the key's wallet, which refuses one spending a frozen coin. None
+        // is here.
+        let w = crate::test_wallet::TestWallet::with_key(key());
+        let mut wallet = w.super_wallet.inner.lock().unwrap();
 
-        UnsignedTx::from_psbt(&psbt_with_owned_inputs(2), key(), &mut selection).unwrap();
+        UnsignedTx::from_psbt(
+            &psbt_with_owned_inputs(2),
+            key(),
+            &mut wallet,
+            &mut selection,
+        )
+        .unwrap();
         assert_eq!(selection.selected(), vec![device]);
 
-        UnsignedTx::from_psbt(&psbt_with_owned_inputs(3), key(), &mut selection).unwrap();
+        UnsignedTx::from_psbt(
+            &psbt_with_owned_inputs(3),
+            key(),
+            &mut wallet,
+            &mut selection,
+        )
+        .unwrap();
         assert!(selection.selected().is_empty());
         assert_eq!(
             selection.rows()[0].refusal,
@@ -1105,7 +1156,8 @@ mod test {
     #[test]
     fn parse_imported_psbt_accepts_line_wrapped_base64() {
         let encoded = BASE64_STANDARD.encode(CORE_SELFSEND_PSBT);
-        for column in [64, 76] {
+        // Four columns splits the magic bytes themselves.
+        for column in [4, 64, 76] {
             let wrapped = wrap_at(column, &encoded);
             assert!(
                 parse_imported_psbt(wrapped.as_bytes()).is_ok(),
@@ -1130,6 +1182,56 @@ mod test {
     fn parse_imported_psbt_rejects_a_file_that_is_not_a_psbt() {
         assert!(parse_imported_psbt(b"not a PSBT").is_err());
         assert!(parse_imported_psbt(&[0xFFu8; 1024]).is_err());
+    }
+
+    fn core_selfsend_hex() -> String {
+        CORE_SELFSEND_PSBT
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn txid_of(parsed: std::result::Result<Psbt, PsbtError>) -> Txid {
+        parsed.expect("parses").unsigned_tx.compute_txid()
+    }
+
+    /// Some tools print a PSBT as hex, and a paste carries whatever case and line breaks the
+    /// tool used.
+    #[test]
+    fn parse_imported_psbt_accepts_hex_in_either_case_and_wrapped() {
+        let expected = txid_of(parse_imported_psbt(CORE_SELFSEND_PSBT));
+        let hex = core_selfsend_hex();
+        let pasted = [
+            hex.clone(),
+            hex.to_uppercase(),
+            format!("  {}\r\n", wrap_at(64, &hex).replace('\n', "\r\n")),
+            // Four bytes to a line splits the magic bytes themselves.
+            wrap_at(8, &hex),
+            format!("\u{FEFF}{hex}"),
+        ];
+        for text in pasted {
+            assert_eq!(txid_of(parse_imported_psbt(text.as_bytes())), expected);
+        }
+    }
+
+    /// The hex prefix only chooses the decoder. One digit that isn't hex fails a PSBT that parses
+    /// with the digit fixed.
+    #[test]
+    fn parse_imported_psbt_rejects_hex_with_a_bad_digit() {
+        let good = core_selfsend_hex();
+        let mut bad = good.clone();
+        bad.replace_range(20..21, "g");
+        assert!(parse_imported_psbt(good.as_bytes()).is_ok());
+        assert!(parse_imported_psbt(bad.as_bytes()).is_err());
+    }
+
+    /// What Copy puts on the clipboard reads back as the same PSBT, in the form Core writes.
+    #[test]
+    fn psbt_to_base64_round_trips_through_the_parser() {
+        let psbt = parse_imported_psbt(CORE_SELFSEND_PSBT).unwrap();
+        let text = psbt_to_base64(&psbt);
+        assert_eq!(text, BASE64_STANDARD.encode(CORE_SELFSEND_PSBT));
+        assert_eq!(parse_imported_psbt(text.as_bytes()).unwrap(), psbt);
     }
 
     // The BIP173 test vector: the address of private key 1, so nobody's funds.

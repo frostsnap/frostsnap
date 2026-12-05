@@ -11,6 +11,7 @@ use bitcoin::Transaction as RTransaction;
 use bitcoin::Txid;
 pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::send::CoinChoice;
 pub use frostsnap_coordinator::bitcoin::wallet::AddressInfo;
 pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
@@ -197,27 +198,6 @@ impl SuperWallet {
             .collect())
     }
 
-    #[frb(sync)]
-    pub fn calculate_available(
-        &self,
-        master_appkey: MasterAppkey,
-        target_addresses: Vec<RustAutoOpaque<Address>>,
-        feerate: f32,
-        max_inputs: Option<u32>,
-    ) -> u64 {
-        let mut wallet = self.inner.lock().unwrap();
-        wallet
-            .calculate_avaliable_value(
-                master_appkey,
-                target_addresses
-                    .into_iter()
-                    .map(|a| a.blocking_read().clone()),
-                feerate,
-                max_inputs.map(|n| n as usize),
-            )
-            .max(0) as u64
-    }
-
     /// Start building transaction.
     ///
     /// Returns `None` if wallet under `master_appkey` is incomplete.
@@ -240,6 +220,7 @@ impl SuperWallet {
                 confirmation_target: super::transaction::ConfirmationTarget::default(),
                 recipients: Vec::new(),
                 access_id: None,
+                coins: CoinChoice::Automatic,
             })),
         };
         Some(state)
@@ -281,8 +262,8 @@ impl SuperWallet {
     }
 
     /// How many spendable coins a standard restore could miss and would be worth rescuing at
-    /// `feerate`, and their total sats — the wallet's next outgoing transaction consolidates them
-    /// automatically.
+    /// `feerate`, and their total sats — the next outgoing transaction whose coins the wallet
+    /// chooses consolidates them automatically. Frozen coins are not counted.
     ///
     /// `feerate` is the bar for mentioning a coin at all, not a price: nothing is spent here, and
     /// the caller decides what counts as worth rescuing. What a rescue actually moves is decided
@@ -299,6 +280,8 @@ impl SuperWallet {
             .gap_stranded_value(master_appkey, feerate)
     }
 
+    /// Read an imported PSBT for signing. Refused when the PSBT spends a frozen coin or replaces a
+    /// wallet transaction paying a frozen coin (see [`CoordSuperWallet::template_from_psbt`]).
     /// Also requires each of `signers` to have a nonce for every input the wallet signs.
     pub fn psbt_to_unsigned_tx(
         &self,
@@ -306,7 +289,12 @@ impl SuperWallet {
         master_appkey: MasterAppkey,
         signers: &mut SignerSelection,
     ) -> Result<UnsignedTx, PsbtValidationError> {
-        UnsignedTx::from_psbt(psbt, master_appkey, signers)
+        UnsignedTx::from_psbt(
+            psbt,
+            master_appkey,
+            &mut self.inner.lock().unwrap(),
+            signers,
+        )
     }
 }
 
@@ -336,5 +324,76 @@ impl super::coordinator::Coordinator {
         self.0
             .verify_address(key_id, address_index, SinkWrap(sink))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::test_wallet::TestWallet;
+
+    /// The app imports every PSBT through this, so it is where a PSBT spending a frozen coin has
+    /// to be refused, and taken again once the coin is unfrozen.
+    #[test]
+    fn an_imported_psbt_spending_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let psbt = w.psbt_spending(coin, 3, 500_000);
+        let import = |w: &TestWallet| {
+            w.super_wallet.psbt_to_unsigned_tx(
+                &psbt,
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+        };
+        assert!(import(&w).is_ok(), "nothing is frozen yet");
+
+        w.set_frozen(coin, true);
+        let err = import(&w).expect_err("the coin it spends is frozen");
+        assert!(
+            err.to_string()
+                .starts_with("This PSBT spends the frozen coin of 500,000 sats at "),
+            "got: {err}"
+        );
+
+        w.set_frozen(coin, false);
+        assert!(
+            import(&w).is_ok(),
+            "and it is taken once the coin is unfrozen"
+        );
+    }
+
+    /// An RBF PSBT built outside this app can conflict with a pending transaction whose change
+    /// the user froze. Importing it must refuse the replacement and name that frozen coin.
+    #[test]
+    fn an_imported_rbf_psbt_replacing_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let original = w.broadcast_spend(coin, 0, 399_500, 100_000);
+        let change = bitcoin::OutPoint::new(original, 0);
+        let psbt = w.psbt_spending(coin, 3, 500_000);
+        let import = |w: &TestWallet| {
+            w.super_wallet.psbt_to_unsigned_tx(
+                &psbt,
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+        };
+        assert!(import(&w).is_ok(), "nothing is frozen yet");
+
+        w.set_frozen(change, true);
+        let err = import(&w).expect_err("the original pays a frozen coin");
+        assert!(
+            err.to_string().starts_with(
+                "This PSBT would replace a transaction that pays the frozen coin of 399,500 sats \
+                 at "
+            ),
+            "got: {err}"
+        );
+
+        w.set_frozen(change, false);
+        assert!(
+            import(&w).is_ok(),
+            "the PSBT is accepted once the coin is unfrozen"
+        );
     }
 }

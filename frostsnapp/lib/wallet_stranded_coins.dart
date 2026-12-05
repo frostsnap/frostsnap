@@ -24,9 +24,9 @@ const nudgeFeerate = 10.0;
 /// Nudges the user to consolidate coins sitting past the recovery gap.
 ///
 /// A standard restore crawls addresses and stalls at the first unused stretch wider than its
-/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction
-/// consolidates those coins automatically (`plan_send` force-selects them); this banner exists
-/// so the user knows one is worth making.
+/// gap limit, so a coin past such a stretch would be missed. Any outgoing transaction whose coins
+/// the wallet chooses consolidates those coins automatically (`plan_send` force-selects them);
+/// this banner exists so the user knows one is worth making.
 class StrandedCoinsBanner extends StatefulWidget {
   const StrandedCoinsBanner({super.key});
 
@@ -103,7 +103,7 @@ class _StrandedCoinsBannerState extends State<StrandedCoinsBanner> {
                     children: [
                       Expanded(
                         child: Text(
-                          'Consolidate now, or let your next payment do it automatically',
+                          'Consolidate now, or your next payment consolidates automatically unless you choose its coins',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: theme.colorScheme.onSurfaceVariant,
                           ),
@@ -155,7 +155,11 @@ class ConsolidatePage extends StatefulWidget {
     this.description,
   });
 
-  static Future<void> showWholeWallet(BuildContext context) {
+  /// [anyFrozen] is whether the wallet holds frozen coins, which the merge leaves where they are.
+  static Future<void> showWholeWallet(
+    BuildContext context, {
+    bool anyFrozen = false,
+  }) {
     final walletCtx = WalletContext.of(context)!;
     return showBottomSheetOrDialog(
       context,
@@ -165,7 +169,8 @@ class ConsolidatePage extends StatefulWidget {
           scrollController: scrollController,
           description:
               'Merges this wallet\'s coins into one. This links them together '
-              'on-chain; what is merged returns to this wallet, minus the fee.',
+              'on-chain; what is merged returns to this wallet, minus the fee.'
+              '${anyFrozen ? ' Frozen coins stay out of the merge.' : ''}',
           planner: (feerate, maxInputs) =>
               walletCtx.superWallet.planConsolidateWallet(
                 masterAppkey: walletCtx.masterAppkey,
@@ -322,6 +327,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
             accessStructureRef: access.accessStructureRef(),
             unsignedTx: unsignedTx,
             devices: selection.selected(),
+            superWallet: walletCtx.superWallet,
           ),
         ),
       ),
@@ -485,47 +491,43 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
           ),
         if (plan == null && noSignableInputs)
           ListTile(
-            leading: summaryRowLabel(context, 'No coins can be merged'),
+            title: summaryRowLabel(context, 'No coins can be merged'),
             trailing: nonceLimitWarning,
           ),
         if (plan != null) ...[
           ListTile(
             onTap: () => _plan(repick: true),
-            leading: summaryRowLabel(
-              context,
-              capped
-                  ? 'Merging $coins of $totalCoins coins'
-                  : 'Consolidating $coins coin${coins == 1 ? '' : 's'}',
+            title: labelAndAmount(
+              label: summaryRowLabel(
+                context,
+                capped
+                    ? 'Merging $coins of $totalCoins coins'
+                    : 'Consolidating $coins coin${coins == 1 ? '' : 's'}',
+              ),
+              amount: SatoshiText(value: plan.inputTotal()),
             ),
-            title: SatoshiText(value: plan.inputTotal()),
             trailing: capped ? nonceLimitWarning : null,
           ),
           ListTile(
             onTap: () => _plan(repick: true),
-            leading: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              spacing: 4.0,
-              children: [
-                summaryRowLabel(context, 'Fee'),
-                Flexible(
-                  child: summaryRowChip(
-                    context,
-                    '${feerate?.toStringAsFixed(1) ?? '~'} sat/vB',
-                  ),
-                ),
-              ],
-            ),
-            title: SatoshiText(
-              value: plan.fee(),
-              style: TextStyle(color: theme.colorScheme.secondary),
+            title: labelAndAmount(
+              label: summaryRowLabelWithChip(
+                context,
+                'Fee',
+                chip: '${feerate?.toStringAsFixed(1) ?? '~'} sat/vB',
+              ),
+              amount: SatoshiText(
+                value: plan.fee(),
+                style: TextStyle(color: theme.colorScheme.secondary),
+              ),
             ),
           ),
           ListTile(
             onTap: () => _plan(repick: true),
-            leading: summaryRowLabel(context, 'Returning to this wallet'),
-            title: SatoshiText(value: plan.changeValue()),
+            title: labelAndAmount(
+              label: summaryRowLabel(context, 'Returning to this wallet'),
+              amount: SatoshiText(value: plan.changeValue()),
+            ),
           ),
           SizedBox(height: 24.0),
         ],
