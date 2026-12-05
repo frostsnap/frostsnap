@@ -399,15 +399,15 @@ impl Coordinator {
         )
     }
 
-    /// Borrows rather than takes: frb disposes the Dart handle for a value it moves, and the
-    /// caller still needs this one — the same transaction answers for the review screen and
-    /// receives the signatures when they arrive.
+    /// Borrows rather than takes, because frb disposes the Dart handle for a moved value and the
+    /// caller still needs this transaction for the review screen and for attaching signatures.
     ///
-    /// Refuses to start when the transaction spends a coin of `super_wallet` frozen since the
-    /// transaction was built (see [`refuse_frozen_inputs`]): once the devices have it, nothing
-    /// else stands between the freeze and a signature. A session already started is not stopped
-    /// by a later freeze. Also refuses a `super_wallet` that does not track the transaction's key,
-    /// since its frozen coins say nothing about this transaction's.
+    /// Refuses to start when the transaction spends a frozen coin of `super_wallet` or conflicts
+    /// with a canonical wallet transaction whose outputs include a frozen coin (see
+    /// [`refuse_frozen_inputs`]). Once the devices have the transaction, nothing else stands
+    /// between the freeze and a signature. A session already started is not stopped by a later
+    /// freeze. Also refuses a `super_wallet` that does not track the transaction's key, because
+    /// its frozen coins say nothing about this key's transactions.
     pub fn start_signing_tx(
         &self,
         access_structure_ref: AccessStructureRef,
@@ -697,19 +697,21 @@ pub struct EffectOfTx {
     pub foreign_outputs: Vec<TxOutInfo>,
 }
 
-/// Proof that a transaction spends no frozen coin, holding the wallet lock that keeps it true.
+/// Proof that a transaction spends no frozen coin and replaces no wallet transaction paying a
+/// frozen coin, holding the wallet lock that keeps the check valid.
 ///
-/// Only [`refuse_frozen_inputs`] makes one, from the guard it checked under, and the start behind
-/// [`Coordinator::start_signing_tx`] accepts nothing else, so a signing start cannot let go of
-/// the wallet between the check and the session.
+/// Only [`refuse_frozen_inputs`] creates this proof from the guard it checked under, and the start
+/// behind [`Coordinator::start_signing_tx`] accepts nothing else, so a signing start cannot
+/// release the wallet lock between the check and staging the session.
 pub(crate) struct UnfrozenInputs<'w>(#[allow(dead_code)] MutexGuard<'w, CoordSuperWallet>);
 
-/// The check a signing start runs: refuse a transaction that spends a coin of `wallet` that is
-/// frozen now, naming the coin the way the coin list does. Takes the wallet's guard and, when
-/// nothing is frozen, hands it back inside the proof, so the lock outlives the check.
+/// Runs the signing-start freeze check under the wallet lock, refusing any transaction that spends
+/// a frozen coin of `wallet` or conflicts with a canonical wallet transaction paying a frozen
+/// coin. The error names the coin the way the coin list shows the coin, and when nothing is frozen
+/// the guard is returned inside the proof so the lock outlives the check.
 ///
 /// First it refuses a `wallet` that does not track the transaction's key. Frozen coins are kept
-/// per wallet, so another wallet's would answer for coins it has never seen.
+/// per wallet, so another wallet's set says nothing about this key's coins.
 pub(crate) fn refuse_frozen_inputs<'w>(
     wallet: MutexGuard<'w, CoordSuperWallet>,
     unsigned_tx: &UnsignedTx,
@@ -717,20 +719,29 @@ pub(crate) fn refuse_frozen_inputs<'w>(
     if !wallet.tracks_key(unsigned_tx.master_appkey) {
         return Err(anyhow!("This transaction does not spend from this wallet."));
     }
-    match wallet.frozen_input(&unsigned_tx.template_tx) {
-        Some(frozen) => {
-            event!(
-                Level::DEBUG,
-                outpoint = frozen.outpoint.to_string(),
-                "refusing to sign a transaction that spends a frozen coin"
-            );
-            Err(anyhow!(
-                "This transaction spends the frozen coin of {frozen}. To sign this \
-                 transaction, unfreeze the coin on the Coins page."
-            ))
-        }
-        None => Ok(UnfrozenInputs(wallet)),
+    if let Some(frozen) = wallet.frozen_input(&unsigned_tx.template_tx) {
+        event!(
+            Level::DEBUG,
+            outpoint = frozen.outpoint.to_string(),
+            "refusing to sign a transaction that spends a frozen coin"
+        );
+        return Err(anyhow!(
+            "This transaction spends the frozen coin of {frozen}. To sign this \
+             transaction, unfreeze the coin on the Coins page."
+        ));
     }
+    if let Some(frozen) = wallet.frozen_replaced_coin(&unsigned_tx.template_tx) {
+        event!(
+            Level::DEBUG,
+            outpoint = frozen.outpoint.to_string(),
+            "refusing to sign a replacement that would end a coin's freeze"
+        );
+        return Err(anyhow!(
+            "This transaction would replace a transaction that pays the frozen coin of {frozen}, \
+             ending the freeze. To sign this transaction, unfreeze the coin on the Coins page."
+        ));
+    }
+    Ok(UnfrozenInputs(wallet))
 }
 
 #[cfg(test)]
@@ -1023,5 +1034,105 @@ mod test {
             vec![signer.device_id],
         );
         assert!(started.is_ok(), "got: {:?}", started.err());
+    }
+
+    /// A replacement committed before the original's change was frozen must still be refused when
+    /// signing starts, naming the frozen coin and staging no session.
+    #[test]
+    fn signing_does_not_start_on_a_fee_bump_whose_original_pays_a_frozen_coin() {
+        let coordinator = coordinator();
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let original = w.broadcast_spend(coin, 0, 399_500, 100_000);
+        let change = OutPoint::new(original, 0);
+        let replacement = {
+            let mut wallet = w.super_wallet.inner.lock().unwrap();
+            let plan = wallet
+                .plan_increase_fee(w.master_appkey, original, 10.0, None)
+                .unwrap();
+            let template = wallet.commit_fee_bump(&plan, []).unwrap();
+            UnsignedTx::new(template, w.master_appkey).unwrap()
+        };
+        let check = |w: &TestWallet| {
+            refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &replacement).map(drop)
+        };
+        check(&w).expect("nothing is frozen yet");
+
+        w.set_frozen(change, true);
+        let err = check(&w).expect_err("the original's change is frozen now");
+        assert!(
+            err.to_string().starts_with(
+                "This transaction would replace a transaction that pays the frozen coin of \
+                 399,500 sats at "
+            ),
+            "got: {err}"
+        );
+        assert!(
+            err.to_string()
+                .ends_with("To sign this transaction, unfreeze the coin on the Coins page."),
+            "got: {err}"
+        );
+
+        let start_err = coordinator
+            .start_signing_tx(
+                made_up_access_structure(&w),
+                &replacement,
+                &w.super_wallet,
+                vec![],
+            )
+            .err()
+            .expect("starting a replacement that ends a freeze must fail");
+        assert_eq!(start_err.to_string(), err.to_string());
+        assert_eq!(coordinator.0.inner().active_signing_sessions().count(), 0);
+
+        w.set_frozen(change, false);
+        check(&w).expect("the replacement passes once the coin is unfrozen");
+    }
+
+    /// An RBF PSBT imported from another wallet before a freeze must also be refused when signing
+    /// starts, and a frozen coin paid by a pending descendant of the replaced transaction counts
+    /// as well.
+    #[test]
+    fn signing_does_not_start_on_an_rbf_psbt_replacing_a_frozen_coin_or_descendant() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let original = w.broadcast_spend(coin, 0, 399_500, 100_000);
+        let orig_change = OutPoint::new(original, 0);
+        let child = w.broadcast_spend(orig_change, 1, 299_000, 100_000);
+        let child_change = OutPoint::new(child, 0);
+        let replacement = unsigned_tx_spending(&w, coin);
+        let check = |w: &TestWallet| {
+            refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &replacement).map(drop)
+        };
+        check(&w).expect("nothing is frozen yet");
+
+        w.set_frozen(child_change, true);
+        let err = check(&w).expect_err("replacing the original drops the child and its freeze");
+        assert!(
+            err.to_string().starts_with(
+                "This transaction would replace a transaction that pays the frozen coin of \
+                 299,000 sats at "
+            ),
+            "got: {err}"
+        );
+
+        w.set_frozen(child_change, false);
+        check(&w).expect("the replacement passes once the descendant's coin is unfrozen");
+    }
+
+    /// Re-signing the exact transaction that already pays a frozen coin keeps the same txid and
+    /// does not replace that coin.
+    #[test]
+    fn signing_allows_the_same_transaction_when_its_output_is_frozen() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let unsigned_tx = unsigned_tx_spending(&w, coin);
+        let tx = unsigned_tx.template_tx.to_rust_bitcoin_tx();
+        let output = OutPoint::new(tx.compute_txid(), 0);
+        w.super_wallet.inner.lock().unwrap().broadcast_success(tx);
+        w.set_frozen(output, true);
+
+        refuse_frozen_inputs(w.super_wallet.inner.lock().unwrap(), &unsigned_tx)
+            .expect("the same transaction does not replace itself");
     }
 }

@@ -280,9 +280,9 @@ impl SuperWallet {
             .gap_stranded_value(master_appkey, feerate)
     }
 
-    /// Read an imported PSBT for signing. Refused when it spends a frozen coin — see
-    /// [`CoordSuperWallet::template_from_psbt`]. Also requires each of `signers` to have a nonce
-    /// for every input the wallet signs.
+    /// Read an imported PSBT for signing. Refused when the PSBT spends a frozen coin or replaces a
+    /// wallet transaction paying a frozen coin (see [`CoordSuperWallet::template_from_psbt`]).
+    /// Also requires each of `signers` to have a nonce for every input the wallet signs.
     pub fn psbt_to_unsigned_tx(
         &self,
         psbt: &Psbt,
@@ -359,6 +359,41 @@ mod test {
         assert!(
             import(&w).is_ok(),
             "and it is taken once the coin is unfrozen"
+        );
+    }
+
+    /// An RBF PSBT built outside this app can conflict with a pending transaction whose change
+    /// the user froze. Importing it must refuse the replacement and name that frozen coin.
+    #[test]
+    fn an_imported_rbf_psbt_replacing_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let original = w.broadcast_spend(coin, 0, 399_500, 100_000);
+        let change = bitcoin::OutPoint::new(original, 0);
+        let psbt = w.psbt_spending(coin, 3, 500_000);
+        let import = |w: &TestWallet| {
+            w.super_wallet.psbt_to_unsigned_tx(
+                &psbt,
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+        };
+        assert!(import(&w).is_ok(), "nothing is frozen yet");
+
+        w.set_frozen(change, true);
+        let err = import(&w).expect_err("the original pays a frozen coin");
+        assert!(
+            err.to_string().starts_with(
+                "This PSBT would replace a transaction that pays the frozen coin of 399,500 sats \
+                 at "
+            ),
+            "got: {err}"
+        );
+
+        w.set_frozen(change, false);
+        assert!(
+            import(&w).is_ok(),
+            "the PSBT is accepted once the coin is unfrozen"
         );
     }
 }
