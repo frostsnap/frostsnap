@@ -1064,6 +1064,14 @@ fn process_event(
             sink.send(snapshot(state, members));
         }
         RecoveryLobbyMessage::Share(post) => {
+            if post.device_id.try_pubkey().is_none() {
+                tracing::warn!(
+                    %event_id,
+                    %author,
+                    "ignoring Share whose device id isn't a valid secp256k1 point"
+                );
+                return;
+            }
             if u32::try_from(post.share_image.index).is_err() {
                 tracing::warn!(%event_id, %author, "Share has index outside u32 range; ignoring");
                 return;
@@ -1684,7 +1692,10 @@ mod tests {
         EventId([byte; 32])
     }
     fn did(byte: u8) -> DeviceId {
-        DeviceId([byte; 33])
+        use core::num::NonZeroU32;
+        use frostsnap_core::schnorr_fun::fun::{g, marker::*, Scalar, G};
+        let scalar = Scalar::<Secret, NonZero>::from(NonZeroU32::new(u32::from(byte) + 1).unwrap());
+        DeviceId::new(g!(scalar * G).normalize())
     }
 
     fn base_state() -> RecoveryLobbyState {
@@ -1733,15 +1744,16 @@ mod tests {
         event_id: EventId,
         author: PublicKey,
         device_id: DeviceId,
+        share_idx: u16,
     ) {
         state.shares.push(ObservedShare {
             event_id,
             author,
             post: SharePost {
                 device_id,
-                device_name: format!("d-{:?}", device_id.0[0]),
+                device_name: format!("d-{share_idx}"),
                 device_kind: DeviceKind::Frostsnap,
-                share_image: dummy_share_image(u16::from(device_id.0[0])),
+                share_image: dummy_share_image(share_idx),
                 needs_consolidation: true,
                 third_party: None,
             },
@@ -1768,9 +1780,9 @@ mod tests {
         let peer = pk(2);
         add_participant(&mut state, me, vec![eid(0xA1), eid(0xA2)]);
         add_participant(&mut state, peer, vec![eid(0xB1)]);
-        push_share(&mut state, eid(0xA1), me, did(0x11));
-        push_share(&mut state, eid(0xA2), me, did(0x22));
-        push_share(&mut state, eid(0xB1), peer, did(0x33));
+        push_share(&mut state, eid(0xA1), me, did(0x11), 1);
+        push_share(&mut state, eid(0xA2), me, did(0x22), 2);
+        push_share(&mut state, eid(0xB1), peer, did(0x33), 3);
 
         let expected: BTreeSet<_> = [did(0x11), did(0x22)].into_iter().collect();
         assert_eq!(my_local_devices(&state, me), expected);
@@ -1791,11 +1803,11 @@ mod tests {
         let bob = pk(2);
         add_participant(&mut state, alice, vec![eid(0xA1), eid(0xA2)]);
         add_participant(&mut state, bob, vec![eid(0xB1), eid(0xB2)]);
-        push_share(&mut state, eid(0xA1), alice, did(1));
-        push_share(&mut state, eid(0xA2), alice, did(2));
-        push_share(&mut state, eid(0xB1), bob, did(3));
+        push_share(&mut state, eid(0xA1), alice, did(1), 1);
+        push_share(&mut state, eid(0xA2), alice, did(2), 2);
+        push_share(&mut state, eid(0xB1), bob, did(3), 3);
         // Bob also posted a share that did NOT make the winning subset.
-        push_share(&mut state, eid(0xB2), bob, did(5));
+        push_share(&mut state, eid(0xB2), bob, did(5), 5);
 
         // No finished recovery yet -> no assignment.
         assert!(state.channel_participants().is_empty());
@@ -2308,7 +2320,7 @@ mod tests {
         // directly contains an oversized index.
         let alice = pk(1);
         let bob = pk(2);
-        push_share(&mut state, eid(0x01), alice, did(1));
+        push_share(&mut state, eid(0x01), alice, did(1), 1);
         state.shares.push(ObservedShare {
             event_id: eid(0x02),
             author: bob,
@@ -3298,10 +3310,10 @@ mod tests {
         let (alice, bob) = (pk(1), pk(2));
         add_participant(&mut state, alice, vec![eid(0xA1), eid(0xA2)]);
         add_participant(&mut state, bob, vec![eid(0xB1)]);
-        push_share(&mut state, eid(0xA1), alice, did(1));
-        push_share(&mut state, eid(0xA2), alice, did(2));
+        push_share(&mut state, eid(0xA1), alice, did(1), 1);
+        push_share(&mut state, eid(0xA2), alice, did(2), 2);
         // Bob posted Alice's second share under a device of his own.
-        push_share(&mut state, eid(0xB1), bob, did(2));
+        push_share(&mut state, eid(0xB1), bob, did(3), 2);
         state.finished = Some(FinishedRecovery {
             access_structure_ref: AccessStructureRef {
                 key_id: frostsnap_core::KeyId([0; 32]),
@@ -3449,5 +3461,142 @@ mod tests {
         process_event(&event, &mut state, &mut runtime, &[], &());
 
         assert_eq!(state.shares[0].post.third_party, Some(pi()));
+    }
+
+    struct BufferWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for BufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A Share whose device id isn't a point is ignored with a warning, a Finish naming that
+    /// share waits like one naming an unknown share, and honest shares still finish the lobby.
+    #[tokio::test]
+    async fn share_with_invalid_device_id_is_ignored_and_honest_shares_still_finish() {
+        // Test a bad prefix and a 0x02 prefix whose x isn't on the curve, since 5³ + 7 has no
+        // square root mod p.
+        let mut off_curve = [0u8; 33];
+        off_curve[0] = 0x02;
+        off_curve[32] = 5;
+        let bad_ids = [DeviceId([0u8; 33]), DeviceId(off_curve)];
+        assert!(bad_ids.iter().all(|id| id.try_pubkey().is_none()));
+
+        for bad_id in bad_ids {
+            let (leader, joiner, attacker) = (
+                nostr_sdk::Keys::generate(),
+                nostr_sdk::Keys::generate(),
+                nostr_sdk::Keys::generate(),
+            );
+            let attacker_pk: PublicKey = attacker.public_key().into();
+            let s1 = share_on_line(&leader, 1, 1, 100).await;
+            let s2 = share_on_line(&joiner, 2, 2, 100).await;
+            let bad_share = lobby_message_at(
+                &attacker,
+                &RecoveryLobbyMessage::Share(SharePost {
+                    device_id: bad_id,
+                    device_name: "bad".into(),
+                    device_kind: DeviceKind::Frostsnap,
+                    // Use an image on the polynomial so only the device id check stops the share
+                    // and any Finish that names the share.
+                    share_image: poly_share_image(3),
+                    needs_consolidation: false,
+                    third_party: None,
+                }),
+                100,
+            )
+            .await;
+
+            let mut fold = Fold::new(&leader);
+            let logs = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let make_writer = {
+                let logs = logs.clone();
+                move || BufferWriter(logs.clone())
+            };
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(make_writer)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                fold.feed(&bad_share);
+            });
+
+            assert!(
+                fold.state.shares.is_empty(),
+                "invalid device id must stay out of the share pool"
+            );
+            assert!(
+                !fold.state.participants.contains_key(&attacker_pk),
+                "an ignored Share must not add its author as a participant"
+            );
+            assert!(
+                fold.runtime.share_events.is_empty(),
+                "an ignored Share must not enter share_events"
+            );
+            assert!(
+                fold.emitted.lock().unwrap().is_empty(),
+                "an ignored Share must emit no lobby events"
+            );
+            let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            assert!(
+                logged.contains("WARN") && logged.contains(&EventId::from(bad_share.id).to_hex()),
+                "an ignored Share must log a warning naming the event, got: {logged:?}"
+            );
+
+            // A Finish naming the ignored share behaves like one naming an unknown share. The
+            // lobby holds the Finish as missing, ignores the bad share if lookup returns the
+            // event, and fails once the grace period passes.
+            fold.feed(&s1);
+            fold.feed(&finish_at(&leader, &[&s1, &bad_share], 101).await);
+            assert!(fold.state.finished.is_none());
+            assert_eq!(
+                fold.state.pending_finish,
+                Some(PendingFinish {
+                    missing: 1,
+                    total: 2,
+                    gave_up: false,
+                })
+            );
+            assert_eq!(fold.failures(), 0);
+
+            fold.lookup_found(vec![bad_share.clone()]);
+            assert!(fold.state.finished.is_none());
+            assert_eq!(
+                fold.state.pending_finish.as_ref().map(|p| p.missing),
+                Some(1)
+            );
+
+            fold.grace_passed();
+            assert_eq!(fold.failures(), 1);
+            assert_eq!(
+                fold.state.pending_finish,
+                Some(PendingFinish {
+                    missing: 1,
+                    total: 2,
+                    gave_up: true,
+                })
+            );
+
+            // A late delivery of the ignored share still leaves the Finish unfinished.
+            fold.feed(&bad_share);
+            assert!(fold.state.finished.is_none());
+
+            // Honest shares and a Finish naming them still complete the recovery.
+            fold.feed(&s2);
+            fold.feed(&finish_at(&leader, &[&s1, &s2], 102).await);
+            assert_eq!(
+                fold.state.finished.as_ref().map(|f| f.share_refs.clone()),
+                Some(vec![s1.id.into(), s2.id.into()])
+            );
+            assert_eq!(fold.state.pending_finish, None);
+            assert_eq!(fold.failures(), 1);
+        }
     }
 }

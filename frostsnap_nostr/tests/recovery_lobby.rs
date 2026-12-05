@@ -106,18 +106,24 @@ fn build_recoverable_shares(
     (asref, shares)
 }
 
+/// Build a real secp256k1 point (`seed`·G) so lobby validation accepts the device id.
+fn test_device_id(seed: u32) -> DeviceId {
+    let scalar = Scalar::from(core::num::NonZeroU32::new(seed).expect("seed is non-zero"));
+    DeviceId::new(KeyPair::new(scalar).public_key())
+}
+
 fn sample_share_post(index: u32, scalar_byte: u8, name: &str) -> SharePost {
     let mut bytes = [0u8; 32];
     bytes[31] = scalar_byte;
     let scalar = Scalar::from_bytes(bytes).unwrap().non_zero().unwrap();
-    let point = KeyPair::new(scalar).public_key().mark_zero();
+    let pubkey = KeyPair::new(scalar).public_key();
     SharePost {
-        device_id: DeviceId([scalar_byte; 33]),
+        device_id: DeviceId::new(pubkey),
         device_name: name.to_string(),
         device_kind: DeviceKind::Frostsnap,
         share_image: ShareImage {
             index: ShareIndex::from(core::num::NonZeroU32::new(index).unwrap()),
-            image: point,
+            image: pubkey.mark_zero(),
         },
         needs_consolidation: true,
         third_party: None,
@@ -723,10 +729,10 @@ fn frostsnap_invite_links_round_trip_and_reject_malformed_inputs() {
 
 #[test]
 fn participant_shares_map_positional_indices_and_reject_unknown_devices() {
-    let dev1 = DeviceId([0x01; 33]);
-    let dev2 = DeviceId([0x02; 33]);
-    let dev3 = DeviceId([0x03; 33]);
-    let unknown_dev = DeviceId([0xFF; 33]);
+    let dev1 = test_device_id(1);
+    let dev2 = test_device_id(2);
+    let dev3 = test_device_id(3);
+    let unknown_dev = test_device_id(0xFF);
     let pk_a = PublicKey([0xAA; 32]);
     let pk_b = PublicKey([0xBB; 32]);
 
@@ -1159,4 +1165,153 @@ async fn held_finish_fetches_a_share_the_subscription_missed() {
     let pending = wait_for_finished(&mut rx, 1, asref).await;
     // The joiner held the Finish for Bob's share and found it with a lookup.
     assert_eq!(pending.last().map(|p| p.missing), Some(1));
+}
+
+#[tokio::test]
+async fn off_curve_device_id_share_is_ignored_and_honest_shares_finish() {
+    let (asref, shares) = build_recoverable_shares(2, 2, [46u8; 32]);
+    let relay = MockRelay::run().await.unwrap();
+    let relay_url = relay.url().await.to_string();
+    let (leader, joiner, attacker) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let invite = LobbyInvite {
+        secret: ChannelSecret([0xAC; 16]),
+        host: leader.public_key().into(),
+    };
+    let channel_keys = invite.channel_keys();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let leader_builder = RecoveryLobbyClient::new(invite.clone())
+        .with_fingerprint(TEST_FINGERPRINT)
+        .with_metadata(recovery_metadata("off-curve"));
+    let creation = leader_builder
+        .build_creation_event(&imported_identity(&leader))
+        .await
+        .unwrap();
+    let leader_handle = leader_builder
+        .run(
+            connect_client(&relay_url).await,
+            imported_identity(&leader),
+            Some(creation),
+            IndexedRecoverySink {
+                index: 0,
+                tx: tx.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let joiner_handle = RecoveryLobbyClient::new(invite)
+        .with_fingerprint(TEST_FINGERPRINT)
+        .run(
+            connect_client(&relay_url).await,
+            imported_identity(&joiner),
+            None,
+            IndexedRecoverySink { index: 1, tx },
+        )
+        .await
+        .unwrap();
+
+    // Wait until both peers have processed the creation event.
+    joiner_handle.announce_presence().await.unwrap();
+    wait_for_recovery_states(&mut rx, 2, "initial presence", |states| {
+        states
+            .iter()
+            .all(|s| s.as_ref().is_some_and(|st| st.participants.len() == 2))
+    })
+    .await;
+
+    // An attacker posts the second share's real image under a 0x02 device id whose x isn't on
+    // secp256k1, since 5³ + 7 has no square root mod p.
+    let mut off_curve = [0u8; 33];
+    off_curve[0] = 0x02;
+    off_curve[32] = 5;
+    let bad_device_id = DeviceId(off_curve);
+    assert!(bad_device_id.try_pubkey().is_none());
+
+    let bad_share = lobby_message(
+        &attacker,
+        &RecoveryLobbyMessage::Share(SharePost {
+            device_id: bad_device_id,
+            device_name: "off-curve".into(),
+            device_kind: DeviceKind::Frostsnap,
+            share_image: shares[1].1,
+            needs_consolidation: false,
+            third_party: None,
+        }),
+        Timestamp::now(),
+    )
+    .await;
+    let raw_sender = connect_client(&relay_url).await;
+    assert!(!raw_sender
+        .send_event(&wrap_inner_event(&channel_keys, &bad_share))
+        .await
+        .unwrap()
+        .success
+        .is_empty());
+
+    // Send a Presence strictly after the bad Share so receiving that Presence proves both peers
+    // already processed the bad Share.
+    let barrier = lobby_message(&attacker, &RecoveryLobbyMessage::Presence, Timestamp::now()).await;
+    assert!(!raw_sender
+        .send_event(&wrap_inner_event(&channel_keys, &barrier))
+        .await
+        .unwrap()
+        .success
+        .is_empty());
+
+    let attacker_pk: PublicKey = attacker.public_key().into();
+    let after_bad = wait_for_recovery_states(&mut rx, 2, "attacker presence barrier", |states| {
+        states.iter().all(|s| {
+            s.as_ref()
+                .is_some_and(|st| st.participants.contains_key(&attacker_pk))
+        })
+    })
+    .await;
+    for state in after_bad.iter().flatten() {
+        assert!(
+            state.shares.is_empty(),
+            "off-curve device id Share must be ignored"
+        );
+    }
+
+    // Honest peers still post their shares and finish the recovery.
+    let s1 = leader_handle
+        .post_share(match share_message(&shares[0], "leader-dev") {
+            RecoveryLobbyMessage::Share(post) => post,
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap();
+    let s2 = joiner_handle
+        .post_share(match share_message(&shares[1], "joiner-dev") {
+            RecoveryLobbyMessage::Share(post) => post,
+            _ => unreachable!(),
+        })
+        .await
+        .unwrap();
+    leader_handle
+        .finish(vec![s1.inner_event_id, s2.inner_event_id])
+        .await
+        .unwrap();
+    let mut finished_peers = [false, false];
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    while !finished_peers.iter().all(|v| *v) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let (idx, event) = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for Finished on both peers")
+            .expect("recovery event stream closed");
+        match event {
+            RecoveryLobbyEvent::Finished(finished, ..) => {
+                assert_eq!(finished.access_structure_ref, asref);
+                finished_peers[idx] = true;
+            }
+            RecoveryLobbyEvent::FinishVerificationFailed => {
+                panic!("peer {idx} failed to verify the honest Finish");
+            }
+            RecoveryLobbyEvent::Cancelled { .. } => {
+                panic!("peer {idx} cancelled unexpectedly");
+            }
+            _ => {}
+        }
+    }
 }
