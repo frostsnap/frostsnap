@@ -1666,3 +1666,117 @@ fn frozen_replaced_coin_ignores_replaced_originals_and_non_conflicting_cpfp_chil
         "a child transaction does not conflict with its parent"
     );
 }
+
+#[test]
+fn frozen_replaced_coin_ignores_confirmed_conflicts_and_their_descendants() {
+    let mut f = Fixture::new();
+    let (original_txid, _) = pending_send(&mut f);
+    let original_change = OutPoint::new(original_txid, 0);
+    let plan = f.increase_fee(original_txid, 5.0).unwrap();
+    let replacement = f.commit(&plan).unwrap();
+
+    // Once the original confirms, a stale replacement cannot replace it or end its freeze.
+    f.confirm(original_txid);
+    f.freeze(original_change);
+    assert_eq!(
+        f.wallet.frozen_replaced_coin(&replacement),
+        None,
+        "a confirmed transaction cannot be replaced"
+    );
+
+    // An unconfirmed descendant of the confirmed transaction also cannot be dropped by a stale
+    // replacement that only conflicts with the confirmed ancestor.
+    f.wallet
+        .set_coin_frozen(f.key, original_change, false)
+        .unwrap();
+    let child_txid = f.broadcast(Fixture::spend(
+        &[original_change],
+        vec![
+            Fixture::txout(39_000, f.change_spk(1)),
+            Fixture::payment(10_000),
+        ],
+    ));
+    let child_change = OutPoint::new(child_txid, 0);
+    f.freeze(child_change);
+    assert_eq!(
+        f.wallet.frozen_replaced_coin(&replacement),
+        None,
+        "a stale replacement of a confirmed ancestor cannot drop an unconfirmed descendant"
+    );
+
+    f.confirm(child_txid);
+    assert_eq!(
+        f.wallet.frozen_replaced_coin(&replacement),
+        None,
+        "a confirmed descendant cannot be replaced either"
+    );
+}
+
+#[test]
+fn frozen_replaced_coin_ignores_spent_outputs_with_stale_freeze_rows() {
+    let mut f = Fixture::new();
+    let (original_txid, _) = pending_send(&mut f);
+    let original_change = OutPoint::new(original_txid, 0);
+    let plan = f.increase_fee(original_txid, 5.0).unwrap();
+    let replacement = f.commit(&plan).unwrap();
+
+    f.freeze(original_change);
+    assert_eq!(
+        f.wallet
+            .frozen_replaced_coin(&replacement)
+            .map(|coin| coin.outpoint),
+        Some(original_change),
+        "before the output is spent, its freeze blocks the replacement"
+    );
+
+    // Spend the frozen change in a canonical pending child whose own outputs are unfrozen.
+    // `FrozenCoins` keeps the stale freeze row for the spent output on purpose.
+    let extra = f.fund(100_000);
+    let child_txid = f.broadcast(Fixture::spend(
+        &[original_change, extra],
+        vec![
+            Fixture::txout(49_000, f.change_spk(1)),
+            Fixture::payment(99_000),
+        ],
+    ));
+    let child_change = OutPoint::new(child_txid, 0);
+    assert!(
+        f.wallet.is_frozen(&original_change),
+        "FrozenCoins keeps rows for spent outputs"
+    );
+    assert!(
+        f.wallet
+            .list_coins(f.key)
+            .iter()
+            .all(|coin| coin.outpoint != original_change),
+        "a spent output is no longer listed on the Coins page"
+    );
+    assert_eq!(
+        f.wallet.frozen_replaced_coin(&replacement),
+        None,
+        "a spent output with a stale freeze row is not a live frozen coin"
+    );
+
+    // Freezing the child's unspent output still blocks the replacement and names the live coin,
+    // not the parent's spent output.
+    f.freeze(child_change);
+    assert_eq!(
+        f.wallet
+            .frozen_replaced_coin(&replacement)
+            .map(|coin| coin.outpoint),
+        Some(child_change),
+        "the replacement names the live unspent frozen coin on the descendant"
+    );
+
+    // If the child is displaced so it is no longer canonical, the parent's output becomes unspent
+    // again in the canonical view and its preserved freeze row blocks the replacement again.
+    let displace_child = f.broadcast(Fixture::spend(&[extra], vec![Fixture::payment(99_000)]));
+    f.confirm(displace_child);
+    assert_eq!(
+        f.wallet
+            .frozen_replaced_coin(&replacement)
+            .map(|coin| coin.outpoint),
+        Some(original_change),
+        "displacing the child restores the parent's output as an unspent frozen coin"
+    );
+}
