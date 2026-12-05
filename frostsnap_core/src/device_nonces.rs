@@ -1,5 +1,6 @@
 use crate::{
     device::DeviceSecretDerivation,
+    message::signing::DeviceSigning,
     nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment},
     SignSessionId, Versioned,
 };
@@ -95,13 +96,16 @@ impl NonceJob {
 pub struct NonceJobBatch {
     tasks: Vec<NonceJob>,
     current_task_index: usize,
+    /// The id of the request the batch answers, if it had one
+    request_id: Option<u64>,
 }
 
 impl NonceJobBatch {
-    pub fn new(tasks: Vec<NonceJob>) -> Self {
+    pub fn new(tasks: Vec<NonceJob>, request_id: Option<u64>) -> Self {
         Self {
             tasks,
             current_task_index: 0,
+            request_id,
         }
     }
 
@@ -131,6 +135,11 @@ impl NonceJobBatch {
             self.tasks.len()
         );
         self.tasks.into_iter().map(|t| t.into_segment()).collect()
+    }
+
+    /// The answer to the request, once the batch is complete. It echoes the request's id.
+    pub fn into_response(self) -> DeviceSigning {
+        DeviceSigning::nonce_response(self.request_id, self.into_segments())
     }
 }
 
@@ -208,11 +217,15 @@ pub trait NonceStreamSlot {
         let value = self.read_slot()?;
         let our_index = value.index;
         if our_index > state.index || state.remaining < nonce_batch_size {
-            Some(value.nonce_task(None, nonce_batch_size as usize))
-        } else if our_index == state.index {
-            None
+            // Never hand out nonces below the coordinator's index. If we're behind it our slot may
+            // have been rolled back after we signed with them, and they'd be reused.
+            let start = our_index.max(state.index);
+            // The coordinator's index is untrusted. Too near the end of the stream there's no room
+            // for a batch, and making one would panic.
+            value.are_nonces_available(start, nonce_batch_size).ok()?;
+            Some(value.nonce_task(Some(start), nonce_batch_size as usize))
         } else {
-            Some(value.nonce_task(None, (state.index - our_index) as usize))
+            None
         }
     }
 
@@ -537,3 +550,103 @@ impl core::fmt::Display for NoncesUnavailable {
 
 #[cfg(feature = "std")]
 impl std::error::Error for NoncesUnavailable {}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::device::DevicePrf;
+    use sha2::{Digest, Sha256};
+
+    const BATCH: u32 = 10;
+    const STREAM_ID: NonceStreamId = NonceStreamId([1; 16]);
+
+    struct Sha256Prf;
+
+    impl DevicePrf for Sha256Prf {
+        fn prf(&mut self, message: &[&[u8]]) -> [u8; 32] {
+            let mut hash = Sha256::new();
+            for part in message {
+                hash.update(part);
+            }
+            hash.finalize().into()
+        }
+    }
+
+    fn slot_at(index: u32) -> SecretNonceSlot {
+        SecretNonceSlot {
+            index,
+            nonce_stream_id: STREAM_ID,
+            ratchet_prg_seed_material: [2; 32],
+            last_used: 0,
+            signing_state: None,
+        }
+    }
+
+    /// The job a slot at `our_index` answers the coordinator with.
+    fn reconcile_job(our_index: u32, coord_index: u32, remaining: u32) -> Option<NonceJob> {
+        let mut slot = MemoryNonceSlot::default();
+        slot.write_slot(&slot_at(our_index));
+        let state = CoordNonceStreamState {
+            stream_id: STREAM_ID,
+            index: coord_index,
+            remaining,
+        };
+        slot.reconcile_coord_nonce_stream_state(state, BATCH)
+    }
+
+    /// The start and length of the segment a slot at `our_index` answers the coordinator with.
+    fn reconcile(our_index: u32, coord_index: u32, remaining: u32) -> Option<(u32, u32)> {
+        let mut job = reconcile_job(our_index, coord_index, remaining)?;
+        job.run_until_finished(&mut Sha256Prf);
+        let segment = job.into_segment();
+        Some((segment.index, segment.nonces.len() as u32))
+    }
+
+    /// Our slot may have been rolled back after we signed with the nonces below the coordinator's
+    /// index, so handing them out again would reuse them.
+    #[test]
+    fn a_device_behind_the_coordinator_never_hands_out_nonces_below_its_index() {
+        assert_eq!(reconcile(10, 50, 0), Some((50, BATCH)));
+        assert_eq!(reconcile(10, 50, BATCH - 1), Some((50, BATCH)));
+        assert_eq!(reconcile(10, 50, BATCH), None);
+    }
+
+    /// The coordinator's index is untrusted, and no batch may reach the stream's last index.
+    #[test]
+    fn a_coordinator_index_at_the_end_of_the_stream_gets_no_nonces_rather_than_a_panic() {
+        for coord_index in [u32::MAX - BATCH, u32::MAX - 1, u32::MAX] {
+            assert!(reconcile_job(10, coord_index, 0).is_none());
+        }
+        // Not run: it would ratchet through nearly the whole stream.
+        let last_batch = reconcile_job(10, u32::MAX - BATCH - 1, 0).expect("room for a batch");
+        assert_eq!(last_batch.target_index, u32::MAX - 1);
+    }
+
+    #[test]
+    fn a_device_ahead_of_the_coordinator_hands_out_a_batch_from_its_own_index() {
+        assert_eq!(reconcile(50, 10, 0), Some((50, BATCH)));
+        assert_eq!(reconcile(50, 10, BATCH), Some((50, BATCH)));
+    }
+
+    #[test]
+    fn a_device_level_with_the_coordinator_tops_it_up_only_when_it_is_short() {
+        assert_eq!(reconcile(10, 10, BATCH - 1), Some((10, BATCH)));
+        assert_eq!(reconcile(10, 10, BATCH), None);
+    }
+
+    #[test]
+    fn a_job_that_skips_ahead_makes_the_nonces_the_slot_signs_with() {
+        let slot = slot_at(10);
+        let mut job = slot.nonce_task(Some(50), 3);
+        job.run_until_finished(&mut Sha256Prf);
+        let made: Vec<_> = job.into_segment().nonces.into();
+
+        let signs_with: Vec<_> = slot
+            .iter_secret_nonces(&mut Sha256Prf)
+            .skip(40)
+            .take(3)
+            .map(|(_, secret_nonce, _)| NonceKeyPair::from_secret(secret_nonce).public())
+            .collect();
+        assert_eq!(made, signs_with);
+    }
+}

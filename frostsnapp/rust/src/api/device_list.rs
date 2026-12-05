@@ -159,6 +159,14 @@ impl ConnectedDevice {
         )
     }
 
+    /// Whether it runs the app's firmware or newer, so it can be topped up without being asked.
+    /// With no firmware bundled the app can't tell, so it leaves the device alone.
+    #[frb(ignore)]
+    pub(crate) fn firmware_is_current(&self) -> bool {
+        self.latest_firmware
+            .is_some_and(|bundled| self.firmware.is_current_against(&bundled))
+    }
+
     #[frb(ignore)]
     pub(crate) fn firmware_is_up_to_date(&self) -> bool {
         matches!(

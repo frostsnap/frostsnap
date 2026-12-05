@@ -2,29 +2,15 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:frostsnap/global.dart';
-import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/restoration/state.dart';
 import 'package:frostsnap/restoration/target_device.dart';
 import 'package:frostsnap/secure_key_provider.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
-import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
 import 'package:frostsnap/src/rust/api/recovery.dart';
-import 'package:rxdart/rxdart.dart';
 
 class RecoveryProtocol {
   const RecoveryProtocol();
-
-  bool noncesNeeded(DeviceId device) =>
-      coord.createNonceRequest(devices: [device]).someNoncesRequested();
-
-  Stream<NonceReplenishState> replenishNonces(DeviceId device) =>
-      coord.replenishNonces(
-        nonceRequest: coord.createNonceRequest(devices: [device]),
-        devices: [device],
-      );
-
-  void cancelProtocol() => coord.cancelProtocol();
 
   Stream<EnterPhysicalBackupState> enterPhysicalBackup(DeviceId device) =>
       coord.tellDeviceToEnterPhysicalBackup(deviceId: device);
@@ -139,10 +125,6 @@ class RecoveryFlowController extends ChangeNotifier {
   /// entry's device watches and protocol streams never outlive it.
   final List<StreamSubscription<Object?>> _entrySubscriptions = [];
 
-  BehaviorSubject<NonceReplenishState>? _nonceStream;
-  ValueStream<NonceReplenishState>? get nonceStream => _nonceStream;
-  bool _nonceTerminalHandled = false;
-
   /// Set when the device reports the backup entry. The view must dismiss its
   /// root-navigator prompt before calling [completeBackupEntry], or popping
   /// this flow's dialog would pop the prompt instead.
@@ -229,26 +211,6 @@ class RecoveryFlowController extends ChangeNotifier {
             forward: true,
           ),
         );
-      case GeneratingNoncesStage(:final nextStage):
-        _nonceTerminalHandled = false;
-        final nonceStream = BehaviorSubject<NonceReplenishState>();
-        _nonceStream = nonceStream;
-        _entrySubscriptions.add(
-          _protocol
-              .replenishNonces(targetDevice.id)
-              .listen(nonceStream.add, onError: nonceStream.addError),
-        );
-        _watchConnection(
-          connected: false,
-          action: () => _go(
-            RecoveryFlowStage.waitReconnectDevice(
-              nextStage: RecoveryFlowStage.generatingNonces(
-                nextStage: nextStage,
-              ),
-            ),
-            forward: true,
-          ),
-        );
       case CompletingDeviceShareEnrollmentStage(:final candidate):
         unawaited(_completeDeviceShareEnrollment(candidate, _entry));
       case EnterBackupStage():
@@ -276,13 +238,6 @@ class RecoveryFlowController extends ChangeNotifier {
     }
     _entrySubscriptions.clear();
     switch (stage) {
-      case GeneratingNoncesStage():
-        // Leaving before the replenish reached a terminal (back, a
-        // disconnect, the dialog closing) must not leave the device's
-        // protocol session open.
-        if (!_nonceTerminalHandled) _protocol.cancelProtocol();
-        _nonceStream?.close();
-        _nonceStream = null;
       case EnterBackupStage():
         _pendingBackupEntry = null;
         _savingBackup = false;
@@ -353,10 +308,8 @@ class RecoveryFlowController extends ChangeNotifier {
     final stage = _stage;
     if (stage is! CandidateReadyStage) return;
     _push(
-      RecoveryFlowStage.generatingNonces(
-        nextStage: RecoveryFlowStage.completingDeviceShareEnrollment(
-          candidate: stage.candidate,
-        ),
+      RecoveryFlowStage.completingDeviceShareEnrollment(
+        candidate: stage.candidate,
       ),
     );
   }
@@ -419,32 +372,7 @@ class RecoveryFlowController extends ChangeNotifier {
 
   void submitDeviceName(String deviceName) {
     if (_stage is! EnterDeviceNameStage) return;
-    final enterBackup = RecoveryFlowStage.enterBackup(deviceName: deviceName);
-    _push(
-      _protocol.noncesNeeded(targetDevice.id)
-          ? RecoveryFlowStage.generatingNonces(nextStage: enterBackup)
-          : enterBackup,
-    );
-  }
-
-  void onNonceTerminal(NonceReplenishTerminal terminal) {
-    final stage = _stage;
-    if (stage is! GeneratingNoncesStage || _nonceTerminalHandled) return;
-    _nonceTerminalHandled = true;
-    switch (terminal) {
-      case NonceReplenishCompleted():
-        _go(stage.nextStage, forward: true);
-      case NonceReplenishAborted():
-        _popOnError(
-          title: 'Nonce Generation Failed',
-          message: 'Device disconnected during preparation',
-        );
-      case NonceReplenishFailed(:final error):
-        _popOnError(
-          title: 'Nonce Generation Failed',
-          message: 'Failed to prepare device: $error',
-        );
-    }
+    _push(RecoveryFlowStage.enterBackup(deviceName: deviceName));
   }
 
   void retryFromError() {

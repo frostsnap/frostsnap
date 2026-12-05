@@ -7,10 +7,12 @@ import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/signing_driver.dart';
+import 'package:frostsnap/signing_start.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/theme.dart';
 import 'hex.dart';
@@ -42,6 +44,9 @@ class SignMessagePage extends StatelessWidget {
   }
 }
 
+/// A message is signed once, which takes one nonce from each device.
+const _messageSignatures = 1;
+
 class SignMessageForm extends StatefulWidget {
   final FrostKey frostKey;
 
@@ -51,15 +56,13 @@ class SignMessageForm extends StatefulWidget {
   State<SignMessageForm> createState() => _SignMessageFormState();
 }
 
-class _SignMessageFormState extends State<SignMessageForm> {
+class _SignMessageFormState extends State<SignMessageForm>
+    with SigningStart<SignMessageForm> {
   final _messageController = TextEditingController();
   late final accessStructure = widget.frostKey.accessStructures()[0];
   late final selection = coord.signerSelection(
     accessStructure: accessStructure,
   );
-  // Starting is a round trip to Rust before the progress dialog covers the button, and a second
-  // tap in that gap would open a second signing session.
-  bool _starting = false;
 
   @override
   void dispose() {
@@ -71,59 +74,75 @@ class _SignMessageFormState extends State<SignMessageForm> {
   Widget build(BuildContext context) {
     final threshold = selection.threshold();
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 24,
-      children: [
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: TextField(
-            controller: _messageController,
-            onChanged: (_) {
-              setState(() {});
-            },
-            decoration: InputDecoration(labelText: 'Message to sign'),
+    return holdStill(
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 24,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: TextField(
+              controller: _messageController,
+              onChanged: (_) {
+                setState(() {});
+              },
+              decoration: InputDecoration(labelText: 'Message to sign'),
+            ),
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: Text(
-            'Select $threshold device${threshold > 1 ? "s" : ""} to sign with:',
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Text(
+              'Select $threshold device${threshold > 1 ? "s" : ""} to sign with:',
+            ),
           ),
-        ),
-        DeviceSelectorList(selection: selection),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: SignerSelectionBuilder(
-            selection: selection,
-            builder: (context) {
-              final ready =
-                  !_starting &&
-                  selection.remaining() == 0 &&
-                  _messageController.text.isNotEmpty;
-              return FilledButton(
-                onPressed: ready ? () => _submit(context) : null,
-                child: Text('Submit'),
-              );
-            },
+          DeviceSelectorList(selection: selection),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: SignerSelectionBuilder(
+              selection: selection,
+              builder: (context) {
+                final ready =
+                    !starting &&
+                    selection.remaining() == 0 &&
+                    _messageController.text.isNotEmpty;
+                return FilledButton(
+                  onPressed: ready ? () => _submit(context) : null,
+                  child: Text('Submit'),
+                );
+              },
+            ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 
   Future<void> _submit(BuildContext context) async {
-    // The button can be pressed again before the frame that disables it.
-    if (_starting) return;
-    setState(() => _starting = true);
+    // A tap earlier in the same batch of pointer events can have changed the form already.
+    if (selection.remaining() > 0 || _messageController.text.isEmpty) return;
+    await startSigning(
+      context,
+      shows: () => [_messageController.text, selection.selected().toSet()],
+      start: (unchanged) => _start(context, unchanged),
+    );
+  }
+
+  Future<void> _start(BuildContext context, bool Function() unchanged) async {
     final message = _messageController.text;
+    final devices = selection.selected();
     final accessStructureRef = accessStructure.accessStructureRef();
     final SigningSessionHandle handle;
     try {
+      final ready = await prepareSignature(
+        context,
+        devices: devices,
+        nonces: _messageSignatures,
+      );
+      if (!ready || !unchanged()) return;
       handle = await coord.startSigning(
         accessStructureRef: accessStructureRef,
-        devices: selection.selected(),
+        devices: devices,
         message: message,
       );
     } catch (e) {
@@ -134,11 +153,8 @@ class _SignMessageFormState extends State<SignMessageForm> {
         );
       }
       return;
-    } finally {
-      if (mounted) setState(() => _starting = false);
     }
-    // A route on its way out after Back is still mounted until its exit animation ends.
-    if (!context.mounted || !(ModalRoute.of(context)?.isActive ?? false)) {
+    if (!unchanged()) {
       // Nobody will see this session, so it goes as a dismissal would.
       handle.cancel();
       try {
@@ -295,6 +311,7 @@ class DeviceSigningProgress extends StatelessWidget {
             }
             final state = snapshot.data!;
             final gotShares = state.gotShares.toSet();
+            final notResponding = state.notResponding.toSet();
             final asRef = coord
                 .activeSigningSession(sessionId: state.sessionId)
                 ?.accessStructureRef();
@@ -313,8 +330,15 @@ class DeviceSigningProgress extends StatelessWidget {
                 final Widget icon;
                 final id = neededFrom[index];
                 final name = coord.getDeviceName(id: id);
+                final stuck = notResponding.contains(id);
                 if (gotShares.contains(id)) {
                   icon = AnimatedCheckCircle();
+                } else if (stuck) {
+                  icon = Icon(
+                    Icons.error_outline,
+                    color: theme.colorScheme.error,
+                    size: iconSize,
+                  );
                 } else if (devicesPluggedIn.contains(id)) {
                   icon = Icon(
                     Icons.touch_app,
@@ -330,6 +354,12 @@ class DeviceSigningProgress extends StatelessWidget {
                 }
                 return ListTile(
                   title: Text(name ?? "<unknown>"),
+                  subtitle: stuck
+                      ? Text(
+                          notRespondingMessage([id]),
+                          style: TextStyle(color: theme.colorScheme.error),
+                        )
+                      : null,
                   trailing: SizedBox(height: iconSize, child: icon),
                 );
               },

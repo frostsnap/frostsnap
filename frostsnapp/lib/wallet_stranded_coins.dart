@@ -2,9 +2,13 @@ import 'package:frostsnap/device_selector.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/nonce_limit_warning.dart';
+import 'package:frostsnap/nonce_replenish.dart';
+import 'package:frostsnap/signing_start.dart';
 import 'package:frostsnap/snackbar.dart';
+import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
@@ -181,7 +185,8 @@ class ConsolidatePage extends StatefulWidget {
   State<ConsolidatePage> createState() => _ConsolidatePageState();
 }
 
-class _ConsolidatePageState extends State<ConsolidatePage> {
+class _ConsolidatePageState extends State<ConsolidatePage>
+    with SigningStart<ConsolidatePage> {
   /// Borrowed to hold the feerate the send flow's picker sets.
   BuildTxState? state;
   StreamSubscription<void>? stateSub;
@@ -291,11 +296,34 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
   }
 
   Future<void> _sign(BuildContext context) async {
+    final plan = this.plan;
+    // A tap earlier in the same batch of pointer events can have changed the page already.
+    if (plan == null || selection.remaining() > 0) return;
+    final devices = selection.selected();
+    await startSigning(
+      context,
+      shows: () => [this.plan, selection.selected().toSet()],
+      start: (unchanged) => _signPlan(context, plan, devices, unchanged),
+    );
+  }
+
+  Future<void> _signPlan(
+    BuildContext context,
+    SendPlan plan,
+    List<DeviceId> devices,
+    bool Function() unchanged,
+  ) async {
+    final ready = await prepareSignature(
+      context,
+      devices: devices,
+      nonces: plan.inputCount(),
+    );
+    if (!ready || !unchanged()) return;
     final walletCtx = WalletContext.of(context)!;
     final fsCtx = FrostsnapContext.of(context)!;
     final UnsignedTx unsignedTx;
     try {
-      unsignedTx = walletCtx.superWallet.commitSend(coord: coord, plan: plan!);
+      unsignedTx = walletCtx.superWallet.commitSend(coord: coord, plan: plan);
     } catch (e) {
       // A planned input was spent while this page was open: the plan is dead. Replan — the
       // input set is recomputed, not chosen.
@@ -307,8 +335,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
     final access = walletCtx.wallet.frostKey()!.accessStructures()[0];
     final tx = unsignedTx.details();
     final txDetails = TxDetailsModel(tx: tx, now: DateTime.now());
-    if (!context.mounted) return;
-    Navigator.pop(context);
+    closeOwnRoute(context);
     await showBottomSheetOrDialog(
       context,
       title: Text('Transaction Details'),
@@ -321,7 +348,7 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
           signingParams: StartSigning(
             accessStructureRef: access.accessStructureRef(),
             unsignedTx: unsignedTx,
-            devices: selection.selected(),
+            devices: devices,
           ),
         ),
       ),
@@ -442,7 +469,8 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
               child: SignerSelectionBuilder(
                 selection: selection,
                 builder: (context) => FilledButton(
-                  onPressed: plan != null && selection.remaining() == 0
+                  onPressed:
+                      plan != null && selection.remaining() == 0 && !starting
                       ? () => _sign(context)
                       : null,
                   child: Text(
@@ -532,35 +560,37 @@ class _ConsolidatePageState extends State<ConsolidatePage> {
       ],
     );
 
-    return CustomScrollView(
-      controller: scrollController,
-      reverse: true,
-      shrinkWrap: true,
-      slivers: [
-        SliverSafeArea(
-          sliver: SliverToBoxAdapter(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                summary,
-                Padding(
-                  padding: EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0),
-                  child: Column(
-                    children: [
-                      if (feerateMatters)
-                        Padding(
-                          padding: EdgeInsets.symmetric(vertical: 12.0),
-                          child: etaInputCard,
-                        ),
-                      body,
-                    ],
+    return holdStill(
+      CustomScrollView(
+        controller: scrollController,
+        reverse: true,
+        shrinkWrap: true,
+        slivers: [
+          SliverSafeArea(
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  summary,
+                  Padding(
+                    padding: EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0),
+                    child: Column(
+                      children: [
+                        if (feerateMatters)
+                          Padding(
+                            padding: EdgeInsets.symmetric(vertical: 12.0),
+                            child: etaInputCard,
+                          ),
+                        body,
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
