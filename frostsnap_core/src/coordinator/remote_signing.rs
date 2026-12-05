@@ -20,6 +20,11 @@ pub struct State {
     /// A proposal holds its change index and coins from the moment it's built, before anyone
     /// offers to sign it.
     pub(super) remote_proposals: BTreeMap<RemoteSignSessionId, RemoteProposal>,
+    /// Proposals whose signing request hasn't started to go out, which only the composer that
+    /// built them could still send. Every other proposal's request may have reached a relay,
+    /// including one from a build that kept no drafts, so its hold stays until the request is
+    /// cancelled or the transaction is out.
+    pub(super) draft_proposals: BTreeSet<RemoteSignSessionId>,
 }
 
 /// A transaction this coordinator asked the group to sign.
@@ -95,6 +100,17 @@ impl State {
             }
             RemoteSigningMutation::ForgetRemoteProposal { id } => {
                 self.remote_proposals.remove(&id)?;
+                self.draft_proposals.remove(&id);
+            }
+            RemoteSigningMutation::PublishingRemoteProposal { id } => {
+                if !self.draft_proposals.remove(&id) {
+                    return None;
+                }
+            }
+            RemoteSigningMutation::DraftRemoteProposal { id } => {
+                if !self.remote_proposals.contains_key(&id) || !self.draft_proposals.insert(id) {
+                    return None;
+                }
             }
         }
         Some(mutation)
@@ -138,6 +154,9 @@ impl State {
             .retain(|_, session| session.access_structure_ref.key_id != key_id);
         self.remote_proposals
             .retain(|_, proposal| proposal.access_structure_ref.key_id != key_id);
+        let remote_proposals = &self.remote_proposals;
+        self.draft_proposals
+            .retain(|id| remote_proposals.contains_key(id));
     }
 
     /// Every sign task this coordinator holds for remote signing: the ones it offered to sign
@@ -201,6 +220,10 @@ pub enum RemoteSigningMutation {
     },
     /// The proposal was cancelled, broadcast or abandoned, so it holds nothing anymore.
     ForgetRemoteProposal { id: RemoteSignSessionId },
+    /// The proposal's signing request is about to go out, so the proposal is no longer a draft.
+    PublishingRemoteProposal { id: RemoteSignSessionId },
+    /// A proposal just built, whose signing request hasn't started to go out.
+    DraftRemoteProposal { id: RemoteSignSessionId },
 }
 
 impl RemoteSigningMutation {
@@ -229,7 +252,9 @@ impl RemoteSigningMutation {
             RemoteSigningMutation::NewRemoteProposal { proposal, .. } => {
                 Some(proposal.access_structure_ref.key_id)
             }
-            RemoteSigningMutation::ForgetRemoteProposal { id } => coord
+            RemoteSigningMutation::ForgetRemoteProposal { id }
+            | RemoteSigningMutation::PublishingRemoteProposal { id }
+            | RemoteSigningMutation::DraftRemoteProposal { id } => coord
                 .remote_signing
                 .remote_proposals
                 .get(id)
@@ -470,6 +495,8 @@ impl FrostCoordinator {
         access_structure_ref: AccessStructureRef,
         sign_task: crate::WireSignTask,
     ) {
+        // Proposing the same transaction again leaves a proposal whose request went out alone.
+        let new = !self.remote_signing.remote_proposals.contains_key(&id);
         self.mutate(Mutation::RemoteSigning(
             RemoteSigningMutation::NewRemoteProposal {
                 id,
@@ -479,12 +506,42 @@ impl FrostCoordinator {
                 },
             },
         ));
+        if new {
+            self.mutate(Mutation::RemoteSigning(
+                RemoteSigningMutation::DraftRemoteProposal { id },
+            ));
+        }
     }
 
     pub fn forget_remote_proposal(&mut self, id: RemoteSignSessionId) {
         self.mutate(Mutation::RemoteSigning(
             RemoteSigningMutation::ForgetRemoteProposal { id },
         ));
+    }
+
+    /// Records that the proposal's signing request is about to go out. From here on the request
+    /// may reach a relay even if the app dies or the send seems to fail, so
+    /// [`Self::forget_draft_remote_proposals`] keeps the proposal.
+    pub fn start_publishing_remote_proposal(&mut self, id: RemoteSignSessionId) {
+        self.mutate(Mutation::RemoteSigning(
+            RemoteSigningMutation::PublishingRemoteProposal { id },
+        ));
+    }
+
+    /// Lets go of every proposal still marked as a draft. Apps call this as they start, when no
+    /// composer holds a send yet, so each draft was left behind by an app that stopped between
+    /// building the send and sending its request. A proposal from a build that kept no drafts
+    /// stays, since its request may be in the channel.
+    pub fn forget_draft_remote_proposals(&mut self) {
+        let drafts: Vec<RemoteSignSessionId> = self
+            .remote_signing
+            .draft_proposals
+            .iter()
+            .copied()
+            .collect();
+        for id in drafts {
+            self.forget_remote_proposal(id);
+        }
     }
 
     /// Drops every remote reservation and proposal whose transaction is `txid`. Once the

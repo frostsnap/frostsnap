@@ -26,6 +26,7 @@ ComposerSend _send() => (
 class _Coordinator {
   final List<(String, ComposerSend)> calls = [];
   Object? refusal;
+  Object? markRefusal;
 
   late final slot = ComposerSendSlot(
     hold: (send) {
@@ -34,6 +35,11 @@ class _Coordinator {
       calls.add(('hold', send));
     },
     release: (send) => calls.add(('release', send)),
+    startPublishing: (send) {
+      final refusal = markRefusal;
+      if (refusal != null) throw refusal;
+      calls.add(('mark', send));
+    },
   );
 }
 
@@ -98,4 +104,60 @@ void main() {
       expect(coordinator.calls, [('hold', send)]);
     },
   );
+
+  group('publishing a request', () {
+    test('the proposal is marked before the request goes out', () async {
+      final coordinator = _Coordinator();
+      final send = _send();
+      coordinator.slot.propose(send);
+      final taken = coordinator.slot.take()!;
+
+      final result = await coordinator.slot.publish(taken, () async {
+        coordinator.calls.add(('request', taken));
+        return 7;
+      });
+
+      expect(result, 7);
+      expect(coordinator.calls, [
+        ('hold', send),
+        ('mark', send),
+        ('request', send),
+      ]);
+    });
+
+    test(
+      'a send whose mark fails lets go of its proposal and sends nothing',
+      () async {
+        final coordinator = _Coordinator()
+          ..markRefusal = StateError('db is locked');
+        final send = _send();
+        coordinator.slot.propose(send);
+        final taken = coordinator.slot.take()!;
+
+        await expectLater(
+          coordinator.slot.publish(taken, () async {
+            coordinator.calls.add(('request', taken));
+          }),
+          throwsStateError,
+        );
+        expect(coordinator.calls, [('hold', send), ('release', send)]);
+      },
+    );
+
+    test('a request that fails after the mark keeps its proposal', () async {
+      final coordinator = _Coordinator();
+      final send = _send();
+      coordinator.slot.propose(send);
+      final taken = coordinator.slot.take()!;
+
+      await expectLater(
+        coordinator.slot.publish<void>(
+          taken,
+          () async => throw StateError('no relay answered'),
+        ),
+        throwsStateError,
+      );
+      expect(coordinator.calls, [('hold', send), ('mark', send)]);
+    });
+  });
 }

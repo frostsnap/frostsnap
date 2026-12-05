@@ -467,6 +467,8 @@ class _ChatPageBodyState extends State<ChatPageBody> {
       unsignedTx: send.unsignedTx,
     ),
     release: _releaseProposal,
+    startPublishing: (send) =>
+        coord.startPublishingRemoteProposal(unsignedTx: send.unsignedTx),
   );
   ({int index, String address})? _pendingReceiveAttachment;
 
@@ -2091,17 +2093,13 @@ class _ChatPageBodyState extends State<ChatPageBody> {
 
     try {
       if (pendingTx != null) {
-        final EventId requestId;
-        try {
-          requestId = await _handle!.sendSignRequest(
+        final requestId = await _composerSend.publish(
+          pendingTx,
+          () => _handle!.sendSignRequest(
             unsignedTx: pendingTx.unsignedTx,
             message: content,
-          );
-        } catch (_) {
-          // The request never went out, so nothing may hold its coins any longer.
-          _releaseProposal(pendingTx);
-          rethrow;
-        }
+          ),
+        );
         if (pendingTx.devices.isNotEmpty) {
           final signTask = wireSignTaskBitcoinTransaction(
             unsignedTx: pendingTx.unsignedTx,

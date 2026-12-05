@@ -1391,6 +1391,85 @@ fn proposals_hold_their_change_and_coins_until_the_transaction_is_out() {
         .is_none());
 }
 
+/// An app killed between building a send and sending its request leaves the send's proposal
+/// behind. The app lets go of such drafts as it starts, but keeps a proposal whose request was
+/// about to go out, since the request may have reached a relay.
+#[test]
+fn only_draft_proposals_are_let_go_after_a_restart() {
+    use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
+    use frostsnap_core::coordinator::remote_signing::RemoteSigningMutation;
+    use frostsnap_core::coordinator::Mutation;
+    use frostsnap_core::tweak::{BitcoinBip32Path, NormalIndex};
+
+    let mut env = TestEnv::default();
+    let mut rng = ChaCha20Rng::from_seed([13u8; 32]);
+    let purpose = KeyPurpose::Bitcoin(bitcoin::Network::Bitcoin);
+    let mut run =
+        RunSingleCoordinator::start_after_keygen_and_nonces(2, 2, &mut env, &mut rng, 1, purpose);
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let master_appkey = run
+        .coordinator
+        .get_frost_key(access_structure_ref.key_id)
+        .unwrap()
+        .complete_key
+        .master_appkey;
+    let send = |input: u32| {
+        let mut template = TransactionTemplate::new();
+        template.push_imaginary_owned_input(
+            LocalSpk {
+                master_appkey,
+                bip32_path: BitcoinBip32Path::external(NormalIndex::new(input).unwrap()),
+            },
+            bitcoin::Amount::from_sat(100_000),
+        );
+        let outpoint = template.inputs()[0].outpoint();
+        let id = RemoteSignSessionId::new(bitcoin::hashes::Hash::to_byte_array(template.txid()));
+        (id, outpoint, WireSignTask::BitcoinTransaction(template))
+    };
+    let (draft, draft_coin, draft_task) = send(0);
+    let (sent, sent_coin, sent_task) = send(1);
+    let (legacy, legacy_coin, legacy_task) = send(2);
+    run.coordinator
+        .propose_remote_sign(draft, access_structure_ref, draft_task);
+    run.coordinator
+        .propose_remote_sign(sent, access_structure_ref, sent_task);
+    run.coordinator.start_publishing_remote_proposal(sent);
+    // The app dies here and starts again. The marks come back with the proposals.
+    run.restart_coordinator();
+    // A proposal from a build that kept no drafts. Its request may be in the channel.
+    run.coordinator
+        .propose_remote_sign(legacy, access_structure_ref, legacy_task);
+    let staged = run.coordinator.take_staged_mutations();
+    run.coordinator_log
+        .extend(staged.into_iter().filter(|staged| {
+            !matches!(
+                staged.mutation,
+                Mutation::RemoteSigning(RemoteSigningMutation::DraftRemoteProposal { .. })
+            )
+        }));
+    let mut replayed = run.start_coordinator.clone();
+    for logged in &run.coordinator_log {
+        replayed.apply_mutation(logged.mutation.clone());
+    }
+    run.coordinator = replayed;
+    assert!(run
+        .coordinator
+        .reserved_remote_outpoints()
+        .contains(&draft_coin));
+
+    run.coordinator.forget_draft_remote_proposals();
+    assert_eq!(
+        run.coordinator.reserved_remote_outpoints(),
+        [sent_coin, legacy_coin].into(),
+        "the draft's coin is free again, and the other proposals still hold theirs"
+    );
+}
+
 /// A round that a device signed, or began to sign, pins the device to that round. The app asks
 /// before it starts signing a round, so a request whose round changed can't sign again.
 #[test]

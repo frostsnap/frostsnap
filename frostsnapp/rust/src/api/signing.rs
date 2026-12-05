@@ -964,6 +964,21 @@ impl Coordinator {
         })
     }
 
+    /// Ends the draft mark of our proposal of `unsigned_tx` just before its request goes out.
+    /// From then on the request may reach a relay even if the app dies or the send seems to fail,
+    /// so the proposal keeps holding its coins until the request is cancelled or the transaction
+    /// is out. Startup lets go only of proposals still marked as drafts.
+    #[frb(sync)]
+    pub fn start_publishing_remote_proposal(&self, unsigned_tx: &UnsignedTx) -> Result<()> {
+        let id = proposal_id(unsigned_tx);
+        let mut coordinator = self.0.coordinator.lock().unwrap();
+        let mut db = self.0.db.lock().unwrap();
+        coordinator.staged_mutate(&mut *db, |coordinator| {
+            coordinator.start_publishing_remote_proposal(id);
+            Ok(())
+        })
+    }
+
     /// Lets go of our proposal of `unsigned_tx` when its request never went out. An offer we
     /// made on someone else's request for the same transaction keeps its reservation.
     #[frb(sync)]

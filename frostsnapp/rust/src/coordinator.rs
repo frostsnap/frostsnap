@@ -185,7 +185,13 @@ impl FfiCoordinator {
         let mut db_ = db.lock().unwrap();
 
         event!(Level::DEBUG, "loading core coordinator");
-        let coordinator = Persisted::<FrostCoordinator>::new(&mut db_, ())?;
+        let mut coordinator = Persisted::<FrostCoordinator>::new(&mut db_, ())?;
+        // No chat composer holds a send yet, so a draft proposal was left behind by an app that
+        // stopped between building the send and sending its request. Its coins are free again.
+        coordinator.staged_mutate(&mut db_, |coordinator| {
+            coordinator.forget_draft_remote_proposals();
+            Ok(())
+        })?;
         event!(Level::DEBUG, "loading device names");
         let device_names = Persisted::<DeviceNames>::new(&mut db_, ())?;
         let genuine_check = match genuine_cert_key {
@@ -1858,6 +1864,84 @@ pub(crate) mod test {
         // The worker is never started, so no ports are ever polled.
         let usb_manager = UsbSerialManager::new(Box::new(DesktopSerial));
         Arc::new(FfiCoordinator::new(db, usb_manager, None).unwrap())
+    }
+
+    /// An app killed between building a send and sending its request finds the send's draft
+    /// proposal when it starts again, and lets go of the draft. A proposal whose request was about
+    /// to go out keeps holding its coin, since the request may have reached a relay.
+    #[test]
+    fn startup_lets_go_of_draft_proposals_only() {
+        use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
+        use frostsnap_core::coordinator::remote_signing::RemoteSignSessionId;
+        use frostsnap_core::schnorr_fun::fun::{g, G};
+        use frostsnap_core::tweak::{BitcoinBip32Path, NormalIndex};
+
+        let db = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+        let start = || {
+            FfiCoordinator::new(
+                db.clone(),
+                UsbSerialManager::new(Box::new(DesktopSerial)),
+                None,
+            )
+            .unwrap()
+        };
+        let master_appkey =
+            frostsnap_core::MasterAppkey::derive_from_rootkey(g!(42 * G).normalize());
+        let access_structure_ref = AccessStructureRef {
+            key_id: KeyId([3; 32]),
+            access_structure_id: frostsnap_core::AccessStructureId([4; 32]),
+        };
+        let send = |input: u32| {
+            let mut template = TransactionTemplate::new();
+            template.push_imaginary_owned_input(
+                LocalSpk {
+                    master_appkey,
+                    bip32_path: BitcoinBip32Path::external(NormalIndex::new(input).unwrap()),
+                },
+                bitcoin::Amount::from_sat(100_000),
+            );
+            let coin = template.inputs()[0].outpoint();
+            let id =
+                RemoteSignSessionId::new(bitcoin::hashes::Hash::to_byte_array(template.txid()));
+            (id, coin, WireSignTask::BitcoinTransaction(template))
+        };
+        let (draft, _, draft_task) = send(0);
+        let (sent, sent_coin, sent_task) = send(1);
+
+        let ffi = start();
+        {
+            let mut coordinator = ffi.coordinator.lock().unwrap();
+            let mut db = ffi.db.lock().unwrap();
+            coordinator
+                .staged_mutate(&mut *db, |coordinator| {
+                    coordinator.propose_remote_sign(draft, access_structure_ref, draft_task);
+                    coordinator.propose_remote_sign(sent, access_structure_ref, sent_task);
+                    coordinator.start_publishing_remote_proposal(sent);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            ffi.coordinator
+                .lock()
+                .unwrap()
+                .reserved_remote_outpoints()
+                .len(),
+            2
+        );
+        drop(ffi);
+
+        for _ in 0..2 {
+            let restarted = start();
+            assert_eq!(
+                restarted
+                    .coordinator
+                    .lock()
+                    .unwrap()
+                    .reserved_remote_outpoints(),
+                [sent_coin].into()
+            );
+        }
     }
 
     /// Runs `call` on another thread while this thread holds `coordinator`, as the worker does

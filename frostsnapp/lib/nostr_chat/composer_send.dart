@@ -20,13 +20,22 @@ typedef ComposerSend = ({
 /// hold and a release of one transaction that overlapped could leave a send in the composer
 /// whose coins nothing holds.
 class ComposerSendSlot {
-  ComposerSendSlot({required this.hold, required this.release});
+  ComposerSendSlot({
+    required this.hold,
+    required this.release,
+    required this.startPublishing,
+  });
 
   /// Persists the proposal that holds a send's coins, and throws when it can't.
   final void Function(ComposerSend send) hold;
 
   /// Lets go of a send's proposal.
   final void Function(ComposerSend send) release;
+
+  /// Persists that a send's request is about to go out, and throws when it can't. A proposal is
+  /// a draft until then, and the app lets go of drafts when it starts, since only a composer
+  /// that's gone could still have sent their requests.
+  final void Function(ComposerSend send) startPublishing;
 
   ComposerSend? _send;
 
@@ -48,6 +57,21 @@ class ComposerSendSlot {
     final send = _send;
     _send = null;
     return send;
+  }
+
+  /// Sends the request of a send taken out of the composer. The proposal is marked first,
+  /// because once the request starts to go out it may reach a relay, and a request in the
+  /// channel needs its coins held even across a restart. A send whose mark fails is still a
+  /// draft, so it lets go of its proposal and throws before [request] runs. A request that
+  /// fails after the mark keeps the proposal, since a relay may have taken the request anyway.
+  Future<T> publish<T>(ComposerSend send, Future<T> Function() request) async {
+    try {
+      startPublishing(send);
+    } catch (_) {
+      release(send);
+      rethrow;
+    }
+    return request();
   }
 
   /// Drops the send in the composer and lets go of its proposal.

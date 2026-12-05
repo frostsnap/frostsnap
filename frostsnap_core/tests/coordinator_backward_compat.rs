@@ -369,6 +369,12 @@ fn test_all_coordinator_mutations() {
         Mutation::RemoteSigning(RemoteSigningMutation::ForgetRemoteProposal {
             id: RemoteSignSessionId([9u8; 32]),
         }),
+        Mutation::RemoteSigning(RemoteSigningMutation::PublishingRemoteProposal {
+            id: RemoteSignSessionId([9u8; 32]),
+        }),
+        Mutation::RemoteSigning(RemoteSigningMutation::DraftRemoteProposal {
+            id: RemoteSignSessionId([9u8; 32]),
+        }),
     ];
 
     // Test each mutation
@@ -543,6 +549,18 @@ fn test_all_coordinator_mutations() {
                 assert_bincode_hex_eq!(
                     mutation,
                     "03060909090909090909090909090909090909090909090909090909090909090909"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::PublishingRemoteProposal { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "03070909090909090909090909090909090909090909090909090909090909090909"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::DraftRemoteProposal { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "03080909090909090909090909090909090909090909090909090909090909090909"
                 );
             }
         }
