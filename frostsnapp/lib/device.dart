@@ -6,6 +6,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/device_colors.dart';
 import 'package:frostsnap/genuine_badge.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -338,6 +339,10 @@ class _DeviceDetailsState extends State<DeviceDetails> {
   }
 
   void showEraseDialog(BuildContext context, DeviceId id) async {
+    // One erase at a time. A second tap before the dialog is up would start a
+    // second erase protocol, and only the newer one would hear the device
+    // confirm.
+    if (_eraseController != null) return;
     // Check if device is involved in any wallet with an active signing session
     final accessStructureRefs = coord.accessStructuresInvolvingDevice(
       deviceId: id,
@@ -371,6 +376,9 @@ class _DeviceDetailsState extends State<DeviceDetails> {
 
     _eraseConfirmed.value = false;
 
+    // The Cancel button's call into the coordinator, which the dialog waits for
+    // before it lets another erase start.
+    Future<void>? cancelling;
     late final FullscreenActionDialogController<void> controller;
     controller = FullscreenActionDialogController<void>(
       context: context,
@@ -440,7 +448,11 @@ class _DeviceDetailsState extends State<DeviceDetails> {
               : OutlinedButton(
                   child: Text('Cancel'),
                   onPressed: () async {
-                    await coord.sendCancel(id: id);
+                    // Ends the erase protocol, which closes its stream below,
+                    // and tells the device to cancel.
+                    final cancel = coord.cancelProtocol();
+                    cancelling = cancel;
+                    await cancel;
                     await controller.clearAllActionsNeeded();
                   },
                 ),
@@ -463,8 +475,14 @@ class _DeviceDetailsState extends State<DeviceDetails> {
     try {
       final stream = coord.eraseDevice(deviceId: id);
       String? removedFromWallet;
+      EraseDeviceState? endedEarly;
 
       await for (final state in stream) {
+        if (state == EraseDeviceState.disconnected ||
+            state == EraseDeviceState.notConnected) {
+          endedEarly = state;
+          break;
+        }
         if (state == EraseDeviceState.confirmed) {
           final accessStructureRefs = coord.accessStructuresInvolvingDevice(
             deviceId: id,
@@ -476,6 +494,41 @@ class _DeviceDetailsState extends State<DeviceDetails> {
           _eraseConfirmed.value = true;
           break;
         }
+      }
+
+      if (endedEarly != null) {
+        // The erase protocol is over. Clear the action so the dialog doesn't
+        // come back for it if the device reconnects.
+        await controller.clearAllActionsNeeded();
+        if (context.mounted) {
+          if (endedEarly == EraseDeviceState.disconnected) {
+            await _showEraseEndedEarlyDialog(
+              context,
+              title: 'Erase Interrupted',
+              message:
+                  'The device disconnected before it confirmed the erase. '
+                  'Reconnect it so it can finish. '
+                  'If it comes back as a new device asking for a name, it was erased. '
+                  'If it still shows its name, it was not erased.',
+            );
+          } else {
+            await _showEraseEndedEarlyDialog(
+              context,
+              title: 'Device Not Connected',
+              message:
+                  'The device was not connected, so nothing was erased. '
+                  'Connect it and try again.',
+            );
+          }
+        }
+        // A device that did erase comes back under a new id, so this page
+        // would wait for it forever. Leave it as the success path does,
+        // unless the device is back as itself.
+        if (mounted && _device == null) {
+          final route = ModalRoute.of(context);
+          if (route != null) leaveRoute(Navigator.of(context), route);
+        }
+        return;
       }
 
       // `Confirmed` means the device has *started* erasing, not finished.
@@ -493,15 +546,47 @@ class _DeviceDetailsState extends State<DeviceDetails> {
         await _showEraseSuccessDialog(context, removedFromWallet);
       }
       // Device is gone for good — close DeviceDetails itself so the user isn't
-      // left staring at the "waiting for device to connect" spinner.
+      // left staring at the "waiting for device to connect" spinner. Close
+      // anything left on top of it too, like the warning a back gesture
+      // brings up over the erase dialog.
       if (mounted) {
         final route = ModalRoute.of(context);
-        if (route?.isCurrent == true) Navigator.pop(context);
+        if (route != null) leaveRoute(Navigator.of(context), route);
       }
     } finally {
+      // The stream can close before the Cancel call returns. Hold the guard
+      // until it has, so a new erase can't start ahead of the old Cancel.
+      final pendingCancel = cancelling;
+      if (pendingCancel != null) await pendingCancel;
       if (_eraseController == controller) _eraseController = null;
       controller.dispose();
     }
+  }
+
+  Future<void> _showEraseEndedEarlyDialog(
+    BuildContext context, {
+    required String title,
+    required String message,
+  }) async {
+    final theme = Theme.of(context);
+    await showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        icon: Icon(
+          Icons.warning_rounded,
+          size: 48,
+          color: theme.colorScheme.error,
+        ),
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: Text('OK'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _showEraseSuccessDialog(

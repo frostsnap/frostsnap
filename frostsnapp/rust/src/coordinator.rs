@@ -641,11 +641,14 @@ impl FfiCoordinator {
     }
 
     pub(crate) fn start_protocol<P: UiProtocol + Send + 'static>(&self, mut protocol: P) {
+        // The worker applies each connection change to the device list and the stack while it
+        // holds `ui_stack` and then `device_list`. Taking them in that order here, and holding
+        // `ui_stack` until the protocol is on the stack, means no change lands between what the
+        // protocol is told is connected and it joining the stack to hear about the next one.
+        let mut stack = self.ui_stack.lock().unwrap();
         for device in self.device_list.lock().unwrap().devices() {
             protocol.connected(device.id, device.device_mode());
         }
-
-        let mut stack = self.ui_stack.lock().unwrap();
         stack.push(protocol);
     }
 
@@ -666,8 +669,8 @@ impl FfiCoordinator {
             if let Some(keygen_id) = keygen_id {
                 coordinator.MUTATE_NO_PERSIST().cancel_keygen(keygen_id);
             }
-            drop(ui_stack);
-            drop(coordinator);
+            // Queued while `ui_stack` is still held, so nothing a protocol started next sends can
+            // get ahead of it. The queue is unbounded, so this never blocks.
             self.usb_sender.send_cancel_all();
         }
     }
@@ -1532,6 +1535,51 @@ mod test {
     fn sub_key_events_takes_coordinator_first() {
         let ffi = ffi_coordinator();
         assert_takes_coordinator_first(&ffi, |ffi| ffi.sub_key_events(()));
+    }
+
+    /// The worker applies a connection change to the device list and the stack while it holds
+    /// `ui_stack`. A protocol started in the middle of that must learn who is connected after the
+    /// change, not before it: told the target is there just before it leaves, an erase would send
+    /// its request to nobody and wait forever.
+    #[test]
+    fn start_protocol_sees_a_disconnect_the_worker_is_applying() {
+        use frostsnap_coordinator::frostsnap_comms::Sha256Digest;
+        const TARGET: DeviceId = DeviceId([3; 33]);
+
+        let ffi = ffi_coordinator();
+        {
+            let mut device_list = ffi.device_list.lock().unwrap();
+            device_list.consume_manager_event(DeviceChange::Connected {
+                id: TARGET,
+                firmware_digest: Sha256Digest([0xab; 32]),
+                latest_firmware_digest: None,
+            });
+            device_list.consume_manager_event(DeviceChange::Registered {
+                id: TARGET,
+                name: "A".to_string(),
+            });
+        }
+
+        // The worker, part way through applying the target's disconnect.
+        let mut ui_stack = ffi.ui_stack.lock().unwrap();
+        let start = std::thread::spawn({
+            let ffi = ffi.clone();
+            move || ffi.erase_device(TARGET, ())
+        });
+        // Give `start_protocol` time to take whatever it takes before blocking on `ui_stack`.
+        std::thread::sleep(Duration::from_millis(200));
+        ffi.device_list
+            .lock()
+            .unwrap()
+            .consume_manager_event(DeviceChange::Disconnected { id: TARGET });
+        ui_stack.disconnected(TARGET);
+        drop(ui_stack);
+        start.join().unwrap();
+
+        assert!(
+            ffi.ui_stack.lock().unwrap().poll().is_empty(),
+            "sent the erase request to a device that had already left"
+        );
     }
 
     /// A subscriber gets the current state straight away and every update after it.

@@ -325,7 +325,8 @@ pub const fn default_electrum_server(network: bitcoin::Network) -> &'static str 
         bitcoin::Network::Testnet4 => "ssl://blackie.c3-soft.com:57010",
         bitcoin::Network::Regtest => "tcp://localhost:60401",
         // tcp:// because most public signet servers' SSL certs are rejected by rustls
-        // (old X.509 versions), and mempool.space's signet electrum is currently unreliable.
+        // (old X.509 versions). Not mempool.space's signet electrum, which caps each client at
+        // 100 subscriptions, fewer than one wallet needs.
         bitcoin::Network::Signet => "tcp://signet.musdomworks.com:50001",
         _ => panic!("Unknown network"),
     }
@@ -338,9 +339,11 @@ pub const fn default_backup_electrum_server(network: bitcoin::Network) -> &'stat
         bitcoin::Network::Bitcoin => "ssl://electrum.acinq.co:50002",
         bitcoin::Network::Testnet => "ssl://blockstream.info:993",
         bitcoin::Network::Testnet4 => "ssl://mempool.space:40002",
-        // Standard fallback: backend is currently down, but it has a valid cert and is
-        // expected to recover. The primary (musdom) is the signet server that works today.
-        bitcoin::Network::Signet => "ssl://mempool.space:60602",
+        // An ElectrumX that took 110 subscriptions from one client in a probe, over tcp:// like
+        // the primary since its SSL port has a self-signed cert. Not mempool.space's signet
+        // port, which refuses a client's 101st subscription when a fresh wallet already needs
+        // more than that (#217).
+        bitcoin::Network::Signet => "tcp://signet-electrumx.wakiyamap.dev:50001",
         bitcoin::Network::Regtest => "tcp://127.0.0.1:51001",
         _ => panic!("Unknown network"),
     }
@@ -768,6 +771,33 @@ mod test {
             },
         );
         ElectrumScriptHash::new(&spk)
+    }
+
+    /// mempool.space's signet electrum answers a client's 101st subscription with "subscription
+    /// limit reached (100 max per client)". A fresh wallet's two keychains already subscribe to
+    /// more scripts than that (104 at today's lookahead), so that server can never serve as the
+    /// signet backup (#217).
+    #[test]
+    fn a_fresh_wallet_subscribes_past_mempool_space_signet_cap() {
+        const MEMPOOL_SPACE_SIGNET_CAP: usize = 100;
+        let master_appkey =
+            MasterAppkey::derive_from_rootkey(Point::random(&mut rand::thread_rng()));
+        let mut tracker = DerivedSpkTracker::new(SUBSCRIPTION_LOOKAHEAD);
+        for account_keychain in [
+            BitcoinAccountKeychain::external(),
+            BitcoinAccountKeychain::internal(),
+        ] {
+            let keychain = (master_appkey, account_keychain);
+            let descriptor = descriptor_for_account_keychain(keychain, bitcoin::NetworkKind::Test);
+            tracker.insert_descriptor(keychain, descriptor, 0, []);
+        }
+
+        assert!(tracker.all_spk_hashes().count() > MEMPOOL_SPACE_SIGNET_CAP);
+        assert_eq!(
+            default_backup_electrum_server(bitcoin::Network::Signet),
+            "tcp://signet-electrumx.wakiyamap.dev:50001",
+            "the signet backup must take a whole wallet's subscriptions"
+        );
     }
 
     /// Pins the upstream contract `monitor_keychain` rides on (bdk_electrum_streaming >= 0.5.3):
