@@ -8,9 +8,12 @@ import 'package:frostsnap/genuine_badge.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/id_ext.dart';
+import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
+import 'package:frostsnap/stream_ext.dart';
 import 'package:frostsnap/theme.dart';
 
 import 'global.dart';
@@ -108,6 +111,22 @@ class _DeviceDetailsState extends State<DeviceDetails> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _replenishNonces(BuildContext context, DeviceId deviceId) async {
+    final nonceRequest = coord.createNonceRequest(devices: [deviceId]);
+    await MaybeFullscreenDialog.show<bool>(
+      context: context,
+      child: NonceReplenishDialog(
+        stream: coord
+            .replenishNonces(nonceRequest: nonceRequest, devices: [deviceId])
+            .toBehaviorSubject(),
+        onCancel: () {
+          coord.cancelProtocol();
+          Navigator.pop(context, false);
+        },
       ),
     );
   }
@@ -220,6 +239,10 @@ class _DeviceDetailsState extends State<DeviceDetails> {
           title: Text('Nonces'),
           subtitle: Text('$noncesAvailable'),
           leading: Icon(Icons.numbers_rounded),
+          trailing: TextButton(
+            onPressed: () => _replenishNonces(context, device.id),
+            child: Text('Replenish'),
+          ),
         ),
       if (!isEmpty)
         ListTile(

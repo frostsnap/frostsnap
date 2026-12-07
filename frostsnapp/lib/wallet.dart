@@ -15,6 +15,7 @@ import 'package:frostsnap/src/rust/api/backup_run.dart';
 import 'package:frostsnap/bitcoin_network_ext.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -29,6 +30,28 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet_stranded_coins.dart';
 import 'package:frostsnap/wallet_tx_details.dart';
 import 'package:rxdart/rxdart.dart';
+
+/// The nonce replenishment to run after restoring a wallet, or null when there
+/// is nothing connected to reconcile with.
+///
+/// A restore can reuse nonce streams the coordinator still holds, so this does
+/// not gate on fresh streams (`someNoncesRequested`): it replenishes every
+/// connected wallet device so a stale coordinator position gets corrected.
+/// Disconnected wallet devices are left out because the protocol can't finish
+/// while a requested device is absent.
+({List<DeviceId> devices, NonceRequest request})? restoreNonceReplenish(
+  Coordinator coordinator,
+  List<DeviceId> walletDevices,
+  List<DeviceId> connectedDevices,
+) {
+  final wallet = walletDevices.toSet();
+  final devices = connectedDevices.where(wallet.contains).toList();
+  if (devices.isEmpty) return null;
+  return (
+    devices: devices,
+    request: coordinator.createNonceRequest(devices: devices),
+  );
+}
 
 class Wallet {
   final SuperWallet superWallet;
@@ -153,27 +176,31 @@ class WalletHome extends StatelessWidget {
                   final accessStructure = coord.getAccessStructure(
                     asRef: accessStructureRef,
                   )!; // we just made this access structure
-                  final devices = accessStructure.devices();
-                  final nonceRequest = await coord.createNonceRequest(
-                    devices: devices,
+                  final replenish = restoreNonceReplenish(
+                    coord,
+                    accessStructure.devices(),
+                    coord
+                        .deviceListState()
+                        .devices
+                        .map((dev) => dev.id)
+                        .toList(),
                   );
-                  if (nonceRequest.someNoncesRequested()) {
-                    await MaybeFullscreenDialog.show<bool>(
-                      context: context,
-                      child: NonceReplenishDialog(
-                        stream: coord
-                            .replenishNonces(
-                              nonceRequest: nonceRequest,
-                              devices: devices,
-                            )
-                            .toBehaviorSubject(),
-                        onCancel: () {
-                          coord.cancelProtocol();
-                          Navigator.pop(context, false);
-                        },
-                      ),
-                    );
-                  }
+                  if (replenish == null) return;
+                  await MaybeFullscreenDialog.show<bool>(
+                    context: context,
+                    child: NonceReplenishDialog(
+                      stream: coord
+                          .replenishNonces(
+                            nonceRequest: replenish.request,
+                            devices: replenish.devices,
+                          )
+                          .toBehaviorSubject(),
+                      onCancel: () {
+                        coord.cancelProtocol();
+                        Navigator.pop(context, false);
+                      },
+                    ),
+                  );
                 },
               ),
             };

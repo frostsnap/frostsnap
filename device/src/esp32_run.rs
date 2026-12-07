@@ -602,10 +602,9 @@ impl<'a> DeviceLoop<'a> {
             if batch.do_work(&mut crypto.share_encryption()) {
                 log_and_redraw!(self.ui, "nonce batch finish");
                 let completed_batch = self.nonce_task_batch.take().unwrap();
-                let segments = completed_batch.into_segments();
                 self.outbox.push_back(DeviceSend::ToCoordinator(Box::new(
                     message::DeviceToCoordinatorMessage::Signing(
-                        message::signing::DeviceSigning::NonceResponse { segments },
+                        completed_batch.into_nonce_response(),
                     ),
                 )));
             }
