@@ -666,7 +666,6 @@ mod test {
                 backup: String::new(),
             },
             trusted,
-            db.clone(),
         )
     }
 

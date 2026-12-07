@@ -1,5 +1,5 @@
 pub mod chain_sync;
-mod handler_state;
+mod conn_loop;
 pub mod outgoing;
 pub mod psbt;
 pub mod send;

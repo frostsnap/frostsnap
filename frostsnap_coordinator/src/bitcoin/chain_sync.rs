@@ -1,4 +1,4 @@
-//! We keep chain at arms length from the rest of the code by only communicating through mpsc channels.
+//! We keep chain at arms length from the rest of the code by only communicating through channels.
 use anyhow::{anyhow, Result};
 pub use bdk_chain::spk_client::SyncRequest;
 use bdk_chain::{
@@ -7,32 +7,12 @@ use bdk_chain::{
     CheckPoint, ConfirmationBlockTime,
 };
 use bdk_electrum_streaming::{
-    electrum_streaming_client::request, run_async, AsyncReceiver, AsyncState, Cache,
-    DerivedSpkTracker, ReqCoord, Update,
+    electrum_streaming_client::request, AsyncState, Cache, DerivedSpkTracker, ReqCoord, Update,
 };
 use frostsnap_core::MasterAppkey;
-use futures::{
-    channel::{mpsc, oneshot},
-    executor::{block_on, block_on_stream},
-    select,
-    stream::FuturesUnordered,
-    FutureExt, StreamExt,
-};
-use futures::{pin_mut, select_biased};
-use std::{
-    collections::BTreeMap,
-    fmt::Debug,
-    ops::Deref,
-    sync::{
-        self,
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
-use tokio::io::AsyncWriteExt;
+use futures::{channel::mpsc, executor::block_on_stream, stream::FuturesUnordered};
+use std::{collections::BTreeMap, fmt::Debug, ops::Deref, sync};
 use tokio::sync::watch;
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{event, Level};
 
 use crate::persist::Persisted;
@@ -40,33 +20,16 @@ use crate::settings::ElectrumEnabled;
 use crate::Sink;
 
 use super::{
+    conn_loop::{self, ConnLoop},
     descriptor_for_account_keychain,
-    handler_state::{ConnectedTo, Establish, HandlerState},
-    status_tracker::ConnPhase,
+    status_tracker::SharedStatus,
     tofu::{
-        connection::{Conn, TargetServerReq},
-        trusted_certs::TrustedCertificates,
-        verifier::UntrustedCertificate,
+        connection::Conn,
+        trusted_certs::{TrustStore, TrustedCertificates},
+        verifier::{TofuError, UntrustedCertificate},
     },
     wallet::{CoordSuperWallet, KeychainId},
 };
-
-#[derive(Debug)]
-pub struct ReqAndResponse<I, O> {
-    request: I,
-    response: oneshot::Sender<O>,
-}
-
-impl<I: Send, O: Send> ReqAndResponse<I, O> {
-    pub fn new(request: I) -> (Self, oneshot::Receiver<O>) {
-        let (response, response_recv) = oneshot::channel();
-        (Self { request, response }, response_recv)
-    }
-
-    pub fn into_tuple(self) -> (I, oneshot::Sender<O>) {
-        (self.request, self.response)
-    }
-}
 
 /// Scripts past a keychain's frontier that we subscribe to on the server.
 ///
@@ -81,6 +44,7 @@ impl<I: Send, O: Send> ReqAndResponse<I, O> {
 ///
 /// [`LOOKAHEAD`]: super::wallet::LOOKAHEAD
 const SUBSCRIPTION_LOOKAHEAD: u32 = 50;
+const BROADCAST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub const SUPPORTED_NETWORKS: [bitcoin::Network; 4] = {
     use bitcoin::Network::*;
@@ -91,23 +55,6 @@ pub type SyncResponse = spk_client::SyncResponse<ConfirmationBlockTime>;
 pub type KeychainClient = bdk_electrum_streaming::AsyncClient<KeychainId>;
 pub type KeychainClientReceiver = bdk_electrum_streaming::AsyncReceiver<KeychainId>;
 
-/// The messages the client can send to the backend
-pub enum Message {
-    ChangeUrlReq(ReqAndResponse<TargetServerReq, Result<ConnectionResult>>),
-    SetStatusSink(Box<dyn Sink<ChainStatus>>),
-    /// Start the client loop (sent once when first sync request is made)
-    StartClient,
-    Reconnect,
-    TrustCertificate {
-        server_url: String,
-        certificate_der: Vec<u8>,
-    },
-    /// Connect to a specific server (primary or backup)
-    ConnectTo {
-        use_backup: bool,
-    },
-}
-
 /// Result of a connection attempt
 #[derive(Debug, Clone)]
 pub enum ConnectionResult {
@@ -116,26 +63,7 @@ pub enum ConnectionResult {
     Failed(String),
 }
 
-impl std::fmt::Display for Message {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Message::ChangeUrlReq(_) => write!(f, "Message::ChangeUrlReq"),
-            Message::SetStatusSink(_) => write!(f, "Message::SetStatusSink"),
-            Message::StartClient => write!(f, "Message::StartClient"),
-            Message::Reconnect => write!(f, "Message::Reconnect"),
-            Message::TrustCertificate { server_url, .. } => {
-                write!(f, "Message::TrustCertificate({})", server_url)
-            }
-            Message::ConnectTo { use_backup } => {
-                write!(f, "Message::ConnectTo(use_backup={})", use_backup)
-            }
-        }
-    }
-}
-
-/// The settings-derived desired state for connecting: which servers and whether enabled.
-/// This is the single source of truth shared (via a watch) from the api to the handler —
-/// the handler queries it and reacts to its change signal; there is no replica.
+/// The servers the settings choose and whether to use them.
 #[derive(Clone, Debug)]
 pub struct ElectrumConfig {
     pub enabled: ElectrumEnabled,
@@ -143,13 +71,47 @@ pub struct ElectrumConfig {
     pub backup: String,
 }
 
+/// Everything the connection loop acts on. It is the loop's only input, so every change of mind
+/// is a write here.
+#[derive(Clone, Debug)]
+pub(super) struct Desired {
+    pub(super) config: ElectrumConfig,
+    /// Connections are lazy: nothing is opened until the wallet first needs the chain.
+    pub(super) started: bool,
+    pub(super) reconnect: ReconnectRequest,
+}
+
+/// A request to drop the current session and connect again. A level value rather than an event,
+/// so that it can travel in the watch: the loop acts on each new `generation` once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReconnectRequest {
+    pub(super) generation: u64,
+    /// `Some` to try that server first (`true` = backup); `None` keeps the loop's own order.
+    pub(super) prefer_backup: Option<bool>,
+}
+
+impl Desired {
+    pub(super) fn new(config: ElectrumConfig) -> Self {
+        Self {
+            config,
+            started: false,
+            reconnect: ReconnectRequest::default(),
+        }
+    }
+
+    pub(super) fn should_connect(&self) -> bool {
+        self.started && self.config.enabled != ElectrumEnabled::None
+    }
+}
+
 /// Opaque API to the chain
 #[derive(Clone)]
 pub struct ChainClient {
-    req_sender: mpsc::UnboundedSender<Message>,
     client: KeychainClient,
-    connection_requested: Arc<AtomicBool>,
-    config_tx: watch::Sender<ElectrumConfig>,
+    genesis_hash: BlockHash,
+    desired: watch::Sender<Desired>,
+    status: SharedStatus,
+    trust: TrustStore,
 }
 
 impl ChainClient {
@@ -157,50 +119,63 @@ impl ChainClient {
         genesis_hash: BlockHash,
         config: ElectrumConfig,
         trusted_certificates: Persisted<TrustedCertificates>,
-        db: Arc<sync::Mutex<rusqlite::Connection>>,
     ) -> (Self, ConnectionHandler) {
-        let (req_sender, req_recv) = mpsc::unbounded();
         let (client, client_recv) = KeychainClient::new();
-        let (config_tx, config_rx) = watch::channel(config);
-        let cache = Cache::default();
+        let (desired, desired_rx) = watch::channel(Desired::new(config));
+        let status = SharedStatus::new(desired_rx.clone());
+        let trust = TrustStore::new(trusted_certificates);
         (
             Self {
-                req_sender,
                 client: client.clone(),
-                connection_requested: Arc::new(AtomicBool::new(false)),
-                config_tx,
+                genesis_hash,
+                desired,
+                status: status.clone(),
+                trust: trust.clone(),
             },
             ConnectionHandler {
-                req_recv,
-                client_recv,
-                cache,
                 client,
+                client_recv,
+                cache: Cache::default(),
                 genesis_hash,
-                trusted_certificates,
-                db,
-                config_rx,
+                desired: desired_rx,
+                status,
+                trust,
             },
         )
     }
 
-    pub fn check_and_set_electrum_server_url(
-        &self,
-        url: String,
-        is_backup: bool,
-    ) -> Result<ConnectionResult> {
-        self.start_client();
-        let (req, response) = ReqAndResponse::new(TargetServerReq { url, is_backup });
-        self.req_sender
-            .unbounded_send(Message::ChangeUrlReq(req))
-            .unwrap();
-        block_on(response)?
+    /// Check that `url` is an electrum server on our network, without touching the live
+    /// connection. Takes at most the connect timeout, whatever the connection is doing.
+    pub fn probe_electrum_server(&self, url: &str) -> Result<ConnectionResult> {
+        let certificates = self.trust.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let probe = Conn::new(
+            self.genesis_hash,
+            url,
+            conn_loop::CONNECT_TIMEOUT,
+            &certificates,
+        );
+        Ok(match rt.block_on(probe) {
+            Ok(_conn) => ConnectionResult::Success,
+            Err(TofuError::NotTrusted(cert)) => {
+                tracing::info!("Certificate not trusted for {}: {}", url, cert.fingerprint);
+                ConnectionResult::CertificatePromptNeeded(*cert)
+            }
+            Err(err @ TofuError::Other(_)) => {
+                let err = conn_loop::connection_error_message(&err);
+                tracing::error!("Failed to connect to {}: {}", url, err);
+                ConnectionResult::Failed(err)
+            }
+        })
     }
 
     /// Track `keychain` through `next_index` plus lookahead. Re-calling with a larger
     /// `next_index` widens the live subscription window in place (bdk_electrum_streaming
     /// >= 0.5.3); equal or smaller is a no-op, so the window never narrows.
     pub fn monitor_keychain(&self, keychain: KeychainId, next_index: u32) {
-        self.start_client();
+        self.start();
         let descriptor = descriptor_for_account_keychain(
             keychain,
             // this does not matter
@@ -211,11 +186,15 @@ impl ChainClient {
             .expect("must track keychain");
     }
 
+    /// Send `transaction` to the server a session is live on, over a connection of its own.
+    /// Fails at once when there is no live session, and within `BROADCAST_TIMEOUT` of
+    /// connecting otherwise: a broadcast is never queued to go out later. A server that received
+    /// the transaction before the failure may still relay it.
     pub fn broadcast(&self, transaction: bitcoin::Transaction) -> Result<bitcoin::Txid> {
-        self.start_client();
+        self.start();
         let txid = transaction.compute_txid();
-        event!(Level::DEBUG, "Broadcasting: {}", transaction.compute_txid());
-        block_on(self.client.send_request(request::BroadcastTx(transaction)))
+        event!(Level::DEBUG, "Broadcasting: {}", txid);
+        self.broadcast_on_its_own_connection(transaction)
             .inspect_err(|err| {
                 tracing::error!(
                     txid = txid.to_string(),
@@ -226,11 +205,43 @@ impl ChainClient {
             .inspect(|txid| tracing::info!(txid = txid.to_string(), "Successfully broadcasted tx"))
     }
 
+    fn broadcast_on_its_own_connection(
+        &self,
+        transaction: bitcoin::Transaction,
+    ) -> Result<bitcoin::Txid> {
+        let url = self
+            .status
+            .connected_url()
+            .ok_or_else(|| anyhow!("not connected to an Electrum server"))?;
+        let certificates = self.trust.snapshot();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let mut conn = Conn::new(
+                self.genesis_hash,
+                &url,
+                conn_loop::CONNECT_TIMEOUT,
+                &certificates,
+            )
+            .await
+            .map_err(|err| anyhow!(conn_loop::connection_error_message(&err)))?;
+            tokio::time::timeout(
+                BROADCAST_TIMEOUT,
+                conn.request(request::BroadcastTx(transaction)),
+            )
+            .await
+            .map_err(|_| {
+                anyhow!("{url} did not answer the broadcast within {BROADCAST_TIMEOUT:?}")
+            })?
+        })
+    }
+
     pub fn estimate_fee(
         &self,
         target_blocks: impl IntoIterator<Item = usize>,
     ) -> Result<BTreeMap<usize, bitcoin::FeeRate>> {
-        self.start_client();
+        self.start();
         use futures::FutureExt;
         block_on_stream(
             target_blocks
@@ -251,42 +262,50 @@ impl ChainClient {
     }
 
     pub fn set_status_sink(&self, sink: Box<dyn Sink<ChainStatus>>) {
-        self.req_sender
-            .unbounded_send(Message::SetStatusSink(sink))
-            .unwrap();
+        self.status.set_sink(sink);
     }
 
     pub fn reconnect(&self) {
-        self.req_sender.unbounded_send(Message::Reconnect).unwrap();
+        self.request_reconnect(None);
     }
 
-    pub fn trust_certificate(&self, server_url: String, certificate_der: Vec<u8>) {
-        self.req_sender
-            .unbounded_send(Message::TrustCertificate {
-                server_url,
-                certificate_der,
-            })
-            .unwrap();
+    pub fn trust_certificate(
+        &self,
+        db: &mut rusqlite::Connection,
+        server_url: &str,
+        certificate_der: Vec<u8>,
+    ) -> Result<()> {
+        self.trust.trust(db, server_url, certificate_der)
     }
 
-    fn start_client(&self) {
-        if !self.connection_requested.swap(true, Ordering::Relaxed) {
-            self.req_sender
-                .unbounded_send(Message::StartClient)
-                .unwrap();
-        }
+    fn start(&self) {
+        self.desired
+            .send_if_modified(|d| !std::mem::replace(&mut d.started, true));
+    }
+
+    fn request_reconnect(&self, prefer_backup: Option<bool>) {
+        self.desired.send_modify(|d| {
+            d.reconnect = ReconnectRequest {
+                generation: d.reconnect.generation.wrapping_add(1),
+                prefer_backup,
+            }
+        });
+    }
+
+    fn modify_config(&self, change: impl FnOnce(&mut ElectrumConfig)) {
+        self.desired.send_modify(|d| change(&mut d.config));
+        self.status.refresh();
     }
 
     pub fn set_urls(&self, primary: String, backup: String) {
-        self.config_tx.send_modify(|c| {
+        self.modify_config(|c| {
             c.primary = primary;
             c.backup = backup;
         });
     }
 
-    /// Update a single server url (used after a `ChangeUrlReq` probe succeeds).
     pub fn set_electrum_url(&self, url: String, is_backup: bool) {
-        self.config_tx.send_modify(|c| {
+        self.modify_config(|c| {
             if is_backup {
                 c.backup = url;
             } else {
@@ -296,14 +315,22 @@ impl ChainClient {
     }
 
     pub fn set_enabled(&self, enabled: ElectrumEnabled) {
-        self.config_tx.send_modify(|c| c.enabled = enabled);
+        self.modify_config(|c| c.enabled = enabled);
     }
 
     pub fn connect_to(&self, use_backup: bool) {
-        self.start_client();
-        self.req_sender
-            .unbounded_send(Message::ConnectTo { use_backup })
-            .unwrap();
+        self.start();
+        self.desired.send_if_modified(|d| {
+            if use_backup && d.config.enabled == ElectrumEnabled::PrimaryOnly {
+                tracing::warn!("Cannot connect to backup server when only primary is enabled");
+                return false;
+            }
+            d.reconnect = ReconnectRequest {
+                generation: d.reconnect.generation.wrapping_add(1),
+                prefer_backup: Some(use_backup),
+            };
+            true
+        });
     }
 }
 
@@ -341,12 +368,11 @@ pub const fn default_backup_electrum_server(network: bitcoin::Network) -> &'stat
 pub struct ConnectionHandler {
     client: KeychainClient,
     client_recv: KeychainClientReceiver,
-    req_recv: mpsc::UnboundedReceiver<Message>,
     cache: Cache,
     genesis_hash: BlockHash,
-    trusted_certificates: Persisted<TrustedCertificates>,
-    db: Arc<sync::Mutex<rusqlite::Connection>>,
-    config_rx: watch::Receiver<ElectrumConfig>,
+    desired: watch::Receiver<Desired>,
+    status: SharedStatus,
+    trust: TrustStore,
 }
 
 impl ConnectionHandler {
@@ -392,31 +418,29 @@ impl ConnectionHandler {
             move || Self::handle_wallet_updates(super_wallet, update_recv, update_action)
         });
 
-        let handler = HandlerState::new(
-            self.genesis_hash,
-            self.config_rx.clone(),
-            self.trusted_certificates,
-            self.db,
-        );
+        rt.block_on(self.into_conn_loop(chain_tip, update_sender).run());
+    }
 
-        let electrum_state = AsyncState::<KeychainId>::new(
-            ReqCoord::new(rand::random::<u32>()),
-            self.cache,
-            DerivedSpkTracker::new(SUBSCRIPTION_LOOKAHEAD),
-            chain_tip,
-        );
-
-        let mut conn_loop = ConnLoop {
-            handler,
+    fn into_conn_loop(
+        self,
+        chain_tip: CheckPoint,
+        update_sender: mpsc::UnboundedSender<Update<KeychainId>>,
+    ) -> ConnLoop {
+        ConnLoop {
+            genesis_hash: self.genesis_hash,
+            desired: self.desired,
+            status: self.status,
+            trust: self.trust,
             client: self.client,
-            req_recv: self.req_recv,
             client_recv: self.client_recv,
             update_sender,
-            electrum_state,
-            config_rx: self.config_rx,
-        };
-
-        rt.block_on(conn_loop.drive());
+            electrum_state: AsyncState::<KeychainId>::new(
+                ReqCoord::new(rand::random::<u32>()),
+                self.cache,
+                DerivedSpkTracker::new(SUBSCRIPTION_LOOKAHEAD),
+                chain_tip,
+            ),
+        }
     }
 
     fn handle_wallet_updates<SW, F>(
@@ -451,281 +475,6 @@ impl ConnectionHandler {
     }
 }
 
-/// The next state for the connection driver. Each variant is handled by one method that
-/// awaits exactly the events meaningful in that state and returns the next `Next`, so the
-/// connection lifecycle is an explicit state machine rather than a loop with flags.
-enum Next {
-    /// Not started or disabled: park without opening a socket (lazy).
-    Idle,
-    /// Try to establish a connection (with primary→backup failover).
-    Connect,
-    /// Service a live connection.
-    Service(Conn, ConnectedTo),
-    /// Wait before the next connect attempt. `failover` rotates away from the failed server
-    /// (`was_on_backup`) first, so we don't tight-loop on a server that can't serve us.
-    Backoff { failover: bool, was_on_backup: bool },
-    /// The control channel closed: stop the loop.
-    Stop,
-}
-
-/// Owns the connection loop's working state for the lifetime of the runtime and drives it as a
-/// state machine. `HandlerState` holds connection policy (which server, enabled, status,
-/// certs); `ConnLoop` holds the live I/O plumbing plus the handler.
-struct ConnLoop {
-    handler: HandlerState,
-    client: KeychainClient,
-    req_recv: mpsc::UnboundedReceiver<Message>,
-    client_recv: KeychainClientReceiver,
-    update_sender: mpsc::UnboundedSender<Update<KeychainId>>,
-    electrum_state: AsyncState<KeychainId>,
-    config_rx: watch::Receiver<ElectrumConfig>,
-}
-
-impl ConnLoop {
-    const PING_DELAY: Duration = Duration::from_secs(21);
-    const PING_TIMEOUT: Duration = Duration::from_secs(3);
-
-    async fn drive(&mut self) {
-        let mut next = Next::Idle;
-        loop {
-            next = match next {
-                Next::Idle => self.idle().await,
-                Next::Connect => self.connect().await,
-                Next::Service(conn, info) => self.service(conn, info).await,
-                Next::Backoff {
-                    failover,
-                    was_on_backup,
-                } => self.backoff(failover, was_on_backup).await,
-                Next::Stop => return,
-            };
-        }
-    }
-
-    /// Park until we should connect, staying responsive to control messages and config
-    /// changes. No socket is opened here, so connections stay lazy.
-    async fn idle(&mut self) -> Next {
-        if self.handler.should_connect() {
-            return Next::Connect;
-        }
-        // Entering the parked state: this is the single funnel for "not connecting", so
-        // asserting Idle here also recovers the status after a disable that interrupted an
-        // in-flight connect (which left the phase on Connecting).
-        self.handler.status.set_phase(ConnPhase::Idle);
-        while !self.handler.should_connect() {
-            select_biased! {
-                msg_opt = self.req_recv.next() => match msg_opt {
-                    Some(msg) => { self.handler.handle_msg(msg).await; }
-                    None => return Next::Stop,
-                },
-                res = self.config_rx.changed().fuse() => match res {
-                    Ok(()) => self.handler.on_config_changed(),
-                    Err(_) => return Next::Stop,
-                },
-            }
-        }
-        Next::Connect
-    }
-
-    /// Establish a connection. The single place that decides whether to connect at all: when
-    /// disabled it parks (`Idle`). The attempt (incl. primary→backup failover) is raced ONLY
-    /// against the config watch — never `req_recv` — so a benign control message can't cancel
-    /// an in-flight connect. A connect failure becomes a `Backoff` (not an in-line sleep).
-    async fn connect(&mut self) -> Next {
-        if !self.handler.should_connect() {
-            return Next::Idle;
-        }
-        match self.handler.establish(&mut self.config_rx).await {
-            Establish::Connected(conn, info) => Next::Service(conn, info),
-            Establish::Retry => Next::Backoff {
-                failover: false,
-                was_on_backup: false,
-            },
-            Establish::TargetChanged => {
-                // Re-emit status (urls may have changed); re-evaluate from the top — the new
-                // target may be disabled, a different server, etc.
-                self.handler.on_config_changed();
-                Next::Idle
-            }
-            Establish::Closed => Next::Stop,
-        }
-    }
-
-    /// Service a live connection until it ends, then tear it down (status + socket shutdown)
-    /// before returning. The return value encodes *why* it ended and *what next*: a graceful
-    /// stop or deliberate reconnect → `Connect`; a session failure (sync error / ping timeout)
-    /// → `Backoff` with failover; a disable → `Idle`.
-    async fn service(&mut self, mut conn: Conn, info: ConnectedTo) -> Next {
-        let Self {
-            handler,
-            client,
-            req_recv,
-            client_recv,
-            update_sender,
-            electrum_state,
-            config_rx,
-        } = self;
-
-        let next = {
-            let conn_fut =
-                Self::run_connection(&mut conn, electrum_state, client_recv, update_sender).fuse();
-            let ping_fut = async {
-                loop {
-                    tokio::time::sleep(Self::PING_DELAY).await;
-
-                    let req_fut = client.send_request(request::Ping).fuse();
-                    let req_timeout_fut = tokio::time::sleep(Self::PING_TIMEOUT).fuse();
-                    pin_mut!(req_fut);
-                    pin_mut!(req_timeout_fut);
-                    select! {
-                        result = req_fut => {
-                            if let Err(err) = result {
-                                return err;
-                            }
-                            tracing::trace!("Received pong from server");
-                        },
-                        _ = req_timeout_fut => {
-                            return anyhow!("Timeout waiting for pong");
-                        },
-                    }
-                }
-            }
-            .fuse();
-            pin_mut!(conn_fut);
-            pin_mut!(ping_fut);
-
-            loop {
-                select_biased! {
-                    msg_opt = req_recv.next() => {
-                        let msg = match msg_opt {
-                            Some(msg) => msg,
-                            None => break Next::Stop,
-                        };
-                        tracing::info!(msg = msg.to_string(), "Handling message");
-                        let should_reconnect = handler.handle_msg(msg).await;
-
-                        if !handler.should_connect() {
-                            tracing::info!("Electrum disabled");
-                            break Next::Idle;
-                        }
-                        if should_reconnect {
-                            tracing::info!("Breaking connection loop due to reconnect request");
-                            break Next::Connect;
-                        }
-                    }
-                    res = config_rx.changed().fuse() => {
-                        if res.is_err() {
-                            break Next::Stop;
-                        }
-                        // Always re-emit status (displayed urls may have changed), but only tear
-                        // down the live connection if the change affects the server we're on — a
-                        // change to the other slot (e.g. toggling the backup while on the
-                        // primary) leaves it untouched.
-                        handler.on_config_changed();
-                        if handler.reconnect_needed(info.on_backup, &info.url) {
-                            tracing::info!("Breaking connection loop: config change affects the current server");
-                            break Next::Connect;
-                        }
-                    }
-                    err = ping_fut => {
-                        tracing::error!(error = err.to_string(), "Failed to keep connection alive");
-                        break Next::Backoff { failover: true, was_on_backup: info.on_backup };
-                    },
-                    res = conn_fut => {
-                        break match res {
-                            Ok(()) => {
-                                tracing::info!("Connection service stopped gracefully");
-                                Next::Connect
-                            }
-                            Err(err) => {
-                                // `{err:#}` keeps the cause chain on one line without anyhow's
-                                // backtrace dump.
-                                tracing::warn!(error = format!("{err:#}"), "Connection service failed");
-                                Next::Backoff { failover: true, was_on_backup: info.on_backup }
-                            }
-                        };
-                    },
-                }
-            }
-        };
-
-        // The control channel closed: stop without touching status (the app is going away).
-        if matches!(next, Next::Stop) {
-            return Next::Stop;
-        }
-
-        // Leaving the connection: assert the phase from the authoritative predicate (disabled
-        // → Idle, else Disconnected) before the socket shutdown, so the UI never lingers on a
-        // stale Connected while the socket closes. We don't infer it from `next`: a disable
-        // arrives as a config change that maps to Next::Connect, the same as a same-server
-        // reconnect, so `next` can't tell them apart.
-        if handler.should_connect() {
-            handler.status.set_disconnected();
-        } else {
-            handler.status.set_phase(ConnPhase::Idle);
-        }
-        let shutdown_result = match conn {
-            Conn::Tcp((rh, wh)) => rh.unsplit(wh).shutdown().await,
-            Conn::Ssl((rh, wh)) => rh.unsplit(wh).shutdown().await,
-        };
-        tracing::info!(result = ?shutdown_result, "Connection shutdown");
-        next
-    }
-
-    /// Wait before the next connect attempt, interruptibly. On a session failure (`failover`),
-    /// rotate to the other server first.
-    async fn backoff(&mut self, failover: bool, was_on_backup: bool) -> Next {
-        // Between attempts we are disconnected (will retry). The service teardown already
-        // asserted this on the failover path; on the connect-failure path the phase is still
-        // Connecting, so assert it here. Deduped, so the redundant case is silent.
-        self.handler.status.set_disconnected();
-        if failover {
-            self.handler.prefer_other_server(was_on_backup);
-        }
-        select_biased! {
-            res = self.config_rx.changed().fuse() => match res {
-                Ok(()) => self.handler.on_config_changed(),
-                Err(_) => return Next::Stop,
-            },
-            _ = tokio::time::sleep(HandlerState::RECONNECT_DELAY).fuse() => {}
-        }
-        Next::Connect
-    }
-
-    /// Run the sync loop with an established connection. `Ok` is a graceful stop; `Err` is a
-    /// session failure (e.g. the server passed the connectivity probe but rejected the real
-    /// sync) — `service` turns that into a failover `Backoff`.
-    async fn run_connection(
-        conn: &mut Conn,
-        state: &mut AsyncState<KeychainId>,
-        client_recv: &mut AsyncReceiver<KeychainId>,
-        update_sender: &mut mpsc::UnboundedSender<Update<KeychainId>>,
-    ) -> Result<()> {
-        let conn_result = match conn {
-            Conn::Tcp((read_half, write_half)) => {
-                run_async(
-                    state,
-                    update_sender,
-                    client_recv,
-                    read_half.compat(),
-                    write_half.compat_write(),
-                )
-                .await
-            }
-            Conn::Ssl((read_half, write_half)) => {
-                run_async(
-                    state,
-                    update_sender,
-                    client_recv,
-                    read_half.compat(),
-                    write_half.compat_write(),
-                )
-                .await
-            }
-        };
-        conn_result.map(|_| ())
-    }
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChainStatus {
     pub primary_url: String,
@@ -749,6 +498,8 @@ mod test {
     use bdk_electrum_streaming::electrum_streaming_client::ElectrumScriptHash;
     use frostsnap_core::schnorr_fun::fun::Point;
     use frostsnap_core::tweak::{BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     fn spk_hash_at(keychain: KeychainId, index: u32) -> ElectrumScriptHash {
         let spk = crate::bitcoin::peek_spk(
@@ -808,5 +559,479 @@ mod test {
             Some((keychain, 900)),
             "the window must never narrow"
         );
+    }
+
+    struct StatusChannel(sync::Mutex<std::sync::mpsc::Sender<ChainStatus>>);
+
+    impl Sink<ChainStatus> for StatusChannel {
+        fn send(&self, state: ChainStatus) {
+            let _ = self.0.lock().unwrap().send(state);
+        }
+    }
+
+    /// Async test servers on their own runtime thread, stopped when dropped.
+    struct Servers {
+        stop: Option<futures::channel::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Servers {
+        fn drop(&mut self) {
+            drop(self.stop.take());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn start_servers<T, Fut>(make: impl FnOnce() -> Fut + Send + 'static) -> (T, Servers)
+    where
+        T: Send + 'static,
+        Fut: std::future::Future<Output = T>,
+    {
+        let (made_tx, made_rx) = std::sync::mpsc::channel();
+        let (stop, stopped) = futures::channel::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                made_tx.send(make().await).unwrap();
+                let _ = stopped.await;
+            })
+        });
+        let made = made_rx.recv().unwrap();
+        (
+            made,
+            Servers {
+                stop: Some(stop),
+                thread: Some(thread),
+            },
+        )
+    }
+
+    struct LiveLoop {
+        client: ChainClient,
+        statuses: std::sync::mpsc::Receiver<ChainStatus>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    fn live_loop(enabled: ElectrumEnabled, primary: String, backup: String) -> LiveLoop {
+        live_loop_after(enabled, primary, backup, |_| {})
+    }
+
+    fn live_loop_after(
+        enabled: ElectrumEnabled,
+        primary: String,
+        backup: String,
+        before_the_loop_runs: impl FnOnce(&ChainClient),
+    ) -> LiveLoop {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let certs =
+            Persisted::<TrustedCertificates>::new(&mut db, bitcoin::Network::Signet).unwrap();
+        let genesis = conn_loop::tests::signet_genesis();
+        let (client, handler) = ChainClient::new(
+            genesis,
+            ElectrumConfig {
+                enabled,
+                primary,
+                backup,
+            },
+            certs,
+        );
+        let (status_tx, statuses) = std::sync::mpsc::channel();
+        client.set_status_sink(Box::new(StatusChannel(sync::Mutex::new(status_tx))));
+        before_the_loop_runs(&client);
+        let thread = std::thread::spawn(move || {
+            let (update_sender, _update_recv) = mpsc::unbounded();
+            let chain_tip = CheckPoint::new(bdk_chain::BlockId {
+                height: 0,
+                hash: genesis,
+            });
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(handler.into_conn_loop(chain_tip, update_sender).run());
+        });
+        LiveLoop {
+            client,
+            statuses,
+            thread,
+        }
+    }
+
+    impl LiveLoop {
+        fn wait_for(&self, within: Duration, what: &str, pred: impl Fn(&ChainStatus) -> bool) {
+            let deadline = std::time::Instant::now() + within;
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                match self.statuses.recv_timeout(left) {
+                    Ok(status) if pred(&status) => return,
+                    Ok(_) => {}
+                    Err(_) => panic!("status never became {what} within {within:?}"),
+                }
+            }
+        }
+
+        fn broadcast_within(&self, within: Duration) -> Result<bitcoin::Txid> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn({
+                let client = self.client.clone();
+                move || {
+                    let _ = tx.send(client.broadcast(bitcoin::Transaction {
+                        version: bitcoin::transaction::Version::TWO,
+                        lock_time: bitcoin::absolute::LockTime::ZERO,
+                        input: vec![],
+                        output: vec![],
+                    }));
+                }
+            });
+            rx.recv_timeout(within)
+                .unwrap_or_else(|_| panic!("the broadcast was not answered within {within:?}"))
+        }
+
+        fn probe_within(&self, url: &str, within: Duration) -> ConnectionResult {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn({
+                let client = self.client.clone();
+                let url = url.to_string();
+                move || {
+                    let result = client.probe_electrum_server(&url);
+                    let _ = tx.send(result);
+                }
+            });
+            rx.recv_timeout(within)
+                .unwrap_or_else(|_| panic!("the probe of {url} was not answered within {within:?}"))
+                .unwrap()
+        }
+    }
+
+    fn connected_to(url: &str, on_backup: bool) -> impl Fn(&ChainStatus) -> bool + '_ {
+        move |s| {
+            s.state == ChainStatusState::Connected
+                && s.on_backup == on_backup
+                && (if on_backup {
+                    &s.backup_url
+                } else {
+                    &s.primary_url
+                }) == url
+        }
+    }
+
+    /// The v0.4.1 settings hang: with both configured servers unreachable, a server edit made in
+    /// settings is answered and applied.
+    #[test]
+    fn server_edit_applies_while_every_server_is_failing() {
+        let ((primary, backup, healthy), _servers) = start_servers(|| async {
+            (
+                conn_loop::tests::refused_url().await,
+                conn_loop::tests::refused_url().await,
+                conn_loop::tests::spawn_fake_signet_server().await,
+            )
+        });
+        let live = live_loop(ElectrumEnabled::All, primary, backup);
+
+        live.client.start();
+        live.wait_for(Duration::from_secs(10), "Disconnected", |s| {
+            s.state == ChainStatusState::Disconnected
+        });
+
+        let probe = live.probe_within(&healthy, Duration::from_secs(10));
+        assert!(matches!(probe, ConnectionResult::Success), "{probe:?}");
+
+        live.client.set_electrum_url(healthy.clone(), false);
+        live.wait_for(
+            conn_loop::RECONNECT_DELAY,
+            "Connected to the edited server",
+            connected_to(&healthy, false),
+        );
+    }
+
+    /// The probe doesn't wait for the loop even mid-connect, where the loop is busy for up to
+    /// two connect timeouts.
+    #[test]
+    fn probe_answers_while_the_loop_is_stuck_connecting() {
+        let ((primary, backup, healthy), _servers) = start_servers(|| async {
+            (
+                conn_loop::tests::spawn_hanging_server().await,
+                conn_loop::tests::spawn_hanging_server().await,
+                conn_loop::tests::spawn_fake_signet_server().await,
+            )
+        });
+        let live = live_loop(ElectrumEnabled::All, primary, backup);
+
+        live.client.start();
+        live.wait_for(Duration::from_secs(2), "Connecting", |s| {
+            s.state == ChainStatusState::Connecting
+        });
+
+        let probe = live.probe_within(&healthy, conn_loop::CONNECT_TIMEOUT / 5);
+        assert!(matches!(probe, ConnectionResult::Success), "{probe:?}");
+    }
+
+    #[test]
+    fn choosing_the_backup_mid_connect_takes_effect_at_once() {
+        let ((primary, backup), _servers) = start_servers(|| async {
+            (
+                conn_loop::tests::spawn_hanging_server().await,
+                conn_loop::tests::spawn_fake_signet_server().await,
+            )
+        });
+        let live = live_loop(ElectrumEnabled::All, primary, backup.clone());
+
+        live.client.start();
+        live.wait_for(Duration::from_secs(2), "Connecting to the primary", |s| {
+            s.state == ChainStatusState::Connecting && !s.on_backup
+        });
+
+        live.client.connect_to(true);
+        live.wait_for(
+            conn_loop::CONNECT_TIMEOUT / 5,
+            "Connected to the backup",
+            connected_to(&backup, true),
+        );
+    }
+
+    #[test]
+    fn disabling_mid_connect_parks_at_once() {
+        let ((primary, backup), _servers) = start_servers(|| async {
+            (
+                conn_loop::tests::spawn_hanging_server().await,
+                conn_loop::tests::spawn_hanging_server().await,
+            )
+        });
+        let live = live_loop(ElectrumEnabled::All, primary, backup);
+
+        live.client.start();
+        live.wait_for(Duration::from_secs(2), "Connecting", |s| {
+            s.state == ChainStatusState::Connecting
+        });
+
+        live.client.set_enabled(ElectrumEnabled::None);
+        live.wait_for(conn_loop::CONNECT_TIMEOUT / 5, "Idle", |s| {
+            s.state == ChainStatusState::Idle
+        });
+    }
+
+    #[test]
+    fn opens_no_connection_before_start_or_while_disabled() {
+        let ((url, accepted), _servers) =
+            start_servers(conn_loop::tests::spawn_counting_signet_server);
+        let live = live_loop(ElectrumEnabled::All, url.clone(), url.clone());
+
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "connected before start");
+
+        live.client.set_enabled(ElectrumEnabled::None);
+        live.client.start();
+        live.client.reconnect();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "connected while disabled"
+        );
+
+        live.client.set_enabled(ElectrumEnabled::All);
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected once enabled",
+            connected_to(&url, false),
+        );
+    }
+
+    /// The #508 regression: changing the slot we are not on must not disturb the session.
+    #[test]
+    fn changing_the_other_slot_leaves_the_session_alone() {
+        let (((primary, primary_accepted), backup, other_backup), _servers) =
+            start_servers(|| async {
+                (
+                    conn_loop::tests::spawn_counting_signet_server().await,
+                    conn_loop::tests::spawn_fake_signet_server().await,
+                    conn_loop::tests::spawn_fake_signet_server().await,
+                )
+            });
+        let live = live_loop(ElectrumEnabled::All, primary.clone(), backup);
+
+        live.client.start();
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected to the primary",
+            connected_to(&primary, false),
+        );
+        let sessions = primary_accepted.load(Ordering::SeqCst);
+
+        live.client.set_enabled(ElectrumEnabled::PrimaryOnly);
+        live.client.set_electrum_url(other_backup.clone(), true);
+        live.client.set_enabled(ElectrumEnabled::All);
+        std::thread::sleep(Duration::from_millis(500));
+
+        assert_eq!(primary_accepted.load(Ordering::SeqCst), sessions);
+        let after: Vec<ChainStatus> = live.statuses.try_iter().collect();
+        assert!(
+            after.iter().all(|s| s.state == ChainStatusState::Connected),
+            "{:?}",
+            after.iter().map(|s| s.state).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            after.last().map(|s| s.backup_url.as_str()),
+            Some(other_backup.as_str())
+        );
+    }
+
+    #[test]
+    fn reconnect_replaces_a_healthy_session() {
+        let ((url, accepted), _servers) =
+            start_servers(conn_loop::tests::spawn_counting_signet_server);
+        let live = live_loop(ElectrumEnabled::PrimaryOnly, url.clone(), url.clone());
+
+        live.client.start();
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected",
+            connected_to(&url, false),
+        );
+        let sessions = accepted.load(Ordering::SeqCst);
+
+        live.client.reconnect();
+        live.wait_for(Duration::from_secs(2), "Disconnected", |s| {
+            s.state == ChainStatusState::Disconnected
+        });
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected again",
+            connected_to(&url, false),
+        );
+        assert!(accepted.load(Ordering::SeqCst) > sessions);
+    }
+
+    #[test]
+    fn a_session_the_server_ends_fails_over_and_backs_off() {
+        let (((primary, primary_accepts), (backup, backup_accepts)), _servers) =
+            start_servers(|| async {
+                (
+                    conn_loop::tests::spawn_closing_signet_server().await,
+                    conn_loop::tests::spawn_closing_signet_server().await,
+                )
+            });
+        let live = live_loop(ElectrumEnabled::All, primary.clone(), backup);
+
+        live.client.start();
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected to the primary",
+            connected_to(&primary, false),
+        );
+        let deadline = std::time::Instant::now() + 4 * conn_loop::RECONNECT_DELAY;
+        while primary_accepts.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let primary_accepts = primary_accepts.lock().unwrap().clone();
+        let backup_accepts = backup_accepts.lock().unwrap().clone();
+        assert!(
+            primary_accepts.len() >= 2 && !backup_accepts.is_empty(),
+            "expected primary, backup, primary; primary {primary_accepts:?}, backup {backup_accepts:?}"
+        );
+        let (first, retry, other) = (primary_accepts[0], primary_accepts[1], backup_accepts[0]);
+        assert!(
+            first < other && other < retry,
+            "the primary was retried before the backup was tried"
+        );
+        assert!(
+            other - first >= conn_loop::RECONNECT_DELAY,
+            "the backup was tried {:?} after the primary's session ended, without backing off",
+            other - first
+        );
+        assert!(
+            retry - other >= conn_loop::RECONNECT_DELAY,
+            "the primary was retried {:?} after the backup's session ended, without backing off",
+            retry - other
+        );
+    }
+
+    #[test]
+    fn a_broadcast_while_disconnected_is_refused_and_never_sent_later() {
+        let ((dead, (server, broadcasts)), _servers) = start_servers(|| async {
+            (
+                conn_loop::tests::refused_url().await,
+                conn_loop::tests::spawn_broadcast_recording_signet_server().await,
+            )
+        });
+        let live = live_loop(ElectrumEnabled::PrimaryOnly, dead.clone(), dead);
+        live.client.start();
+        live.wait_for(Duration::from_secs(2), "Disconnected", |s| {
+            s.state == ChainStatusState::Disconnected
+        });
+
+        assert!(live.broadcast_within(Duration::from_secs(1)).is_err());
+
+        live.client.set_electrum_url(server.clone(), false);
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected",
+            connected_to(&server, false),
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            broadcasts.lock().unwrap().is_empty(),
+            "the refused broadcast reached the server once it connected"
+        );
+
+        live.broadcast_within(Duration::from_secs(2)).unwrap();
+        assert_eq!(broadcasts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn choosing_the_backup_before_the_loop_runs_takes_effect() {
+        let ((primary, backup), _servers) = start_servers(|| async {
+            (
+                conn_loop::tests::spawn_fake_signet_server().await,
+                conn_loop::tests::spawn_fake_signet_server().await,
+            )
+        });
+        let live = live_loop_after(ElectrumEnabled::All, primary, backup.clone(), |client| {
+            client.connect_to(true)
+        });
+
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected to the backup",
+            connected_to(&backup, true),
+        );
+    }
+
+    #[test]
+    fn the_loop_stops_when_every_client_is_gone() {
+        let live = live_loop(
+            ElectrumEnabled::All,
+            "tcp://127.0.0.1:1".into(),
+            "tcp://127.0.0.1:1".into(),
+        );
+        drop(live.client);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !live.thread.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the loop kept running with no client"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn should_connect_requires_started_and_enabled() {
+        let mut desired = Desired::new(ElectrumConfig {
+            enabled: ElectrumEnabled::All,
+            primary: "tcp://p:1".into(),
+            backup: "tcp://b:1".into(),
+        });
+        assert!(!desired.should_connect(), "not started");
+        desired.started = true;
+        assert!(desired.should_connect());
+        desired.config.enabled = ElectrumEnabled::None;
+        assert!(!desired.should_connect(), "disabled");
     }
 }

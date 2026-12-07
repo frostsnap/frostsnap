@@ -26,8 +26,6 @@ import 'package:frostsnap/wallet.dart';
 import 'package:glowy_borders/glowy_borders.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-const BROADCAST_TIMEOUT = Duration(seconds: 3);
-
 /// What a signing screen needs, in the two shapes it comes in.
 ///
 /// Both carry the transaction being signed, non-null. A mode enum beside nullable fields put
@@ -901,7 +899,6 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     var broadcastError = '';
     final broadcasted = await walletCtx.wallet.superWallet
         .broadcastTx(masterAppkey: walletCtx.masterAppkey, tx: tx)
-        .timeout(BROADCAST_TIMEOUT)
         .then<bool>(
           (_) => ssid != null,
           onError: (e) {
@@ -1106,9 +1103,7 @@ Future<void> rebroadcastAction(
 }) async {
   final walletCtx = WalletContext.of(context)!;
   try {
-    await walletCtx.superWallet
-        .rebroadcast(txid: txid)
-        .timeout(BROADCAST_TIMEOUT);
+    await walletCtx.superWallet.rebroadcast(txid: txid);
   } catch (e) {
     showErrorSnackbar(context, 'Failed to rebroadcast transaction: $e');
   }
