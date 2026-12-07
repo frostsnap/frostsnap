@@ -3,11 +3,12 @@ use bdk_chain::{bitcoin, rusqlite_impl::migrate_schema};
 use rusqlite::params;
 use rustls_pki_types::CertificateDer;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::verifier::CertificateExt;
 
-use crate::persist::Persist;
+use crate::persist::{Persist, Persisted};
 
 #[derive(Clone, Debug)]
 pub struct TrustedCertificate {
@@ -291,6 +292,49 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
     }
 }
 
+/// The trust store shared by everything that connects: the connection loop and the settings probe
+/// read snapshots of it, and trusting a certificate writes it through to the database.
+#[derive(Clone)]
+pub struct TrustStore {
+    certificates: Arc<Mutex<Persisted<TrustedCertificates>>>,
+}
+
+impl TrustStore {
+    pub fn new(certificates: Persisted<TrustedCertificates>) -> Self {
+        Self {
+            certificates: Arc::new(Mutex::new(certificates)),
+        }
+    }
+
+    pub fn snapshot(&self) -> TrustedCertificates {
+        (**self.certificates.lock().unwrap()).clone()
+    }
+
+    /// Trust `certificate_der` for the host of `server_url`, persisting it before returning.
+    pub fn trust(
+        &self,
+        db: &mut rusqlite::Connection,
+        server_url: &str,
+        certificate_der: Vec<u8>,
+    ) -> Result<()> {
+        let host = host_of(server_url).to_string();
+        tracing::info!(host, "Trusting certificate");
+        let mut certificates = self.certificates.lock().unwrap();
+        certificates.mutate2(db, |certificates, update| {
+            certificates.add_certificate(certificate_der.into(), host, update);
+            Ok(())
+        })
+    }
+}
+
+fn host_of(server_url: &str) -> &str {
+    let addr = server_url
+        .split_once("://")
+        .map(|(_, addr)| addr)
+        .unwrap_or(server_url);
+    addr.split_once(':').map(|(host, _)| host).unwrap_or(addr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +467,36 @@ mod tests {
 
         // Test removing non-existent certificate
         assert!(!store.apply_mutation(&remove_mutation));
+    }
+
+    #[test]
+    fn trusting_a_certificate_is_visible_at_once_and_survives_a_reload() -> Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        let certificates =
+            Persisted::<TrustedCertificates>::new(&mut db, bitcoin::Network::Signet)?;
+        let store = TrustStore::new(certificates);
+        let cert = create_test_cert();
+
+        store.trust(&mut db, "ssl://electrum.example:50002", cert.to_vec())?;
+
+        assert_eq!(
+            store
+                .snapshot()
+                .get_certificate_for_server("electrum.example"),
+            Some(&cert)
+        );
+        let reloaded = TrustedCertificates::load(&mut db, bitcoin::Network::Signet)?;
+        assert_eq!(
+            reloaded.get_certificate_for_server("electrum.example"),
+            Some(&cert)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trust_is_keyed_by_host_alone() {
+        assert_eq!(host_of("ssl://electrum.example:50002"), "electrum.example");
+        assert_eq!(host_of("electrum.example:50002"), "electrum.example");
+        assert_eq!(host_of("electrum.example"), "electrum.example");
     }
 }

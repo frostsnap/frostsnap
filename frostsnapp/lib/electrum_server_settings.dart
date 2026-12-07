@@ -238,7 +238,14 @@ class ServerListTile extends StatelessWidget {
   }
 }
 
-enum _EditServerState { input, connecting, certificate, success, failure }
+enum _EditServerState {
+  input,
+  connecting,
+  saving,
+  certificate,
+  success,
+  failure,
+}
 
 class EditServerDialog extends StatefulWidget {
   final BitcoinNetwork network;
@@ -261,6 +268,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
   _EditServerState _state = _EditServerState.input;
   String? _errorMessage;
   UntrustedCertificate? _certificateInfo;
+  int _attempts = 0;
 
   @override
   void initState() {
@@ -274,21 +282,63 @@ class _EditServerDialogState extends State<EditServerDialog> {
     super.dispose();
   }
 
-  Future<void> _connect() async {
+  Future<void> _connect() => _attempt((settings, url) async {
+    return settings.probeElectrumServer(network: widget.network, url: url);
+  });
+
+  Future<void> _acceptCertificate() async {
+    final certificate = _certificateInfo;
+    if (certificate == null) return;
+    await _attempt((settings, url) async {
+      await settings.trustElectrumCertificate(
+        network: widget.network,
+        serverUrl: url,
+        certificate: certificate.certificateDer,
+      );
+      return settings.probeElectrumServer(network: widget.network, url: url);
+    });
+  }
+
+  // Cancel and dismissal can't stop a probe already running in Rust, so each attempt is numbered
+  // and only the current one may go on. Saving is the commit point: once it is sent it can't be
+  // withdrawn, so from then on the dialog offers no Cancel and can't be dismissed.
+  Future<void> _attempt(
+    Future<ConnectionResult> Function(Settings settings, String url) probe,
+  ) async {
+    final attempt = ++_attempts;
+    final settings = SettingsContext.of(context)!.settings;
+    final url = _controller.text;
     setState(() {
       _state = _EditServerState.connecting;
       _errorMessage = null;
     });
 
     try {
-      final settingsCtx = SettingsContext.of(context)!;
-      final result = await settingsCtx.settings.checkAndSetElectrumServer(
-        network: widget.network,
-        url: _controller.text,
-        isBackup: widget.isBackup,
-      );
-      await _handleResult(result);
+      final result = await probe(settings, url);
+      if (!_isCurrent(attempt)) return;
+      switch (result) {
+        case ConnectionResult_Success():
+          setState(() => _state = _EditServerState.saving);
+          await settings.setElectrumServer(
+            network: widget.network,
+            url: url,
+            isBackup: widget.isBackup,
+          );
+          if (!_isCurrent(attempt)) return;
+          setState(() => _state = _EditServerState.success);
+        case ConnectionResult_CertificatePromptNeeded(:final field0):
+          setState(() {
+            _state = _EditServerState.certificate;
+            _certificateInfo = field0;
+          });
+        case ConnectionResult_Failed(:final field0):
+          setState(() {
+            _state = _EditServerState.failure;
+            _errorMessage = field0;
+          });
+      }
     } catch (e) {
+      if (!_isCurrent(attempt)) return;
       setState(() {
         _state = _EditServerState.failure;
         _errorMessage = e.toString();
@@ -296,53 +346,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
     }
   }
 
-  Future<void> _handleResult(ConnectionResult result) async {
-    switch (result) {
-      case ConnectionResult_Success():
-        setState(() {
-          _state = _EditServerState.success;
-        });
-        break;
-
-      case ConnectionResult_CertificatePromptNeeded(:final field0):
-        setState(() {
-          _state = _EditServerState.certificate;
-          _certificateInfo = field0;
-        });
-        break;
-
-      case ConnectionResult_Failed(:final field0):
-        setState(() {
-          _state = _EditServerState.failure;
-          _errorMessage = field0;
-        });
-        break;
-    }
-  }
-
-  Future<void> _acceptCertificate() async {
-    if (_certificateInfo == null) return;
-
-    setState(() {
-      _state = _EditServerState.connecting;
-    });
-
-    try {
-      final settingsCtx = SettingsContext.of(context)!;
-      final result = await settingsCtx.settings.acceptCertificateAndRetry(
-        network: widget.network,
-        serverUrl: _controller.text,
-        certificate: _certificateInfo!.certificateDer,
-        isBackup: widget.isBackup,
-      );
-      await _handleResult(result);
-    } catch (e) {
-      setState(() {
-        _state = _EditServerState.failure;
-        _errorMessage = e.toString();
-      });
-    }
-  }
+  bool _isCurrent(int attempt) => mounted && attempt == _attempts;
 
   void _rejectCertificate() {
     setState(() {
@@ -366,6 +370,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
   }
 
   void _cancel() {
+    _attempts++;
     setState(() {
       _state = _EditServerState.input;
     });
@@ -376,29 +381,35 @@ class _EditServerDialogState extends State<EditServerDialog> {
 
   @override
   Widget build(BuildContext context) {
-    return Dialog(
-      constraints: dialogConstraints,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
-            child: Text(
-              _title,
-              style: Theme.of(context).textTheme.headlineSmall,
+    return PopScope(
+      canPop: _state != _EditServerState.saving,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _attempts++;
+      },
+      child: Dialog(
+        constraints: dialogConstraints,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+              child: Text(
+                _title,
+                style: Theme.of(context).textTheme.headlineSmall,
+              ),
             ),
-          ),
-          Flexible(
-            child: AnimatedSwitcher(
-              duration: Durations.medium4,
-              transitionBuilder: (child, animation) {
-                return FadeTransition(opacity: animation, child: child);
-              },
-              child: _buildContent(),
+            Flexible(
+              child: AnimatedSwitcher(
+                duration: Durations.medium4,
+                transitionBuilder: (child, animation) {
+                  return FadeTransition(opacity: animation, child: child);
+                },
+                child: _buildContent(),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -408,7 +419,9 @@ class _EditServerDialogState extends State<EditServerDialog> {
       case _EditServerState.input:
         return _buildInputContent();
       case _EditServerState.connecting:
-        return _buildConnectingContent();
+        return _buildConnectingContent(cancellable: true);
+      case _EditServerState.saving:
+        return _buildConnectingContent(cancellable: false);
       case _EditServerState.certificate:
         return _buildCertificateContent();
       case _EditServerState.success:
@@ -439,7 +452,7 @@ class _EditServerDialogState extends State<EditServerDialog> {
     );
   }
 
-  Widget _buildConnectingContent() {
+  Widget _buildConnectingContent({required bool cancellable}) {
     final theme = Theme.of(context);
 
     return DialogContentWithActions(
@@ -460,7 +473,12 @@ class _EditServerDialogState extends State<EditServerDialog> {
           ),
         ],
       ),
-      actions: [TextButton(onPressed: _cancel, child: const Text('Cancel'))],
+      actions: [
+        TextButton(
+          onPressed: cancellable ? _cancel : null,
+          child: const Text('Cancel'),
+        ),
+      ],
     );
   }
 
