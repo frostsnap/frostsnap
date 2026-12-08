@@ -7,7 +7,6 @@ import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/hex.dart';
 import 'package:frostsnap/secure_key_provider.dart';
 import 'package:frostsnap/settings.dart';
-import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/threshold_selector.dart';
 import 'package:frostsnap/network_advanced_options.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -784,13 +783,18 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
                         Navigator.pop(dialogContext, asRef);
                       }
                     } catch (e) {
+                      // Whatever failed, this keygen is over. The devices step
+                      // shows any device that did save as already holding a key.
+                      await coord.cancelProtocol();
                       if (dialogContext.mounted) {
                         Navigator.pop(dialogContext, null);
                       }
                       if (context.mounted) {
-                        showErrorSnackbar(
+                        _controller.back(context);
+                        showErrorDialog(
                           context,
-                          'Failed to finalize keygen: $e',
+                          title: const Text("Wallet wasn't created"),
+                          content: Text(displayExceptionMessage(e)),
                         );
                       }
                     }
