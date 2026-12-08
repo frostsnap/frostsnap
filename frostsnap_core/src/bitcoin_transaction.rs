@@ -4,7 +4,7 @@ use bitcoin::{
     consensus::Encodable,
     hashes::{sha256d, Hash},
     key::TweakedPublicKey,
-    sighash::SighashCache,
+    sighash::{SighashCache, TapSighashType},
     OutPoint, Script, ScriptBuf, TapSighash, TxOut, Txid,
 };
 
@@ -163,14 +163,18 @@ impl<S> TransactionTemplate<S> {
     pub fn iter_sighash(&self) -> impl Iterator<Item = TapSighash> {
         let tx = self.to_rust_bitcoin_tx();
         let mut sighash_cache = SighashCache::new(tx);
-        let schnorr_sighashty = bitcoin::sighash::TapSighashType::Default;
         let prevouts = self.inputs.iter().map(Input::txout).collect::<Vec<_>>();
+        let sighash_types = self
+            .inputs
+            .iter()
+            .map(Input::sighash_type)
+            .collect::<Vec<_>>();
         (0..self.inputs.len()).map(move |i| {
             sighash_cache
                 .taproot_key_spend_signature_hash(
                     i,
                     &bitcoin::sighash::Prevouts::All(&prevouts),
-                    schnorr_sighashty,
+                    sighash_types[i],
                 )
                 .expect("inputs are right length")
         })
@@ -212,6 +216,7 @@ impl TransactionTemplate<Unscoped> {
             owner: SpkOwner::Foreign(txout.script_pubkey.clone()),
             value: txout.value.to_sat(),
             sequence: input.sequence,
+            sighash_type: SighashType::Default,
         })
     }
     pub fn push_owned_input(
@@ -227,8 +232,15 @@ impl TransactionTemplate<Unscoped> {
             owner: SpkOwner::Local(owner),
             value: txout.value.to_sat(),
             sequence: input.sequence,
+            sighash_type: SighashType::Default,
         });
         Ok(())
+    }
+
+    /// Sets the sighash type an owned input was asked to sign with. Only `from_psbt` calls this:
+    /// every other builder signs `SIGHASH_DEFAULT`. The index must already name an input.
+    pub fn set_input_sighash_type(&mut self, index: usize, sighash_type: SighashType) {
+        self.inputs[index].sighash_type = sighash_type;
     }
 
     pub fn push_imaginary_owned_input(&mut self, owner: LocalSpk, value: bitcoin::Amount) {
@@ -318,7 +330,14 @@ impl TransactionTemplate<ScopedTo> {
 
         for (i, input) in self.inputs.iter().enumerate() {
             if input.owner().local_owner().is_some() {
-                tx.input[i].witness.push([0u8; 64]);
+                // A non-default sighash type adds a one-byte type suffix to the signature, so
+                // the witness element is 65 bytes rather than 64.
+                let sig_len = if input.sighash_type() == TapSighashType::Default {
+                    64
+                } else {
+                    65
+                };
+                tx.input[i].witness.push(vec![0u8; sig_len]);
             } else {
                 return None;
             }
@@ -391,7 +410,7 @@ impl TransactionTemplate<ScopedTo> {
     ) -> Result<bitcoin::Transaction, SignatureCountMismatch> {
         let mut tx = self.to_rust_bitcoin_tx();
         for (i, signature) in self.signatures_by_input_index(signatures)? {
-            tx.input[i].witness = signature_witness(signature);
+            tx.input[i].witness = signature_witness(signature, self.inputs[i].sighash_type());
         }
         Ok(tx)
     }
@@ -599,11 +618,14 @@ impl core::fmt::Display for SignatureCountMismatch {
 impl std::error::Error for SignatureCountMismatch {}
 
 /// A key-path taproot spend witness, which is what every input this wallet owns uses.
-pub fn signature_witness(signature: &EncodedSignature) -> bitcoin::Witness {
+pub fn signature_witness(
+    signature: &EncodedSignature,
+    sighash_type: TapSighashType,
+) -> bitcoin::Witness {
     let signature = bitcoin::taproot::Signature {
         signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&signature.0)
             .expect("a schnorr signature is 64 bytes"),
-        sighash_type: bitcoin::sighash::TapSighashType::Default,
+        sighash_type,
     };
     bitcoin::Witness::from_slice(&[signature.to_vec()])
 }
@@ -626,6 +648,27 @@ impl core::fmt::Display for SpkDoesntMatchPathError {
 #[cfg(feature = "std")]
 impl std::error::Error for SpkDoesntMatchPathError {}
 
+/// The sighash types this wallet will sign with.
+///
+/// A tiny enum rather than `TapSighashType` so the wire only ever carries the two types we can
+/// honour: a coordinator cannot ask the device to sign e.g. `SIGHASH_NONE`, whose signature
+/// would not commit to the outputs the device was shown. Encoded as one byte.
+#[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SighashType {
+    Default,
+    All,
+}
+
+impl SighashType {
+    /// The Taproot sighash type this names, which is the one we sign and witness with.
+    pub fn tap_sighash_type(self) -> TapSighashType {
+        match self {
+            SighashType::Default => TapSighashType::Default,
+            SighashType::All => TapSighashType::All,
+        }
+    }
+}
+
 #[derive(bincode::Decode, bincode::Encode, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Input {
     #[bincode(with_serde)]
@@ -634,6 +677,10 @@ pub struct Input {
     owner: SpkOwner,
     #[bincode(with_serde)]
     sequence: bitcoin::Sequence,
+    /// The sighash type the signer is asked to commit with. Defaulted by every builder except
+    /// `from_psbt`, which copies it from the PSBT. Only inputs we own are ever signed, but a
+    /// foreign input still carries a value so the field has no "unset" state over the wire.
+    sighash_type: SighashType,
 }
 
 impl Input {
@@ -653,6 +700,10 @@ impl Input {
 
     pub fn owner(&self) -> &SpkOwner {
         &self.owner
+    }
+
+    pub fn sighash_type(&self) -> TapSighashType {
+        self.sighash_type.tap_sighash_type()
     }
 }
 
