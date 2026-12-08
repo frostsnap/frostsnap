@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use crate::{Completion, Sink, UiProtocol};
 use frostsnap_comms::CoordinatorSendMessage;
@@ -15,6 +16,9 @@ pub struct KeyGen {
     state: KeyGenState,
     keygen_messages: Vec<CoordinatorSendMessage>,
     send_cancel_to_all: bool,
+    /// Devices told to finalize that haven't yet reported their share saved, and who to tell
+    /// once they all have.
+    awaiting_saved: Option<(BTreeSet<DeviceId>, SyncSender<BTreeSet<DeviceId>>)>,
 }
 
 impl KeyGen {
@@ -35,6 +39,7 @@ impl KeyGen {
             },
             keygen_messages: vec![],
             send_cancel_to_all: false,
+            awaiting_saved: None,
         };
 
         if !currently_connected.is_superset(&begin_keygen.devices()) {
@@ -62,9 +67,21 @@ impl KeyGen {
     }
 
     fn abort(&mut self, reason: String, send_cancel_to_all: bool) {
+        if let Some((waiting, sender)) = self.awaiting_saved.take() {
+            // Nothing to report if every device had saved: the slot already holds that.
+            let _ = sender.try_send(waiting);
+        }
         self.state.aborted = Some(reason);
         self.send_cancel_to_all = send_cancel_to_all;
         self.emit_state();
+    }
+
+    /// The receiver gets the devices that haven't saved their share: none once every device has,
+    /// or the ones still outstanding if the keygen aborts first.
+    pub fn await_devices_saved(&mut self) -> Receiver<BTreeSet<DeviceId>> {
+        let (sender, receiver) = sync_channel(1);
+        self.awaiting_saved = Some((self.state.devices.iter().copied().collect(), sender));
+        receiver
     }
 
     pub fn keygen_finalized(&mut self, as_ref: AccessStructureRef) {
@@ -135,8 +152,18 @@ impl UiProtocol for KeyGen {
         core::mem::take(&mut self.keygen_messages)
     }
 
+    fn name_saved(&mut self, id: DeviceId) {
+        if let Some((waiting, sender)) = &mut self.awaiting_saved {
+            if waiting.remove(&id) && waiting.is_empty() {
+                let _ = sender.try_send(BTreeSet::new());
+            }
+        }
+    }
+
     fn disconnected(&mut self, id: frostsnap_core::DeviceId) {
-        if self.state.devices.contains(&id) {
+        // A device that has saved its share can be unplugged while the others are still saving.
+        let saved = matches!(&self.awaiting_saved, Some((waiting, _)) if !waiting.contains(&id));
+        if self.state.devices.contains(&id) && !saved {
             event!(
                 Level::ERROR,
                 id = id.to_string(),
@@ -171,4 +198,61 @@ pub struct KeyGenState {
     pub finished: Option<AccessStructureRef>,
     pub aborted: Option<String>,
     pub keygen_id: KeygenId,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frostsnap_core::{device::KeyPurpose, schnorr_fun::fun::Point};
+    use rand::{rngs::StdRng, SeedableRng};
+    use std::sync::mpsc::TryRecvError;
+
+    fn keygen() -> (KeyGen, Vec<DeviceId>) {
+        let mut rng = StdRng::seed_from_u64(0);
+        let devices: Vec<DeviceId> = (0..2)
+            .map(|_| DeviceId::new(Point::random(&mut rng)))
+            .collect();
+        let begin = BeginKeygen::new(
+            devices.clone(),
+            2,
+            "test".into(),
+            KeyPurpose::Test,
+            &mut rng,
+        );
+        let keygen = KeyGen::new(
+            (),
+            &mut FrostCoordinator::new(),
+            devices.iter().copied().collect(),
+            begin,
+            &mut rng,
+        );
+        assert!(keygen.state.aborted.is_none());
+        (keygen, devices)
+    }
+
+    #[test]
+    fn waits_for_every_device_to_save_its_share() {
+        let (mut keygen, devices) = keygen();
+        // devices also send their name on connecting, which says nothing about this keygen
+        keygen.name_saved(devices[0]);
+        let saved = keygen.await_devices_saved();
+        keygen.name_saved(devices[1]);
+        keygen.disconnected(devices[1]);
+        assert_eq!(saved.try_recv(), Err(TryRecvError::Empty));
+        keygen.name_saved(devices[0]);
+        assert_eq!(saved.try_recv(), Ok(BTreeSet::new()));
+
+        keygen.disconnected(devices[0]);
+        assert!(keygen.is_complete().is_none());
+    }
+
+    #[test]
+    fn a_disconnect_before_every_share_is_saved_aborts() {
+        let (mut keygen, devices) = keygen();
+        let saved = keygen.await_devices_saved();
+        keygen.name_saved(devices[0]);
+        keygen.disconnected(devices[1]);
+        assert_eq!(saved.try_recv(), Ok([devices[1]].into()));
+        assert!(keygen.state.aborted.is_some());
+    }
 }

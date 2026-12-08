@@ -820,12 +820,12 @@ impl StateMachineTest for HappyPathTest {
             }
             Transition::CKeygenConfirm { keygen_id } => {
                 if env.coordinator_keygen_acks.remove(&keygen_id) {
-                    let send_finalize_keygen = run
-                        .coordinator
-                        .finalize_keygen(keygen_id, TEST_ENCRYPTION_KEY, rng)
-                        .unwrap();
-                    let access_structure_ref = send_finalize_keygen.access_structure_ref;
+                    let send_finalize_keygen = run.coordinator.finalize_keygen(keygen_id).unwrap();
                     run.extend(send_finalize_keygen);
+                    let access_structure_ref = run
+                        .coordinator
+                        .persist_keygen(keygen_id, TEST_ENCRYPTION_KEY, rng)
+                        .unwrap();
                     finished_keygens.push(access_structure_ref);
                 } else {
                     panic!("CKeygenConfirm for non-existent keygen");
