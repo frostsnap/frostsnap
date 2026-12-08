@@ -47,6 +47,7 @@ impl KeyGen {
 
         if !currently_connected.is_superset(&begin_keygen.devices()) {
             self_.abort("A selected device was disconnected".into(), false);
+            return self_;
         }
 
         for &id in &begin_keygen.devices_in_order {
@@ -226,8 +227,9 @@ mod tests {
         format!("device {i}").as_str().try_into().unwrap()
     }
 
-    /// Starts a 2-of-2 keygen in which only the first `named` devices have a name.
-    fn keygen(named: usize) -> (KeyGen, Vec<DeviceId>) {
+    /// Starts a 2-of-2 keygen in which only the first `named` devices have a name and only the
+    /// first `connected` are plugged in.
+    fn keygen(named: usize, connected: usize) -> (KeyGen, Vec<DeviceId>) {
         let mut rng = StdRng::seed_from_u64(0);
         let devices: Vec<DeviceId> = (0..2)
             .map(|_| DeviceId::new(Point::random(&mut rng)))
@@ -248,7 +250,7 @@ mod tests {
         let keygen = KeyGen::new(
             (),
             &mut FrostCoordinator::new(),
-            devices.iter().copied().collect(),
+            devices.iter().take(connected).copied().collect(),
             begin,
             &names,
             &mut rng,
@@ -258,7 +260,7 @@ mod tests {
 
     #[test]
     fn every_device_is_sent_its_name_before_the_keygen_begins() {
-        let (mut keygen, devices) = keygen(2);
+        let (mut keygen, devices) = keygen(2, 2);
         assert!(keygen.state.aborted.is_none());
         let messages = keygen.poll();
         for (i, id) in devices.iter().enumerate() {
@@ -278,7 +280,7 @@ mod tests {
 
     #[test]
     fn a_keygen_with_an_unnamed_device_does_not_begin() {
-        let (mut keygen, _) = keygen(1);
+        let (mut keygen, _) = keygen(1, 2);
         assert!(keygen.state.aborted.is_some());
         assert!(!keygen
             .poll()
@@ -287,8 +289,15 @@ mod tests {
     }
 
     #[test]
+    fn a_keygen_with_a_disconnected_device_does_not_begin() {
+        let (mut keygen, _) = keygen(2, 1);
+        assert!(keygen.state.aborted.is_some());
+        assert!(keygen.poll().is_empty());
+    }
+
+    #[test]
     fn waits_for_every_device_to_save_its_share() {
-        let (mut keygen, devices) = keygen(2);
+        let (mut keygen, devices) = keygen(2, 2);
         // devices also send their name on connecting, which says nothing about this keygen
         keygen.name_saved(devices[0]);
         let saved = keygen.await_devices_saved();
@@ -304,7 +313,7 @@ mod tests {
 
     #[test]
     fn a_disconnect_before_every_share_is_saved_aborts() {
-        let (mut keygen, devices) = keygen(2);
+        let (mut keygen, devices) = keygen(2, 2);
         let saved = keygen.await_devices_saved();
         keygen.name_saved(devices[0]);
         keygen.disconnected(devices[1]);
