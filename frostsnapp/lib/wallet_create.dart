@@ -711,12 +711,18 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
     setState(() => _keygenInFlight = true);
     try {
       final participants = _controller.deviceSetup.participants.toList();
+      final names = _controller.deviceSetup.names;
+      final deviceNames = [
+        for (final id in participants)
+          if (names[id] case final name?) DeviceNameCommit(id: id, name: name),
+      ];
       final stream = coord
           .generateNewKey(
             threshold: form.threshold!,
             devices: participants,
             keyName: form.name!,
             network: form.network,
+            deviceNames: deviceNames,
           )
           .toBehaviorSubject();
 
@@ -749,13 +755,6 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
           }
 
           if (!state.allAcks) continue;
-
-          final names = _controller.deviceSetup.names;
-          final deviceNames = [
-            for (final id in state.devices)
-              if (names[id] case final name?)
-                DeviceNameCommit(id: id, name: name),
-          ];
 
           // The "Final check" dialog owns the finalize itself: tapping Yes
           // shows an in-button spinner while it saves to devices, then pops

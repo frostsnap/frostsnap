@@ -21,10 +21,9 @@ pub struct _KeyGenState {
     pub keygen_id: KeygenId,
 }
 
-/// A device-name commit handed to `finalize_keygen` so the coordinator can persist the
-/// user-typed name locally at the same moment it sends the keygen-finalize message to the
-/// device. Names for non-participants of the current keygen are silently dropped on the
-/// Rust side; empty / whitespace-only / over-long names are validated per entry and skipped.
+/// A device's user-typed name. `generate_new_key` sends it to the device, which saves it with
+/// its share, and `finalize_keygen` persists it locally. Names for non-participants of the
+/// current keygen are silently dropped on the Rust side.
 pub struct DeviceNameCommit {
     pub id: DeviceId,
     pub name: String,
@@ -37,6 +36,7 @@ impl super::coordinator::Coordinator {
         devices: Vec<DeviceId>,
         key_name: String,
         network: BitcoinNetwork,
+        device_names: Vec<DeviceNameCommit>,
         event_stream: StreamSink<KeyGenState>,
     ) -> Result<()> {
         self.0.generate_new_key(
@@ -44,6 +44,7 @@ impl super::coordinator::Coordinator {
             threshold,
             key_name,
             KeyPurpose::Bitcoin(network),
+            device_names,
             SinkWrap(event_stream),
         )
     }

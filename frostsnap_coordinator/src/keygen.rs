@@ -1,8 +1,8 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use crate::{Completion, Sink, UiProtocol};
-use frostsnap_comms::CoordinatorSendMessage;
+use frostsnap_comms::{CoordinatorSendBody, CoordinatorSendMessage, DeviceName, NameCommand};
 use frostsnap_core::{
     coordinator::{
         BeginKeygen, CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage, FrostCoordinator,
@@ -22,11 +22,14 @@ pub struct KeyGen {
 }
 
 impl KeyGen {
+    /// Each device is sent its name before the keygen begins, because a device saves its name
+    /// with its share and any earlier cancel will have cleared the name it was shown.
     pub fn new(
         keygen_sink: impl Sink<KeyGenState> + 'static,
         coordinator: &mut FrostCoordinator,
         currently_connected: BTreeSet<DeviceId>,
         begin_keygen: BeginKeygen,
+        device_names: &BTreeMap<DeviceId, DeviceName>,
         rng: &mut impl rand_core::RngCore,
     ) -> Self {
         let mut self_ = Self {
@@ -44,6 +47,17 @@ impl KeyGen {
 
         if !currently_connected.is_superset(&begin_keygen.devices()) {
             self_.abort("A selected device was disconnected".into(), false);
+        }
+
+        for &id in &begin_keygen.devices_in_order {
+            let Some(name) = device_names.get(&id) else {
+                self_.abort("A selected device has no name".into(), false);
+                return self_;
+            };
+            self_.keygen_messages.push(CoordinatorSendMessage::to(
+                id,
+                CoordinatorSendBody::Naming(NameCommand::Preview(name.clone())),
+            ));
         }
 
         match coordinator.begin_keygen(begin_keygen, rng) {
@@ -203,14 +217,26 @@ pub struct KeyGenState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use frostsnap_comms::Destination;
     use frostsnap_core::{device::KeyPurpose, schnorr_fun::fun::Point};
     use rand::{rngs::StdRng, SeedableRng};
     use std::sync::mpsc::TryRecvError;
 
-    fn keygen() -> (KeyGen, Vec<DeviceId>) {
+    fn name(i: usize) -> DeviceName {
+        format!("device {i}").as_str().try_into().unwrap()
+    }
+
+    /// Starts a 2-of-2 keygen in which only the first `named` devices have a name.
+    fn keygen(named: usize) -> (KeyGen, Vec<DeviceId>) {
         let mut rng = StdRng::seed_from_u64(0);
         let devices: Vec<DeviceId> = (0..2)
             .map(|_| DeviceId::new(Point::random(&mut rng)))
+            .collect();
+        let names = devices
+            .iter()
+            .take(named)
+            .enumerate()
+            .map(|(i, id)| (*id, name(i)))
             .collect();
         let begin = BeginKeygen::new(
             devices.clone(),
@@ -224,15 +250,45 @@ mod tests {
             &mut FrostCoordinator::new(),
             devices.iter().copied().collect(),
             begin,
+            &names,
             &mut rng,
         );
-        assert!(keygen.state.aborted.is_none());
         (keygen, devices)
     }
 
     #[test]
+    fn every_device_is_sent_its_name_before_the_keygen_begins() {
+        let (mut keygen, devices) = keygen(2);
+        assert!(keygen.state.aborted.is_none());
+        let messages = keygen.poll();
+        for (i, id) in devices.iter().enumerate() {
+            assert!(matches!(
+                &messages[i],
+                CoordinatorSendMessage {
+                    target_destinations: Destination::Particular(to),
+                    message_body: CoordinatorSendBody::Naming(NameCommand::Preview(sent)),
+                } if to == &[*id].into() && sent == &name(i)
+            ));
+        }
+        assert!(matches!(
+            messages[devices.len()].message_body,
+            CoordinatorSendBody::Core(_)
+        ));
+    }
+
+    #[test]
+    fn a_keygen_with_an_unnamed_device_does_not_begin() {
+        let (mut keygen, _) = keygen(1);
+        assert!(keygen.state.aborted.is_some());
+        assert!(!keygen
+            .poll()
+            .iter()
+            .any(|message| matches!(message.message_body, CoordinatorSendBody::Core(_))));
+    }
+
+    #[test]
     fn waits_for_every_device_to_save_its_share() {
-        let (mut keygen, devices) = keygen();
+        let (mut keygen, devices) = keygen(2);
         // devices also send their name on connecting, which says nothing about this keygen
         keygen.name_saved(devices[0]);
         let saved = keygen.await_devices_saved();
@@ -248,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_disconnect_before_every_share_is_saved_aborts() {
-        let (mut keygen, devices) = keygen();
+        let (mut keygen, devices) = keygen(2);
         let saved = keygen.await_devices_saved();
         keygen.name_saved(devices[0]);
         keygen.disconnected(devices[1]);

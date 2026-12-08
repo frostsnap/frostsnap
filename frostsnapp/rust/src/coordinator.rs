@@ -487,8 +487,14 @@ impl FfiCoordinator {
         threshold: u16,
         key_name: String,
         purpose: KeyPurpose,
+        device_names: Vec<crate::api::keygen::DeviceNameCommit>,
         sink: impl Sink<frostsnap_coordinator::keygen::KeyGenState>,
     ) -> anyhow::Result<()> {
+        // A name the device can't hold is left out, which aborts the keygen like a missing one.
+        let device_names = device_names
+            .into_iter()
+            .filter_map(|commit| Some((commit.id, commit.name.as_str().try_into().ok()?)))
+            .collect();
         let device_list = self.device_list.lock().unwrap();
         let devices = devices.into_iter().collect();
         // sort them as connected so we get #1 assigned to the first one etc
@@ -509,6 +515,7 @@ impl FfiCoordinator {
             self.coordinator.lock().unwrap().MUTATE_NO_PERSIST(),
             currently_connected.into_iter().collect(),
             begin_keygen,
+            &device_names,
             &mut rand::thread_rng(),
         );
 
