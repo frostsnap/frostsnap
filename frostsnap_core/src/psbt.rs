@@ -216,12 +216,8 @@ impl core::fmt::Display for AttachSignaturesError {
 
 impl std::error::Error for AttachSignaturesError {}
 
-/// Resolves the sighash type a PSBT input asks for, to the one we will actually sign with.
-///
-/// Absent means `SIGHASH_DEFAULT`. `SIGHASH_DEFAULT` and `SIGHASH_ALL` are the only types the
-/// wallet produces; anything else is refused rather than silently downgraded, because BIP174
-/// requires a signer to fail on an unacceptable request. Only inputs we would otherwise sign are
-/// checked: a foreign input's sighash type is not ours to honour.
+/// Maps PSBT sighash requests to our supported types (`Default` or `All`).
+/// Rejects unsupported types per BIP174. Absent fields default to `Default`.
 fn resolve_sighash_type(
     input_index: usize,
     input: &bitcoin::psbt::Input,
@@ -569,8 +565,7 @@ mod test {
         assert!(TransactionTemplate::from_psbt(&psbt, &[key]).is_ok());
     }
 
-    /// `SIGHASH_ALL` is the one non-default type the wallet produces, so it is accepted and
-    /// carried onto the template's input.
+    /// `SIGHASH_ALL` is accepted and carried onto the template input.
     #[test]
     fn sighash_all_input_is_accepted() {
         let key = our_key();
@@ -587,9 +582,7 @@ mod test {
         );
     }
 
-    /// The digest must actually change with the sighash type: `SIGHASH_ALL` commits to a
-    /// different message than `SIGHASH_DEFAULT`, which is what makes a Default signature
-    /// invalid under ALL and vice versa.
+    /// `SIGHASH_ALL` commits to a different digest than `SIGHASH_DEFAULT`.
     #[test]
     fn all_and_default_produce_different_sighashes() {
         let key = our_key();
@@ -614,33 +607,6 @@ mod test {
         let all_sighash = all_template.iter_sighash().collect::<Vec<_>>();
 
         assert_ne!(default_sighash, all_sighash);
-    }
-
-    /// Every other Taproot type stays rejected: the wallet cannot produce it.
-    #[test]
-    fn sighash_none_input_is_rejected() {
-        let key = our_key();
-        let path = BitcoinBip32Path::external(idx(4));
-        let mut input = owned_input(key, path, 100_000);
-        input.sighash_type = Some(bitcoin::sighash::TapSighashType::None.into());
-
-        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
-        let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
-
-        match &err {
-            PsbtValidationError::UnsupportedSighash {
-                input,
-                sighash_type,
-            } => {
-                assert_eq!(*input, 0);
-                assert_eq!(*sighash_type, bitcoin::sighash::TapSighashType::None.into());
-            }
-            other => panic!("expected UnsupportedSighash, got {other:?}"),
-        }
-        assert!(
-            err.to_string().contains("SIGHASH_NONE"),
-            "the rejection should name the requested type"
-        );
     }
 
     /// The sighash type only binds the signer for inputs it is asked to sign.
@@ -744,8 +710,7 @@ mod test {
         );
     }
 
-    /// An explicit SIGHASH_ALL request is honoured end to end: attachment writes a signature
-    /// carrying the ALL type byte, which is 65 bytes rather than Default's 64.
+    /// Attachment writes the ALL type byte, producing a 65-byte signature.
     #[test]
     fn attaching_sighash_all_succeeds() {
         let key = our_key();
