@@ -112,6 +112,9 @@ impl crate::api::coordinator::Coordinator {
             commands,
             state,
         };
+        // If this fails the handle is dropped, which ends the check.
+        self.0
+            .health_check_started(device_id, access_structure_ref)?;
         self.0.start_protocol(protocol);
         Ok(handle)
     }

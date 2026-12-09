@@ -1005,6 +1005,15 @@ impl FfiCoordinator {
                 Ok(())
             })?;
         }
+        {
+            // A restore of the same wallet would otherwise show the passes of the deleted one.
+            let mut results = self.health_check_results.lock().unwrap();
+            let mut db = self.db.lock().unwrap();
+            results.mutate2(&mut *db, |results, mutations| {
+                results.clear_key(key_id, mutations);
+                Ok(())
+            })?;
+        }
 
         self.emit_key_state();
 
@@ -1197,6 +1206,23 @@ impl FfiCoordinator {
             sink,
         )?;
         self.start_protocol(proto);
+        Ok(())
+    }
+
+    pub(crate) fn health_check_started(
+        &self,
+        device_id: DeviceId,
+        access_structure_ref: AccessStructureRef,
+    ) -> Result<()> {
+        let mut results = self.health_check_results.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        results.mutate2(&mut *db, |results, mutations| {
+            results.health_check_started(access_structure_ref, device_id, mutations);
+            Ok(())
+        })?;
+        drop(db);
+        drop(results);
+        self.health_check_stream_emit(access_structure_ref);
         Ok(())
     }
 
@@ -1840,6 +1866,23 @@ mod test {
             health_check_state(&newer),
             Some(HealthCheckState::WaitingForDevice)
         );
+    }
+
+    #[test]
+    fn starting_a_health_check_forgets_the_last_pass() {
+        let (coordinator, run, access_structure_ref) = coordinator_with_wallet();
+        let ffi = &coordinator.0;
+        let device_id = run.device_vec()[0];
+        connect(ffi, device_id, DEV_FIRMWARE);
+        coordinator
+            .health_check_done(device_id, access_structure_ref)
+            .unwrap();
+
+        let _check = coordinator
+            .start_health_check(device_id, access_structure_ref, TEST_ENCRYPTION_KEY)
+            .unwrap();
+        let results = ffi.health_check_results.lock().unwrap();
+        assert!(results.last_passed(access_structure_ref).is_empty());
     }
 
     #[test]

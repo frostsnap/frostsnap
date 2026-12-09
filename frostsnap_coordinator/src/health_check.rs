@@ -189,8 +189,9 @@ impl UiProtocol for HealthCheckProtocol {
 }
 
 /// When each device of each access structure last passed a health check, as the app recorded it.
-/// App state, kept out of the core mutation log: it describes what the user has seen, not anything
-/// the protocol needs.
+/// Starting a check forgets the device's last pass, so a check that is never answered can't leave
+/// an old pass showing. App state, kept out of the core mutation log: it describes what the user
+/// has seen, not anything the protocol needs.
 #[derive(Default, Debug)]
 pub struct HealthCheckResults {
     /// Unix time in seconds of the last successful check.
@@ -198,25 +199,95 @@ pub struct HealthCheckResults {
 }
 
 #[derive(Debug, Clone)]
-pub struct Mutation {
-    access_structure_ref: AccessStructureRef,
-    device_id: DeviceId,
-    checked_at: u64,
+pub enum Mutation {
+    Forget {
+        access_structure_ref: AccessStructureRef,
+        device_id: DeviceId,
+    },
+    Passed {
+        access_structure_ref: AccessStructureRef,
+        device_id: DeviceId,
+        checked_at: u64,
+    },
 }
 
 impl Gist for Mutation {
     fn gist(&self) -> String {
-        "HealthCheckDone".to_string()
+        match self {
+            Mutation::Forget { .. } => "HealthCheckForget",
+            Mutation::Passed { .. } => "HealthCheckDone",
+        }
+        .to_string()
     }
 }
 
 impl HealthCheckResults {
     fn apply_mutation(&mut self, mutation: &Mutation) -> bool {
-        self.last_passed
-            .entry(mutation.access_structure_ref)
-            .or_default()
-            .insert(mutation.device_id, mutation.checked_at)
-            != Some(mutation.checked_at)
+        match *mutation {
+            Mutation::Forget {
+                access_structure_ref,
+                device_id,
+            } => self
+                .last_passed
+                .get_mut(&access_structure_ref)
+                .is_some_and(|passed| passed.remove(&device_id).is_some()),
+            Mutation::Passed {
+                access_structure_ref,
+                device_id,
+                checked_at,
+            } => {
+                self.last_passed
+                    .entry(access_structure_ref)
+                    .or_default()
+                    .insert(device_id, checked_at)
+                    != Some(checked_at)
+            }
+        }
+    }
+
+    fn mutate(&mut self, mutation: Mutation, mutations: &mut Vec<Mutation>) {
+        if self.apply_mutation(&mutation) {
+            event!(Level::DEBUG, gist = mutation.gist(), "mutating");
+            mutations.push(mutation);
+        }
+    }
+
+    pub fn health_check_started(
+        &mut self,
+        access_structure_ref: AccessStructureRef,
+        device_id: DeviceId,
+        mutations: &mut Vec<Mutation>,
+    ) {
+        self.mutate(
+            Mutation::Forget {
+                access_structure_ref,
+                device_id,
+            },
+            mutations,
+        );
+    }
+
+    /// Forgets every pass recorded for `key_id`, for when its wallet is deleted.
+    pub fn clear_key(&mut self, key_id: KeyId, mutations: &mut Vec<Mutation>) {
+        let passed: Vec<_> = self
+            .last_passed
+            .iter()
+            .filter(|(access_structure_ref, _)| access_structure_ref.key_id == key_id)
+            .flat_map(|(access_structure_ref, devices)| {
+                devices
+                    .keys()
+                    .map(|device_id| (*access_structure_ref, *device_id))
+            })
+            .collect();
+        for (access_structure_ref, device_id) in passed {
+            self.mutate(
+                Mutation::Forget {
+                    access_structure_ref,
+                    device_id,
+                },
+                mutations,
+            );
+        }
     }
 
     pub fn health_check_done(
@@ -226,15 +297,14 @@ impl HealthCheckResults {
         checked_at: u64,
         mutations: &mut Vec<Mutation>,
     ) {
-        let mutation = Mutation {
-            access_structure_ref,
-            device_id,
-            checked_at,
-        };
-        if self.apply_mutation(&mutation) {
-            event!(Level::DEBUG, gist = mutation.gist(), "mutating");
-            mutations.push(mutation);
-        }
+        self.mutate(
+            Mutation::Passed {
+                access_structure_ref,
+                device_id,
+                checked_at,
+            },
+            mutations,
+        );
     }
 
     pub fn last_passed(&self, access_structure_ref: AccessStructureRef) -> BTreeMap<DeviceId, u64> {
@@ -273,7 +343,7 @@ impl Persist<rusqlite::Connection> for HealthCheckResults {
             "SELECT key_id, access_structure_id, device_id, checked_at FROM health_check_results",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(Mutation {
+            Ok(Mutation::Passed {
                 access_structure_ref: AccessStructureRef {
                     key_id: row.get::<_, ToStringWrapper<KeyId>>(0)?.0,
                     access_structure_id: row.get::<_, ToStringWrapper<AccessStructureId>>(1)?.0,
@@ -296,23 +366,36 @@ impl Persist<rusqlite::Connection> for HealthCheckResults {
         update: Vec<Mutation>,
     ) -> anyhow::Result<()> {
         let tx = conn.transaction()?;
-        for Mutation {
-            access_structure_ref,
-            device_id,
-            checked_at,
-        } in update
-        {
-            tx.execute(
-                "INSERT OR REPLACE INTO health_check_results \
-                 (key_id, access_structure_id, device_id, checked_at) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    ToStringWrapper(access_structure_ref.key_id),
-                    ToStringWrapper(access_structure_ref.access_structure_id),
-                    ToStringWrapper(device_id),
+        for mutation in update {
+            match mutation {
+                Mutation::Forget {
+                    access_structure_ref,
+                    device_id,
+                } => tx.execute(
+                    "DELETE FROM health_check_results \
+                     WHERE key_id = ?1 AND access_structure_id = ?2 AND device_id = ?3",
+                    params![
+                        ToStringWrapper(access_structure_ref.key_id),
+                        ToStringWrapper(access_structure_ref.access_structure_id),
+                        ToStringWrapper(device_id),
+                    ],
+                )?,
+                Mutation::Passed {
+                    access_structure_ref,
+                    device_id,
                     checked_at,
-                ],
-            )?;
+                } => tx.execute(
+                    "INSERT OR REPLACE INTO health_check_results \
+                     (key_id, access_structure_id, device_id, checked_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        ToStringWrapper(access_structure_ref.key_id),
+                        ToStringWrapper(access_structure_ref.access_structure_id),
+                        ToStringWrapper(device_id),
+                        checked_at,
+                    ],
+                )?,
+            };
         }
         tx.commit()?;
         Ok(())
@@ -441,6 +524,8 @@ mod tests {
                     results.health_check_done(access_structure_ref(), device_id(1), 100, mutations);
                     results.health_check_done(access_structure_ref(), device_id(2), 200, mutations);
                     results.health_check_done(access_structure_ref(), device_id(1), 300, mutations);
+                    results.health_check_done(access_structure_ref(), device_id(3), 400, mutations);
+                    results.health_check_started(access_structure_ref(), device_id(3), mutations);
                     Ok(())
                 })
                 .unwrap();
