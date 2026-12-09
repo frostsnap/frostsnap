@@ -160,6 +160,7 @@ impl<S> TransactionTemplate<S> {
         &self.outputs
     }
 
+    /// One digest per input, honouring each input's sighash type.
     pub fn iter_sighash(&self) -> impl Iterator<Item = TapSighash> {
         let tx = self.to_rust_bitcoin_tx();
         let mut sighash_cache = SighashCache::new(tx);
@@ -237,8 +238,7 @@ impl TransactionTemplate<Unscoped> {
         Ok(())
     }
 
-    /// Sets the sighash type an owned input was asked to sign with. Only `from_psbt` calls this:
-    /// every other builder signs `SIGHASH_DEFAULT`. The index must already name an input.
+    /// Sets the sighash type `from_psbt` resolved; every other builder leaves `Default`.
     pub fn set_input_sighash_type(&mut self, index: usize, sighash_type: SighashType) {
         self.inputs[index].sighash_type = sighash_type;
     }
@@ -330,8 +330,7 @@ impl TransactionTemplate<ScopedTo> {
 
         for (i, input) in self.inputs.iter().enumerate() {
             if input.owner().local_owner().is_some() {
-                // A non-default sighash type adds a one-byte type suffix to the signature, so
-                // the witness element is 65 bytes rather than 64.
+                // Non-default sighash types append a type byte, so the sig is 65 bytes.
                 let sig_len = if input.sighash_type() == TapSighashType::Default {
                     64
                 } else {
@@ -648,11 +647,8 @@ impl core::fmt::Display for SpkDoesntMatchPathError {
 #[cfg(feature = "std")]
 impl std::error::Error for SpkDoesntMatchPathError {}
 
-/// The sighash types this wallet will sign with.
-///
-/// A tiny enum rather than `TapSighashType` so the wire only ever carries the two types we can
-/// honour: a coordinator cannot ask the device to sign e.g. `SIGHASH_NONE`, whose signature
-/// would not commit to the outputs the device was shown. Encoded as one byte.
+/// The sighash types we sign with. Deliberately not `TapSighashType`: the wire can only carry
+/// these two, so a coordinator can't ask us to sign e.g. `SIGHASH_NONE`.
 #[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SighashType {
     Default,
@@ -660,7 +656,7 @@ pub enum SighashType {
 }
 
 impl SighashType {
-    /// The Taproot sighash type this names, which is the one we sign and witness with.
+    /// The matching [`TapSighashType`].
     pub fn tap_sighash_type(self) -> TapSighashType {
         match self {
             SighashType::Default => TapSighashType::Default,
@@ -677,9 +673,6 @@ pub struct Input {
     owner: SpkOwner,
     #[bincode(with_serde)]
     sequence: bitcoin::Sequence,
-    /// The sighash type the signer is asked to commit with. Defaulted by every builder except
-    /// `from_psbt`, which copies it from the PSBT. Only inputs we own are ever signed, but a
-    /// foreign input still carries a value so the field has no "unset" state over the wire.
     sighash_type: SighashType,
 }
 
