@@ -299,11 +299,11 @@ mod tests {
 
     #[test]
     fn test_certificate_fingerprint_format() {
-        const ELECTRUM_CERT: &[u8] = include_bytes!("../tofu/certs/electrum.frostsn.app.der");
+        const ELECTRUM_CERT: &[u8] = include_bytes!("../tofu/certs/electrum.bitaroo.net.der");
         let cert = CertificateDer::from(ELECTRUM_CERT.to_vec());
 
-        // Expected fingerprint from: openssl x509 -in electrum.frostsn.app.der -inform DER -noout -fingerprint -sha256
-        const OPENSSL_FINGERPRINT: &str = "9F:32:AC:77:62:64:67:39:C2:FE:62:17:04:09:8F:DA:E4:94:49:BB:B1:E2:3A:FB:F8:ED:22:47:B6:F9:15:F9";
+        // Expected fingerprint from: openssl x509 -in electrum.bitaroo.net.der -inform DER -noout -fingerprint -sha256
+        const OPENSSL_FINGERPRINT: &str = "4B:7E:A6:8D:5E:91:D8:7C:E0:DF:86:62:07:98:25:41:0A:58:59:C1:5E:AE:AB:3C:31:84:B5:E0:BE:B2:6B:D3";
         let expected = OPENSSL_FINGERPRINT.replace(':', "").to_lowercase();
 
         assert_eq!(
