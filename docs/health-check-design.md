@@ -42,8 +42,12 @@ The parties are the checked share plus the first `t - 1` other indices, counting
 Both sides derive this from the share index and the threshold, so the request carries no party set for the device to validate, and no health check session has more than `t` parties.
 
 For each placeholder the coordinator draws a fresh random nonce, keeps the public half and throws the secret away.
-No other device's nonces are touched, and the session can never be completed into a signature: nobody knows the placeholders' secret nonces.
+No other device's nonces are touched, and an honest coordinator cannot complete the session into a signature: nobody knows the placeholders' secret nonces.
 With `t = 1` there are no placeholders.
+
+The device cannot tell a placeholder's nonce from a real one.
+A dishonest coordinator can therefore check the devices holding shares 1 to `t`, give each the others' real nonces, and add their shares into a full signature.
+That signature is over the health check message and nothing else, so a check's safety comes from the message it signs.
 
 ## The nonce rule
 
