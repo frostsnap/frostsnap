@@ -22,7 +22,7 @@ import 'package:glowy_borders/glowy_borders.dart';
 import 'package:rxdart/rxdart.dart';
 
 const invalidSignatureExplanation =
-    "This device's signature didn't verify. Unplug it and check again; if it happens again, don't rely on this device until it's been looked at.";
+    "Try again. If it fails again, don't rely on this device and contact support@frostsnap.com.";
 
 /// What the page shows for one device.
 sealed class DeviceHealth {
@@ -253,7 +253,7 @@ class _HealthCheckPageState extends State<HealthCheckPage> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Text(
-                      'Connect each device to check it can still sign. Nothing is sent and no funds move.',
+                      'Connect each device to check it can sign a test message.',
                       style: theme.textTheme.bodyMedium,
                     ),
                     const SizedBox(height: 16),
@@ -273,7 +273,7 @@ class _HealthCheckPageState extends State<HealthCheckPage> {
                           const SizedBox(width: 12),
                           Expanded(
                             child: Text(
-                              'The device signs a test that can never be spent. A pass means this key still works; it does not check your physical backup.',
+                              "The device signs a test message, not a transaction. A pass means this device's key is working.",
                               style: theme.textTheme.bodyMedium,
                             ),
                           ),
@@ -338,7 +338,7 @@ class _HealthCheckPageState extends State<HealthCheckPage> {
       if (shareIndex == null) {
         icon = Icons.info_rounded;
         iconColor = null;
-        content = Text('Unknown device connected. Please check your device.');
+        content = Text("This device doesn't hold a key for this wallet.");
       } else {
         final health = _healthOf(device.id, records, connected);
         icon = Icons.usb_rounded;
@@ -386,7 +386,7 @@ class _HealthCheckPageState extends State<HealthCheckPage> {
     } else {
       icon = Icons.usb_rounded;
       iconColor = null;
-      content = Text('Plug in a device to check it');
+      content = Text('Connect a device to start');
     }
 
     return AnimatedGradientBorder(
@@ -464,7 +464,7 @@ class UnplugDeviceStatus extends StatelessWidget {
               color: color,
             ),
             Text(
-              passed ? 'Check successful' : "Signature didn't verify",
+              passed ? 'Check successful' : 'Check failed',
               style: theme.textTheme.bodyMedium?.copyWith(color: color),
             ),
           ],
@@ -559,7 +559,7 @@ class HealthCheckStatus extends StatelessWidget {
         children: [
           Icon(Icons.error_outline, size: 18, color: theme.colorScheme.error),
           Text(
-            "Signature didn't verify",
+            'Check failed',
             style: theme.textTheme.bodyMedium?.copyWith(
               color: theme.colorScheme.error,
             ),
@@ -700,12 +700,11 @@ Future<void> offerHealthCheckAfterRecovery(
   final runCheck = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
-      icon: const Icon(Icons.health_and_safety_rounded),
       title: const Text('Wallet restored'),
       content: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 480),
         child: const Text(
-          'We recommend a health check now to confirm each device can still sign. Nothing is sent and no funds move.',
+          'Next, check your devices can sign. Each one signs a test message.',
         ),
       ),
       actions: [

@@ -135,7 +135,7 @@ void main() {
 
     testWidgets("couldn't sign", (tester) async {
       await pumpRow(tester, const InvalidSignature());
-      expect(find.text("Signature didn't verify"), findsOneWidget);
+      expect(find.text('Check failed'), findsOneWidget);
       expect(find.byIcon(Icons.error_outline), findsOneWidget);
       expect(find.text(invalidSignatureExplanation), findsNothing);
     });

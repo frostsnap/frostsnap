@@ -118,7 +118,7 @@ class _WalletMoreState extends State<WalletMore> {
                 tileColor: tileColor,
                 shape: isDeveloperMode ? tileShape : tileShapeEnd,
                 title: Text('Health check'),
-                subtitle: Text('Check that each device can still sign'),
+                subtitle: Text('Check each device can sign'),
                 leading: Icon(Icons.health_and_safety_rounded),
                 onTap: frostKey == null
                     ? null

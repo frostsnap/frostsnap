@@ -500,7 +500,7 @@ void main() {
     expect(
       find.descendant(
         of: find.byType(UnplugDeviceStatus),
-        matching: find.text("Signature didn't verify"),
+        matching: find.text('Check failed'),
       ),
       findsOneWidget,
     );

@@ -83,7 +83,7 @@ class DeviceActionHealthCheckController with ChangeNotifier {
           valueListenable: preparing,
           builder: (context, progress, _) => progress == null
               ? Text(
-                  'Confirm the health check on your device. It signs a test that can never be spent.',
+                  'Confirm on your device to sign the test message.',
                   style: style,
                 )
               : Column(
