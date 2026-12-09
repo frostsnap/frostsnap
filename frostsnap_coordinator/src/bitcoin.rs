@@ -2,7 +2,7 @@ pub mod address_input;
 pub mod address_search;
 pub mod chain_sync;
 pub mod coin_select;
-mod handler_state;
+mod conn_loop;
 pub mod outgoing;
 pub mod psbt;
 pub mod send;
