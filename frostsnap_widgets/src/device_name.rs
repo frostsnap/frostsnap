@@ -85,8 +85,6 @@ impl DeviceName {
     }
 }
 
-const LOGO_DATA: &[u8] = include_bytes!("../assets/frostsnap-icon-80x96.bmp");
-
 /// A screen showing the Frostsnap logo and the DeviceName widget
 #[derive(frostsnap_macros::Widget)]
 pub struct DeviceNameScreen {
@@ -106,7 +104,8 @@ impl DeviceNameScreen {
     }
 
     pub fn new(device_name: String) -> Self {
-        let logo_bmp = Bmp::<Gray8>::from_slice(LOGO_DATA).expect("Failed to load BMP");
+        let logo_bmp =
+            Bmp::<Gray8>::from_slice(crate::icons::FROSTSNAP_LOGO).expect("Failed to load BMP");
         let logo_colored = Image::new(GrayToAlpha::new(logo_bmp, PALETTE.logo));
 
         // Create DeviceName widget

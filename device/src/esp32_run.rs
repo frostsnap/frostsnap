@@ -864,6 +864,7 @@ impl<'a> DeviceLoop<'a> {
 
 /// Main event loop for the device
 pub fn run<'a>(resources: &'a mut Resources<'a>) -> ! {
+    crate::reset_warning::show_if_reset_by_computer(&mut resources.ui);
     let mut device_loop = DeviceLoop::new(resources);
     loop {
         device_loop.poll();

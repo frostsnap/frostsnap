@@ -73,6 +73,7 @@ pub mod ota;
 pub mod panic;
 pub mod partitions;
 pub mod peripherals;
+pub mod reset_warning;
 pub mod resources;
 pub mod root_widget;
 pub mod screen_test;

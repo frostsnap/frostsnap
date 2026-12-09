@@ -232,8 +232,6 @@ impl FeePage {
     }
 }
 
-const WARNING_ICON_DATA: &[u8] = include_bytes!("../assets/warning-icon-24x24.bmp");
-
 /// Page widget for high fee warning
 #[derive(frostsnap_macros::Widget)]
 pub struct WarningPage {
@@ -254,8 +252,8 @@ pub struct WarningPage {
 impl WarningPage {
     #[inline(never)]
     fn new(fee_sats: u64, leaves_wallet: bool) -> Self {
-        let warning_bmp =
-            Bmp::<Gray8>::from_slice(WARNING_ICON_DATA).expect("Failed to load warning icon BMP");
+        let warning_bmp = Bmp::<Gray8>::from_slice(crate::icons::WARNING_ICON)
+            .expect("Failed to load warning icon BMP");
         let warning_icon = Image::new(GrayToAlpha::new(warning_bmp, PALETTE.warning));
 
         let icon_spacer = SizedBox::<Rgb565>::new(Size::new(5, 1));
