@@ -102,12 +102,6 @@ pub struct HealthCheckPhase1 {
     pub session_id: SignSessionId,
 }
 
-impl HealthCheckPhase1 {
-    pub fn share_index(&self) -> ShareIndex {
-        self.request.share_index
-    }
-}
-
 impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
     pub(super) fn recv_health_check_request(
         &mut self,

@@ -694,7 +694,7 @@ macro_rules! demo_widget {
             "health_check" => {
                 use $crate::HealthCheckConfirm;
 
-                let widget = HealthCheckConfirm::new("Savings".to_string(), 2);
+                let widget = HealthCheckConfirm::new("Savings".to_string());
 
                 $run_macro!(widget);
             }

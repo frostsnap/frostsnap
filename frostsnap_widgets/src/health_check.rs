@@ -1,26 +1,26 @@
 use crate::{
-    palette::PALETTE, prelude::*, DefaultTextStyle, HoldToConfirm, FONT_LARGE, FONT_MED,
-    FONT_SMALL, HOLD_TO_CONFIRM_TIME_SHORT_MS,
+    palette::PALETTE, prelude::*, DefaultTextStyle, HoldToConfirm, FONT_MED, FONT_SMALL,
+    HOLD_TO_CONFIRM_TIME_SHORT_MS,
 };
-use alloc::{format, string::String};
+use alloc::string::String;
 use embedded_graphics::{geometry::Size, pixelcolor::Rgb565, prelude::*, text::Alignment};
 
 /// Asks the user to approve a health check. Deliberately shows nothing a spend would (no amount,
 /// address or fee) so it can't be mistaken for one.
 pub struct HealthCheckConfirm {
-    hold_to_confirm: HoldToConfirm<Column<(Text, Text, Column<(Text, Text)>)>>,
+    hold_to_confirm: HoldToConfirm<Column<(Text, Text, Text)>>,
 }
 
 impl HealthCheckConfirm {
-    pub fn new(key_name: String, share_index: u16) -> Self {
+    pub fn new(key_name: String) -> Self {
         let title = Text::new(
             "Health check",
-            DefaultTextStyle::new(FONT_LARGE, PALETTE.on_background),
+            DefaultTextStyle::new(FONT_MED, PALETTE.on_background),
         )
         .with_alignment(Alignment::Center);
 
         let explanation = Text::new(
-            "Proves this device\ncan sign.\nMoves no funds.",
+            "Sign a test message\nto check this device",
             DefaultTextStyle::new(FONT_SMALL, PALETTE.text_secondary),
         )
         .with_alignment(Alignment::Center);
@@ -30,15 +30,8 @@ impl HealthCheckConfirm {
             DefaultTextStyle::new(FONT_MED, PALETTE.on_surface_variant),
         )
         .with_alignment(Alignment::Center);
-        let key_index = Text::new(
-            format!("Key #{share_index}"),
-            DefaultTextStyle::new(FONT_SMALL, PALETTE.text_secondary),
-        )
-        .with_alignment(Alignment::Center);
-        let key =
-            Column::new((key_name, key_index)).with_main_axis_alignment(MainAxisAlignment::Start);
 
-        let content = Column::new((title, explanation, key))
+        let content = Column::new((title, explanation, key_name))
             .with_main_axis_alignment(MainAxisAlignment::SpaceEvenly);
 
         Self {

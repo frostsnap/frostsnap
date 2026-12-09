@@ -171,12 +171,8 @@ impl WidgetTree {
         key_name: String,
         phase: Box<HealthCheckPhase1>,
     ) -> Self {
-        let share_index: u16 = phase
-            .share_index()
-            .try_into()
-            .expect("Share index should fit in u16");
         Self::HealthCheckPrompt {
-            widget: Box::new(HealthCheckConfirm::new(key_name, share_index)),
+            widget: Box::new(HealthCheckConfirm::new(key_name)),
             phase: Some(phase),
         }
     }
