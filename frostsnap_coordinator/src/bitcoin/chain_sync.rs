@@ -354,7 +354,7 @@ pub const fn default_backup_electrum_server(network: bitcoin::Network) -> &'stat
     // a tooling bug means we need this
     #[allow(unreachable_patterns)]
     match network {
-        bitcoin::Network::Bitcoin => "ssl://electrum.acinq.co:50002",
+        bitcoin::Network::Bitcoin => "ssl://electrum.bitaroo.net:50002",
         bitcoin::Network::Testnet => "ssl://blockstream.info:993",
         bitcoin::Network::Testnet4 => "ssl://mempool.space:40002",
         // Standard fallback: backend is currently down, but it has a valid cert and is

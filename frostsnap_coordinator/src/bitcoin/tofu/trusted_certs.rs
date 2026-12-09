@@ -135,9 +135,14 @@ impl TrustedCertificates {
     }
 }
 
-// Pre-trusted certificate for electrum.frostsn.app
-const ELECTRUM_FROSTSN_APP_CERT: &[u8] = include_bytes!("certs/electrum.frostsn.app.der");
-const ELECTRUM_FROSTSN_APP_URL: &str = "electrum.frostsn.app";
+const ELECTRUM_BITAROO_URL: &str = "electrum.bitaroo.net";
+
+/// Mainnet servers whose self-signed certificates ship trusted, so their defaults never prompt.
+/// Each is inserted on every start when absent, which is how existing installs pick up a new one.
+const PRE_TRUSTED_MAINNET_CERTS: &[(&str, &[u8])] = &[(
+    ELECTRUM_BITAROO_URL,
+    include_bytes!("certs/electrum.bitaroo.net.der"),
+)];
 
 const SCHEMA_NAME: &str = "frostsnap_electrum_tofu";
 const MIGRATIONS: &[&str] = &[
@@ -159,23 +164,15 @@ impl Persist<rusqlite::Connection> for TrustedCertificates {
         let db_tx = conn.transaction()?;
         migrate_schema(&db_tx, SCHEMA_NAME, MIGRATIONS)?;
 
-        // Check if we need to add pre-trusted certificate (only on first run)
-        let needs_init: i64 = db_tx.query_row(
-            "SELECT COUNT(*) FROM fs_trusted_certificates WHERE network = 'bitcoin' AND server_url = ?1",
-            params![ELECTRUM_FROSTSN_APP_URL],
-            |row| row.get(0),
-        ).unwrap_or(0);
-
-        if needs_init == 0 {
-            tracing::info!("First time initialization - adding pre-trusted certificate for electrum.frostsn.app");
-            let electrum_cert = CertificateDer::from(ELECTRUM_FROSTSN_APP_CERT.to_vec());
-            let added_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-
-            // Add the certificate for bitcoin mainnet since electrum.frostsn.app:50002 is used for mainnet
-            db_tx.execute(
-                "INSERT INTO fs_trusted_certificates (network, server_url, certificate, added_at) VALUES (?1, ?2, ?3, ?4)",
-                params!["bitcoin", ELECTRUM_FROSTSN_APP_URL, electrum_cert.as_ref(), added_at],
+        let added_at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        for (server_url, cert) in PRE_TRUSTED_MAINNET_CERTS {
+            let inserted = db_tx.execute(
+                "INSERT OR IGNORE INTO fs_trusted_certificates (network, server_url, certificate, added_at) VALUES ('bitcoin', ?1, ?2, ?3)",
+                params![server_url, cert, added_at],
             )?;
+            if inserted > 0 {
+                tracing::info!("added pre-trusted certificate for {server_url}");
+            }
         }
 
         db_tx.commit()?;
@@ -411,24 +408,12 @@ mod tests {
     fn test_pre_trusted_cert_only_inserted_once() -> Result<()> {
         let temp_file = NamedTempFile::new()?;
 
-        // First initialization - should insert pre-trusted cert
-        {
+        for _ in 0..2 {
             let mut conn = rusqlite::Connection::open(temp_file.path())?;
             TrustedCertificates::migrate(&mut conn)?;
-            let store1 = TrustedCertificates::load(&mut conn, bitcoin::Network::Bitcoin)?;
-            assert_eq!(store1.certificates.len(), 1);
-            assert!(store1.certificates.contains_key(ELECTRUM_FROSTSN_APP_URL));
-        }
-
-        // Second initialization - should NOT insert again
-        {
-            let mut conn = rusqlite::Connection::open(temp_file.path())?;
-            TrustedCertificates::migrate(&mut conn)?;
-            let store2 = TrustedCertificates::load(&mut conn, bitcoin::Network::Bitcoin)?;
-            assert_eq!(store2.certificates.len(), 1);
-            assert!(store2.certificates.contains_key(ELECTRUM_FROSTSN_APP_URL));
-
-            // Verify there's still only one row in the database
+            let store = TrustedCertificates::load(&mut conn, bitcoin::Network::Bitcoin)?;
+            assert_eq!(store.certificates.len(), 1);
+            assert!(store.certificates.contains_key(ELECTRUM_BITAROO_URL));
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM fs_trusted_certificates", [], |row| {
                     row.get(0)
