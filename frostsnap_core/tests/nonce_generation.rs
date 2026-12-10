@@ -1,8 +1,10 @@
 mod common;
 
 use common::TestDeviceKeyGen;
-use frostsnap_core::device_nonces::{NonceJobBatch, RatchetSeedMaterial, SecretNonceSlot};
-use frostsnap_core::nonce_stream::NonceStreamId;
+use frostsnap_core::device_nonces::{
+    MemoryNonceSlot, NonceJob, NonceJobBatch, NonceStreamSlot, RatchetSeedMaterial, SecretNonceSlot,
+};
+use frostsnap_core::nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment};
 
 #[test]
 fn test_nonce_generation_deterministic() {
@@ -48,4 +50,97 @@ fn test_nonce_generation_deterministic() {
     for (i, (actual, expected)) in nonces.iter().zip(expected_nonces.iter()).enumerate() {
         assert_eq!(actual, expected, "Nonce {} mismatch", i);
     }
+}
+
+fn run_job(job: NonceJob, device_hmac: &mut TestDeviceKeyGen) -> NonceStreamSegment {
+    let mut batch = NonceJobBatch::new(vec![job]);
+    batch.run_until_finished(device_hmac);
+    batch.into_segments().pop().unwrap()
+}
+
+#[test]
+fn delete_up_to_past_the_end_empties_and_jumps_the_index() {
+    let slot_value = SecretNonceSlot {
+        index: 0,
+        nonce_stream_id: NonceStreamId([9u8; 16]),
+        ratchet_prg_seed_material: [5u8; 32],
+        last_used: 0,
+        signing_state: None,
+    };
+    let mut device_hmac = TestDeviceKeyGen;
+    let mut segment = run_job(slot_value.nonce_task(None, 3), &mut device_hmac);
+    assert_eq!(segment.index, 0);
+    assert_eq!(segment.nonces.len(), 3);
+
+    assert!(segment.delete_up_to(10));
+    assert!(segment.nonces.is_empty());
+    assert_eq!(segment.index, 10);
+    assert_eq!(segment.index_after_last(), Some(10));
+
+    // At or below the current index is a no-op.
+    assert!(!segment.delete_up_to(10));
+    assert!(!segment.delete_up_to(4));
+    assert_eq!(segment.index, 10);
+}
+
+#[test]
+fn reconcile_generates_only_missing_tail_when_positions_match() {
+    let stream_id = NonceStreamId([7u8; 16]);
+    let seed: RatchetSeedMaterial = [3u8; 32];
+    let batch: u32 = 30;
+    let remaining: u32 = 12;
+
+    let mut device_hmac = TestDeviceKeyGen;
+
+    let slot_value = SecretNonceSlot {
+        index: 0,
+        nonce_stream_id: stream_id,
+        ratchet_prg_seed_material: seed,
+        last_used: 0,
+        signing_state: None,
+    };
+
+    let full = run_job(
+        slot_value.nonce_task(None, batch as usize),
+        &mut device_hmac,
+    );
+
+    let mut coord_segment = NonceStreamSegment {
+        stream_id,
+        index: 0,
+        nonces: full
+            .nonces
+            .iter()
+            .take(remaining as usize)
+            .cloned()
+            .collect(),
+    };
+
+    let mut slot = MemoryNonceSlot::default();
+    slot.write_slot(&slot_value);
+    let state = CoordNonceStreamState {
+        stream_id,
+        index: 0,
+        remaining,
+    };
+    let job = slot
+        .reconcile_coord_nonce_stream_state(state, batch)
+        .expect("a depleted stream must replenish");
+    let tail = run_job(job, &mut device_hmac);
+
+    assert_eq!(
+        tail.index, remaining,
+        "device generates from the coordinator's tail, not from its own index"
+    );
+    assert_eq!(
+        tail.nonces.len() as u32,
+        batch - remaining,
+        "device generates only the nonces the coordinator is missing"
+    );
+
+    coord_segment.extend(tail).unwrap();
+    assert_eq!(
+        coord_segment, full,
+        "merging the tail leaves the coordinator with a full fresh batch"
+    );
 }

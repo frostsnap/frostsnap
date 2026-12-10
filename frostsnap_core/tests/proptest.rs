@@ -15,7 +15,7 @@ use frostsnap_core::{
         CoordinatorToUserSigningMessage,
     },
     device::{DeviceToUserMessage, KeyGenPhase3, KeyPurpose, SignPhase1},
-    message::{self, DeviceSend, DeviceToCoordinatorMessage},
+    message::{DeviceSend, DeviceToCoordinatorMessage},
     tweak::{BitcoinBip32Path, NormalIndex},
     AccessStructureRef, DeviceId, KeygenId, SignSessionId, WireSignTask,
 };
@@ -751,13 +751,10 @@ impl Env for ProptestEnv {
                 // we dont actually confirm on the device
             }
             NonceJobs(mut batch) => {
-                // Run the batch to completion and send a single response
                 batch.run_until_finished(&mut TestDeviceKeyGen);
-                let segments = batch.into_segments();
-                let response =
-                    DeviceSend::ToCoordinator(Box::new(DeviceToCoordinatorMessage::Signing(
-                        message::signing::DeviceSigning::NonceResponse { segments },
-                    )));
+                let response = DeviceSend::ToCoordinator(Box::new(
+                    DeviceToCoordinatorMessage::Signing(batch.into_nonce_response()),
+                ));
                 run.extend_from_device(from, vec![response]);
             }
         }

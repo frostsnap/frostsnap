@@ -286,19 +286,17 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
                     // If we take more than the total available we risk overwriting slots
                     .take(self.nonce_slots.total_slots());
                 for coord_stream_state in ordered_streams {
-                    let slot = self
-                        .nonce_slots
-                        .get_or_create(coord_stream_state.stream_id, rng);
-                    if let Some(task) = slot.reconcile_coord_nonce_stream_state(
+                    let stream_id = coord_stream_state.stream_id;
+                    let slot = self.nonce_slots.get_or_create(stream_id, rng);
+                    let task = slot.reconcile_coord_nonce_stream_state(
                         coord_stream_state,
                         self.nonce_batch_size,
-                    ) {
+                    );
+                    if let Some(task) = task {
                         tasks.push(task);
                     }
                 }
 
-                // If there are no tasks, send empty response immediately
-                // Otherwise, send tasks for async processing
                 if tasks.is_empty() {
                     Ok(vec![DeviceSend::ToCoordinator(Box::new(
                         DeviceToCoordinatorMessage::Signing(

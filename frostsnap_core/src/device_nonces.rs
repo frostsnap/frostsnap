@@ -21,6 +21,9 @@ pub struct NonceJob {
     pub stream_id: NonceStreamId,
     seed_material: RatchetSeedMaterial,
     index: u32,
+    /// The index the device had consumed up to when this job was made. `index` ratchets as nonces
+    /// are generated; this stays put so the reply can report the stream's floor to the coordinator.
+    device_index: u32,
     target_index: u32,
     nonces: Vec<binonce::Nonce>,
     skip_to: u32,
@@ -132,6 +135,30 @@ impl NonceJobBatch {
         );
         self.tasks.into_iter().map(|t| t.into_segment()).collect()
     }
+
+    /// The reply a completed batch turns into. The embedded device loop and the test harness both
+    /// build the reply here so neither can assemble it differently.
+    pub fn into_nonce_response(self) -> crate::message::signing::DeviceSigning {
+        assert!(
+            self.current_task_index >= self.tasks.len(),
+            "into_nonce_response called on unfinished NonceJobBatch ({}/{} tasks complete)",
+            self.current_task_index,
+            self.tasks.len()
+        );
+        crate::message::signing::DeviceSigning::NonceResponse2 {
+            streams: self
+                .tasks
+                .into_iter()
+                .map(|task| {
+                    let device_index = task.device_index;
+                    crate::message::signing::OpenedNonceStream {
+                        device_index,
+                        segment: task.into_segment(),
+                    }
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Raw seed material that gets ratcheted forward and stored between uses.
@@ -207,11 +234,25 @@ pub trait NonceStreamSlot {
     ) -> Option<NonceJob> {
         let value = self.read_slot()?;
         let our_index = value.index;
-        if our_index > state.index || state.remaining < nonce_batch_size {
+        if our_index == state.index {
+            // Indices agree: the coordinator holds [index, index + remaining), so only the missing
+            // tail is generated — or nothing, when it already holds a full batch.
+            if state.remaining >= nonce_batch_size {
+                None
+            } else {
+                Some(value.nonce_task(
+                    Some(state.index + state.remaining),
+                    (nonce_batch_size - state.remaining) as usize,
+                ))
+            }
+        } else if our_index > state.index || state.remaining < nonce_batch_size {
+            // The device is ahead (a restore left the coordinator behind) or the coordinator is
+            // short, so a fresh batch is generated from the device's index.
             Some(value.nonce_task(None, nonce_batch_size as usize))
-        } else if our_index == state.index {
-            None
         } else {
+            // The device is behind because the coordinator consumed nonces for a sign the device
+            // never completed, so the unused gap [our_index, state.index) is regenerated for the
+            // coordinator to take back.
             Some(value.nonce_task(None, (state.index - our_index) as usize))
         }
     }
@@ -491,6 +532,7 @@ impl SecretNonceSlot {
             // Start from the slot's current index, not the requested start
             // The task will skip forward as needed
             index: self.index,
+            device_index: self.index,
             target_index: last,
             nonces: Vec::with_capacity(length),
             skip_to: start,
