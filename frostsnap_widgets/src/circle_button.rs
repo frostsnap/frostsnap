@@ -10,12 +10,10 @@ use tinybmp::Bmp;
 const CIRCLE_RADIUS: u32 = 50;
 const CIRCLE_DIAMETER: u32 = CIRCLE_RADIUS * 2;
 
-const TOUCH_ICON_DATA: &[u8] = include_bytes!("../assets/touch-icon-100x100.bmp");
-
 type TouchIcon = Center<crate::Image<GrayToAlpha<Bmp<'static, Gray8>, Rgb565>>>;
 
 fn make_icon(color: Rgb565) -> TouchIcon {
-    let bmp = Bmp::<Gray8>::from_slice(TOUCH_ICON_DATA).expect("valid BMP");
+    let bmp = Bmp::<Gray8>::from_slice(crate::icons::TOUCH_ICON).expect("valid BMP");
     Center::new(crate::Image::new(GrayToAlpha::new(bmp, color)))
 }
 

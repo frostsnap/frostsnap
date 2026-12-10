@@ -11,9 +11,6 @@ use embedded_graphics::{
 use frostsnap_core::message::HeldShare2;
 use tinybmp::Bmp;
 
-pub const LOGO_DATA: &[u8] = include_bytes!("../assets/frostsnap-icon-80x96.bmp");
-const WARNING_ICON_DATA: &[u8] = include_bytes!("../assets/warning-icon-24x24.bmp");
-
 type Image = crate::Image<GrayToAlpha<Bmp<'static, Gray8>, Rgb565>>;
 
 fn version_text(firmware_version: impl core::fmt::Display) -> Padding<Text> {
@@ -72,8 +69,8 @@ pub struct StandbyHasKey {
 impl StandbyHasKey {
     pub fn new(device_name: impl Into<String>, held_share: HeldShare2) -> Self {
         let recovery_warning = if held_share.access_structure_ref.is_none() {
-            let warning_bmp =
-                Bmp::<Gray8>::from_slice(WARNING_ICON_DATA).expect("Failed to load warning BMP");
+            let warning_bmp = Bmp::<Gray8>::from_slice(crate::icons::WARNING_ICON)
+                .expect("Failed to load warning BMP");
             let warning_icon = Image::new(GrayToAlpha::new(warning_bmp, PALETTE.warning));
 
             let warning_text = Text::new(
@@ -137,7 +134,8 @@ pub struct Standby {
 impl Standby {
     /// Create a new Standby widget in startup mode (just logo, empty body)
     pub fn new(firmware_version: impl core::fmt::Display) -> Self {
-        let logo_bmp = Bmp::<Gray8>::from_slice(LOGO_DATA).expect("Failed to load BMP");
+        let logo_bmp =
+            Bmp::<Gray8>::from_slice(crate::icons::FROSTSNAP_LOGO).expect("Failed to load BMP");
         let logo = Image::new(GrayToAlpha::new(logo_bmp, PALETTE.logo));
         let padded_logo = Padding::only(logo).top(30).bottom(20).build();
 
