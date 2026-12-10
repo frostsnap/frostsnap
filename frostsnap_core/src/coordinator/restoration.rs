@@ -205,6 +205,10 @@ pub struct State {
     tmp_waiting_consolidate: BTreeSet<PendingConsolidation>,
 
     pub(super) tmp_waiting_save: BTreeMap<(DeviceId, ShareImage), (RestorationId, HeldShare2)>,
+    /// Shares whose save to a restoration the device never confirmed. The device may hold them
+    /// there, so they are kept for that restoration, though not counted as on any device, until
+    /// it is deleted or one of them is confirmed in it.
+    pub(super) tmp_unconfirmed_saves: BTreeMap<ShareImage, RestorationId>,
 }
 
 impl State {
@@ -310,11 +314,18 @@ impl State {
                         held_share: held_share.clone(),
                     };
                     state.access_structure.add_share(recover_share, fingerprint);
+                    if self.tmp_unconfirmed_saves.get(&held_share.share_image)
+                        == Some(&restoration_id)
+                    {
+                        self.tmp_unconfirmed_saves.remove(&held_share.share_image);
+                    }
                 } else {
                     fail!("restoration id didn't exist")
                 }
             }
             DeleteRestoration { restoration_id } => {
+                self.tmp_unconfirmed_saves
+                    .retain(|_, kept_for| *kept_for != restoration_id);
                 let existed = self.restorations.remove(&restoration_id).is_some();
                 if !existed {
                     return None;
@@ -364,6 +375,7 @@ impl State {
     pub fn clear_tmp_data(&mut self) {
         self.tmp_waiting_consolidate.clear();
         self.tmp_waiting_save.clear();
+        self.tmp_unconfirmed_saves.clear();
     }
 }
 
@@ -469,6 +481,22 @@ impl FrostCoordinator {
         }]
     }
 
+    /// For when the device went before confirming the save. It may or may not have saved the
+    /// backup, so the share stops counting as on it, and a confirmation that still turns up is
+    /// refused: what the device holds shows when it is next asked. Until then the share is kept
+    /// for the restoration, so no other can take it.
+    pub fn stop_waiting_for_save(&mut self, device_id: DeviceId, share_image: ShareImage) {
+        if let Some((restoration_id, _)) = self
+            .restoration
+            .tmp_waiting_save
+            .remove(&(device_id, share_image))
+        {
+            self.restoration
+                .tmp_unconfirmed_saves
+                .insert(share_image, restoration_id);
+        }
+    }
+
     /// This is for telling the device to consolidate a backup when we have recovered the key already.
     /// If the key is recovering you have to consolidate it after recovery has finished.
     pub fn tell_device_to_consolidate_physical_backup(
@@ -513,6 +541,13 @@ impl FrostCoordinator {
             key_name,
             purpose,
         })
+    }
+
+    /// As [`Self::stop_waiting_for_save`], for a consolidation.
+    pub fn stop_waiting_for_consolidation(&mut self, consolidation: PendingConsolidation) {
+        self.restoration
+            .tmp_waiting_consolidate
+            .remove(&consolidation);
     }
 
     pub fn add_recovery_share_to_restoration(
@@ -1420,16 +1455,21 @@ impl fmt::Display for RestorePhysicalBackupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RestorePhysicalBackupError::UnknownRestorationId => {
-                write!(f, "Coordinator didn't have the restoration id")
-            }
-            RestorePhysicalBackupError::AlreadyGotThisShare => {
                 write!(
                     f,
-                    "The key on this device has already been added to the restoration"
+                    "This restore has ended. Close this screen and start a new restore."
                 )
             }
+            RestorePhysicalBackupError::AlreadyGotThisShare => {
+                write!(f, "This key is already part of this restore.")
+            }
             RestorePhysicalBackupError::ShareBelongsElsewhere { location } => {
-                write!(f, "This key share already belongs to {} '{}' and cannot be added to this restoration", location.key_purpose.key_type_noun(), location.key_name)
+                write!(
+                    f,
+                    "This key belongs to the {} '{}', so this restore can't use the key.",
+                    location.key_purpose.key_type_noun(),
+                    location.key_name
+                )
             }
         }
     }
@@ -1441,21 +1481,24 @@ impl fmt::Display for RestoreRecoverShareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RestoreRecoverShareError::UnknownRestorationId => {
-                write!(f, "Coordinator didn't have the restoration id")
-            }
-            RestoreRecoverShareError::AcccessStructureMismatch => {
-                write!(f, "Access structure doesn't match one of the other shares")
-            }
-            RestoreRecoverShareError::AlreadyGotThisShare => {
                 write!(
                     f,
-                    "The key share on this device has already been added to the restoration"
+                    "This restore has ended. Close this screen and start a new restore."
                 )
+            }
+            RestoreRecoverShareError::AcccessStructureMismatch => {
+                write!(
+                    f,
+                    "This key doesn't go with the keys added so far, so this restore can't use the key."
+                )
+            }
+            RestoreRecoverShareError::AlreadyGotThisShare => {
+                write!(f, "The key on this device is already part of this restore.")
             }
             RestoreRecoverShareError::ShareBelongsElsewhere { location } => {
                 write!(
                     f,
-                    "This key share belongs to key '{}' and cannot be added to this restoration",
+                    "This key belongs to '{}', so this restore can't use the key.",
                     location.key_name
                 )
             }
@@ -1491,13 +1534,16 @@ impl fmt::Display for RecoverShareError {
         let noun = self.key_purpose.key_type_noun();
         match &self.kind {
             RecoverShareErrorKind::AlreadyGotThisShare => {
-                write!(f, "This {} already has this key share", noun)
+                write!(f, "This device is already part of this {noun}.")
             }
-            RecoverShareErrorKind::NoSuchAccessStructure => {
-                write!(f, "Could not find this {} to add the key share to", noun)
-            }
+            // Raised both when the key is gone and when only its set of devices is, and in the
+            // first case `noun` is a fallback, so the text names neither.
+            RecoverShareErrorKind::NoSuchAccessStructure => write!(
+                f,
+                "The app can't find where this key belongs, so the key can't be added."
+            ),
             RecoverShareErrorKind::ShareImageIsWrong => {
-                write!(f, "This key share doesn't belong to this {}", noun)
+                write!(f, "This key doesn't belong to this {noun}.")
             }
             RecoverShareErrorKind::DecryptionError => {
                 write!(f, "The application provided the wrong decryption key so we couldn't verify the key share for this {}.", noun)
@@ -1505,8 +1551,7 @@ impl fmt::Display for RecoverShareError {
             RecoverShareErrorKind::AccessStructureMismatch => {
                 write!(
                     f,
-                    "The key share is for a different access structure of this {}",
-                    noun
+                    "This key doesn't go with the other keys of this {noun}, so it can't be added."
                 )
             }
         }

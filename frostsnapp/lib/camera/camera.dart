@@ -114,7 +114,11 @@ class _AddressScannerState extends State<AddressScanner> {
       }
       return FrameScanResult();
     } catch (e) {
-      return FrameScanResult(error: "Error scanning QR: $e");
+      return FrameScanResult(
+        error:
+            'The app couldn\'t read images from this camera. Try another '
+            'camera. $e',
+      );
     } finally {
       _processing = false;
     }

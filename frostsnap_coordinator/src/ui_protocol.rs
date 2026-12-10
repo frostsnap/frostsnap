@@ -59,12 +59,16 @@ pub struct UiStack {
 
 impl UiStack {
     pub fn get_mut<T: UiProtocol>(&mut self) -> Option<&mut T> {
-        for protocol in self.protocols.iter_mut().rev() {
-            if let Some(found) = protocol.as_mut().as_mut_any().downcast_mut::<T>() {
-                return Some(found);
-            }
-        }
-        None
+        self.find_mut(|_: &T| true)
+    }
+
+    /// The topmost protocol of type `T` that `pick` accepts.
+    pub fn find_mut<T: UiProtocol>(&mut self, pick: impl Fn(&T) -> bool) -> Option<&mut T> {
+        self.protocols
+            .iter_mut()
+            .rev()
+            .filter_map(|protocol| protocol.as_mut().as_mut_any().downcast_mut::<T>())
+            .find(|protocol| pick(protocol))
     }
 
     pub fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) {
