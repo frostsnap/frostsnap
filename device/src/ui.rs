@@ -3,7 +3,9 @@ use alloc::{boxed::Box, string::String};
 use frost_backup::ShareBackup;
 use frostsnap_comms::{DeviceName, Sha256Digest};
 use frostsnap_core::{
-    device::{restoration::EnterBackupPhase, KeyGenPhase3, SignPhase1},
+    device::{
+        healthcheck::HealthCheckPhase1, restoration::EnterBackupPhase, KeyGenPhase3, SignPhase1,
+    },
     message::HeldShare2,
     schnorr_fun::frost::ShareIndex,
     tweak::BitcoinBip32Path,
@@ -114,6 +116,10 @@ pub enum Prompt {
         phase: Box<SignPhase1>,
         rand_seed: u32,
     },
+    HealthCheck {
+        key_name: String,
+        phase: Box<HealthCheckPhase1>,
+    },
     ConfirmFirmwareUpgrade {
         firmware_digest: Sha256Digest,
         size: u32,
@@ -145,6 +151,9 @@ pub enum UiEvent {
     },
     SigningConfirm {
         phase: Box<SignPhase1>,
+    },
+    HealthCheckConfirm {
+        phase: Box<HealthCheckPhase1>,
     },
     EnteredShareBackup {
         phase: EnterBackupPhase,

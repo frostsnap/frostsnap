@@ -1,9 +1,11 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, string::String};
 use bitcoin::Address;
 use frost_backup::ShareBackup;
 use frostsnap_comms::Sha256Digest;
 use frostsnap_core::{
-    device::{restoration::EnterBackupPhase, KeyGenPhase3, SignPhase1},
+    device::{
+        healthcheck::HealthCheckPhase1, restoration::EnterBackupPhase, KeyGenPhase3, SignPhase1,
+    },
     schnorr_fun::frost::ShareIndex,
     tweak::BitcoinBip32Path,
     AccessStructureRef, SignTask,
@@ -14,7 +16,7 @@ use frostsnap_widgets::{
     layout::*,
     sign_prompt::SignTxPrompt,
     AddressWithIndex, DeviceNameScreen, EraseDevice, EraseProgress, FirmwareUpgradeConfirm,
-    FirmwareUpgradeProgress, SignMessageConfirm, Standby,
+    FirmwareUpgradeProgress, HealthCheckConfirm, SignMessageConfirm, Standby,
 };
 
 use crate::ui::FirmwareUpgradeStatus;
@@ -45,6 +47,11 @@ pub enum WidgetTree {
     SignTestPrompt {
         widget: Box<SignMessageConfirm>,
         phase: Option<Box<SignPhase1>>,
+    },
+
+    HealthCheckPrompt {
+        widget: Box<HealthCheckConfirm>,
+        phase: Option<Box<HealthCheckPhase1>>,
     },
 
     /// Firmware upgrade confirmation screen
@@ -156,6 +163,17 @@ impl WidgetTree {
                 standby.set_welcome();
                 Self::Standby(Box::new(standby))
             }
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn build_health_check_prompt(
+        key_name: String,
+        phase: Box<HealthCheckPhase1>,
+    ) -> Self {
+        Self::HealthCheckPrompt {
+            widget: Box::new(HealthCheckConfirm::new(key_name)),
+            phase: Some(phase),
         }
     }
 

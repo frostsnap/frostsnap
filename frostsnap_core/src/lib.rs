@@ -42,6 +42,8 @@ use tweak::Xpub;
 
 #[cfg(feature = "rusqlite")]
 mod sqlite;
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 
 #[macro_use]
 extern crate alloc;

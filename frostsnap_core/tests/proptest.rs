@@ -1,5 +1,3 @@
-mod common;
-use common::*;
 use proptest::{
     array,
     prelude::*,
@@ -8,14 +6,19 @@ use proptest::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+use frostsnap_core::test_utils::*;
 use frostsnap_core::{
     bitcoin_transaction::{LocalSpk, TransactionTemplate},
     coordinator::{
-        BeginKeygen, CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage,
-        CoordinatorToUserSigningMessage,
+        healthcheck::HealthCheckOutcome, BeginKeygen, CoordinatorToUserKeyGenMessage,
+        CoordinatorToUserMessage, CoordinatorToUserSigningMessage,
     },
-    device::{DeviceToUserMessage, KeyGenPhase3, KeyPurpose, SignPhase1},
+    device::{
+        healthcheck::HealthCheckPhase1, DeviceToUserMessage, KeyGenPhase3, KeyPurpose, SignPhase1,
+    },
+    device_nonces::NonceStreamSlot,
     message::{self, DeviceSend, DeviceToCoordinatorMessage},
+    nonce_stream::CoordNonceStreamState,
     tweak::{BitcoinBip32Path, NormalIndex},
     AccessStructureRef, DeviceId, KeygenId, SignSessionId, WireSignTask,
 };
@@ -30,6 +33,8 @@ struct RefState {
     finished_keygens: Vec<RefFinishedKey>,
     sign_sessions: Vec<RefSignSession>,
     device_nonce_streams: BTreeMap<DeviceId, Vec<RefNonceStream>>,
+    health_checks: BTreeMap<DeviceId, RefHealthCheck>,
+    n_health_checks_acked: usize,
     n_nonce_slots: usize,
     n_desired_nonce_streams_coord: usize,
     nonce_batch_size: u32,
@@ -43,7 +48,10 @@ impl RefState {
     fn is_stream_locked(&self, device_id: DeviceId, stream_id: usize) -> bool {
         self.sign_sessions.iter().any(|session| {
             !session.canceled && session.device_streams.get(&device_id) == Some(&stream_id)
-        })
+        }) || self
+            .health_checks
+            .get(&device_id)
+            .is_some_and(|check| check.stream_id == stream_id)
     }
 
     fn get_device_stream_for_signing_session(
@@ -61,9 +69,14 @@ impl RefState {
             .iter()
             .enumerate()
             .find(|(stream_id, stream)| {
-                !self.is_stream_locked(device_id, *stream_id) && stream.nonces_available >= n_inputs
+                !self.is_stream_locked(device_id, *stream_id) && stream.available() >= n_inputs
             })
             .map(|(stream_id, _)| stream_id)
+    }
+
+    fn can_start_health_check(&self, device_id: DeviceId) -> bool {
+        !self.health_checks.contains_key(&device_id)
+            && self.find_available_stream(device_id, 1).is_some()
     }
 
     fn max_available_nonces_for_device(&self, device_id: DeviceId) -> usize {
@@ -74,7 +87,7 @@ impl RefState {
                     .iter()
                     .enumerate()
                     .filter(|(stream_id, _)| !self.is_stream_locked(device_id, *stream_id))
-                    .map(|(_, stream)| stream.nonces_available)
+                    .map(|(_, stream)| stream.available())
                     .max()
             })
             .unwrap_or(0)
@@ -92,7 +105,7 @@ impl RefState {
             .collect();
         for device_id in devices_to_consume {
             let stream = self.get_device_stream_for_signing_session(&session, &device_id);
-            stream.nonces_available = stream.nonces_available.saturating_sub(session.n_inputs);
+            stream.start = (stream.start + session.n_inputs as u32).min(stream.end);
         }
     }
 
@@ -110,7 +123,7 @@ impl RefState {
             .iter()
             .filter(|(device_id, streams)| {
                 streams.iter().enumerate().any(|(stream_id, stream)| {
-                    !self.is_stream_locked(**device_id, stream_id) && stream.nonces_available > 0
+                    !self.is_stream_locked(**device_id, stream_id) && stream.available() > 0
                 })
             })
             .map(|(device_id, _)| *device_id)
@@ -162,9 +175,28 @@ impl RefFinishedKey {
     }
 }
 
+/// Absolute indices, so a health-check reply's replenishment can be merged the way the
+/// coordinator merges it: up to its end, never moving `start` back.
 #[derive(Clone, Debug)]
 struct RefNonceStream {
-    nonces_available: usize,
+    start: u32,
+    end: u32,
+    /// The next index the device itself will sign with.
+    device_next: u32,
+}
+
+impl RefNonceStream {
+    fn available(&self) -> usize {
+        (self.end - self.start) as usize
+    }
+}
+
+/// A live health check has consumed one nonce and locks its stream until it is answered or
+/// cancelled.
+#[derive(Clone, Debug)]
+struct RefHealthCheck {
+    stream_id: usize,
+    index: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +235,17 @@ enum Transition {
         key_index: usize,
         device_id: DeviceId,
     },
+    CStartHealthCheck {
+        key_index: usize,
+        device_id: DeviceId,
+    },
+    DAckHealthCheck {
+        device_id: DeviceId,
+    },
+    /// The user declines or unplugs: the reply never comes and the app cancels the check.
+    DDropHealthCheck {
+        device_id: DeviceId,
+    },
 }
 
 impl ReferenceStateMachine for RefState {
@@ -229,6 +272,8 @@ impl ReferenceStateMachine for RefState {
                         finished_keygens: Default::default(),
                         sign_sessions: Default::default(),
                         device_nonce_streams: Default::default(), // Start with no streams, CNonceReplenish will add them
+                        health_checks: Default::default(),
+                        n_health_checks_acked: 0,
                         n_nonce_slots,
                         n_desired_nonce_streams_coord,
                         nonce_batch_size,
@@ -364,13 +409,13 @@ impl ReferenceStateMachine for RefState {
             }
         }
 
-        let unfinished_sesssions = state
+        let active_sessions = state
             .sign_sessions
             .iter()
-            .filter(|session| !session.active())
-            .enumerate();
+            .enumerate()
+            .filter(|(_, session)| session.active());
 
-        for (index, session) in unfinished_sesssions {
+        for (index, session) in active_sessions {
             // coord send sign request
             {
                 let candidates = session
@@ -446,6 +491,42 @@ impl ReferenceStateMachine for RefState {
                     })
                     .boxed();
                 trans.push((1, to_delete));
+            }
+        }
+
+        {
+            let candidates = state
+                .finished_keygens
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| !key.deleted)
+                .flat_map(|(key_index, key)| {
+                    key.signers()
+                        .into_iter()
+                        .filter(|device_id| state.can_start_health_check(*device_id))
+                        .map(move |device_id| (key_index, device_id))
+                })
+                .collect::<Vec<_>>();
+            if !candidates.is_empty() {
+                let start_check = sample::select(candidates)
+                    .prop_map(|(key_index, device_id)| Transition::CStartHealthCheck {
+                        key_index,
+                        device_id,
+                    })
+                    .boxed();
+                trans.push((3, start_check));
+            }
+
+            let live = state.health_checks.keys().copied().collect::<Vec<_>>();
+            if !live.is_empty() {
+                let drop_check = sample::select(live.clone())
+                    .prop_map(|device_id| Transition::DDropHealthCheck { device_id })
+                    .boxed();
+                trans.push((1, drop_check));
+                let ack_check = sample::select(live)
+                    .prop_map(|device_id| Transition::DAckHealthCheck { device_id })
+                    .boxed();
+                trans.push((5, ack_check));
             }
         }
 
@@ -543,6 +624,21 @@ impl ReferenceStateMachine for RefState {
                 .finished_keygens
                 .get(*key_index)
                 .is_some_and(|key| !key.deleted && key.signers().contains(device_id)),
+            Transition::CStartHealthCheck {
+                key_index,
+                device_id,
+            } => match state.finished_keygens.get(*key_index) {
+                Some(key) => {
+                    !key.deleted
+                        && key.signers().contains(device_id)
+                        && state.can_start_health_check(*device_id)
+                }
+                None => false,
+            },
+            Transition::DAckHealthCheck { device_id }
+            | Transition::DDropHealthCheck { device_id } => {
+                state.health_checks.contains_key(device_id)
+            }
         }
     }
 
@@ -576,24 +672,53 @@ impl ReferenceStateMachine for RefState {
             }
             Transition::CNonceReplenish { device_id } => {
                 // Initialize or replenish nonce streams for this device
-                let streams = state
+                state
                     .device_nonce_streams
                     .entry(device_id)
                     .or_insert_with(|| {
                         // Create n_nonce_slots streams for this device
                         (0..state.n_nonce_slots)
                             .map(|_| RefNonceStream {
-                                nonces_available: 0,
+                                start: 0,
+                                end: 0,
+                                device_next: 0,
                             })
                             .collect()
                     });
 
                 // Replenish up to n_desired_nonce_streams_coord streams
                 // The coordinator requests this many streams to be replenished
-                let streams_to_replenish =
-                    streams.iter_mut().take(state.n_desired_nonce_streams_coord);
-                for stream in streams_to_replenish {
-                    stream.nonces_available = state.nonce_batch_size as usize;
+                let n_desired = state.n_desired_nonce_streams_coord;
+                let batch = state.nonce_batch_size;
+                for stream_id in 0..n_desired.min(state.n_nonce_slots) {
+                    if state.is_stream_locked(device_id, stream_id) {
+                        continue;
+                    }
+                    let stream =
+                        &mut state.device_nonce_streams.get_mut(&device_id).unwrap()[stream_id];
+                    let (from, to) =
+                        if stream.device_next > stream.start || stream.end - stream.start < batch {
+                            (stream.device_next, stream.device_next + batch)
+                        } else {
+                            (stream.device_next, stream.start)
+                        };
+                    if from >= to {
+                        continue;
+                    }
+                    let connected = if from > stream.start {
+                        stream.end >= from
+                    } else {
+                        to >= stream.start
+                    };
+                    if !connected || stream.start == stream.end {
+                        if to - from >= stream.end - stream.start {
+                            stream.start = from;
+                            stream.end = to;
+                        }
+                    } else {
+                        stream.start = stream.start.min(from);
+                        stream.end = stream.end.max(to);
+                    }
                 }
             }
             Transition::CStartSign {
@@ -643,7 +768,9 @@ impl ReferenceStateMachine for RefState {
 
                 // Replenish nonces after signing (device sends back replenishment)
                 let stream = state.get_device_stream_for_signing_session(&session, &device_id);
-                stream.nonces_available = nonce_batch_size;
+                stream.start += session.n_inputs as u32;
+                stream.end = stream.start + nonce_batch_size as u32;
+                stream.device_next = stream.start;
             }
             Transition::CDeleteKey { key_index } => {
                 let sessions_to_cancel: Vec<_> = state
@@ -669,6 +796,30 @@ impl ReferenceStateMachine for RefState {
                         .insert(device_id);
                 }
             }
+            Transition::CStartHealthCheck { device_id, .. } => {
+                let stream_id = state
+                    .find_available_stream(device_id, 1)
+                    .expect("state transition should be valid");
+                let stream =
+                    &mut state.device_nonce_streams.get_mut(&device_id).unwrap()[stream_id];
+                let index = stream.start;
+                stream.start += 1;
+                state
+                    .health_checks
+                    .insert(device_id, RefHealthCheck { stream_id, index });
+            }
+            Transition::DAckHealthCheck { device_id } => {
+                let check = state.health_checks.remove(&device_id).unwrap();
+                let nonce_batch_size = state.nonce_batch_size;
+                let stream =
+                    &mut state.device_nonce_streams.get_mut(&device_id).unwrap()[check.stream_id];
+                stream.device_next = check.index + 1;
+                stream.end = stream.end.max(check.index + 1 + nonce_batch_size);
+                state.n_health_checks_acked += 1;
+            }
+            Transition::DDropHealthCheck { device_id } => {
+                state.health_checks.remove(&device_id);
+            }
         }
 
         state
@@ -683,12 +834,15 @@ struct HappyPathTest {
     env: ProptestEnv,
     finished_keygens: Vec<AccessStructureRef>,
     sign_sessions: Vec<SignSessionId>,
+    health_checks: BTreeMap<DeviceId, SignSessionId>,
 }
 
 #[derive(Default, Debug)]
 pub struct ProptestEnv {
     device_keygen_acks: BTreeMap<KeygenId, BTreeMap<DeviceId, KeyGenPhase3>>,
     sign_reqs: BTreeMap<SignSessionId, BTreeMap<DeviceId, SignPhase1>>,
+    health_check_reqs: BTreeMap<DeviceId, HealthCheckPhase1>,
+    health_check_outcomes: Vec<HealthCheckOutcome>,
     coordinator_keygen_acks: BTreeSet<KeygenId>,
     finished_signatures: BTreeSet<SignSessionId>,
 }
@@ -717,6 +871,9 @@ impl Env for ProptestEnv {
                     self.finished_signatures.insert(session_id);
                 }
             },
+            CoordinatorToUserMessage::HealthCheck { outcome, .. } => {
+                self.health_check_outcomes.push(outcome);
+            }
             _ => { /* nothing needs doing */ }
         }
     }
@@ -750,6 +907,9 @@ impl Env for ProptestEnv {
             VerifyAddress { .. } => {
                 // we dont actually confirm on the device
             }
+            HealthCheckRequest { phase, .. } => {
+                self.health_check_reqs.insert(from, *phase);
+            }
             NonceJobs(mut batch) => {
                 // Run the batch to completion and send a single response
                 batch.run_until_finished(&mut TestDeviceKeyGen);
@@ -779,6 +939,7 @@ impl StateMachineTest for HappyPathTest {
             env: ProptestEnv::default(),
             finished_keygens: Default::default(),
             sign_sessions: Default::default(),
+            health_checks: Default::default(),
         }
     }
 
@@ -793,6 +954,7 @@ impl StateMachineTest for HappyPathTest {
             env,
             finished_keygens,
             sign_sessions,
+            health_checks,
         } = &mut state;
         match transition {
             Transition::CStartKeygen(do_keygen) => {
@@ -837,7 +999,26 @@ impl StateMachineTest for HappyPathTest {
                     ref_state.n_desired_nonce_streams_coord,
                     rng,
                 );
+                let locked = run.coordinator.locked_nonce_streams();
+                let locked_slots = |run: &mut Run| {
+                    locked
+                        .iter()
+                        .map(|stream_id| {
+                            run.device(device_id)
+                                .nonce_slots()
+                                .get(*stream_id)
+                                .and_then(|slot| slot.read_slot())
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let before = locked_slots(run);
                 run.extend(messages);
+                run.run_until_finished(env, rng).unwrap();
+                assert_eq!(
+                    locked_slots(run),
+                    before,
+                    "the request lists locked streams, and must leave them as they were on the device"
+                );
             }
             Transition::CStartSign {
                 key_index,
@@ -896,6 +1077,7 @@ impl StateMachineTest for HappyPathTest {
                 let req =
                     run.coordinator
                         .request_device_sign(session_id, device_id, TEST_ENCRYPTION_KEY);
+                assert_nonces_unused(run, device_id, req.request_sign.device_sign_req.nonces);
                 run.extend(req);
             }
             Transition::CCancelSignSession { session_index } => {
@@ -937,6 +1119,39 @@ impl StateMachineTest for HappyPathTest {
                     "delete_share's refusal must match whether the device signs in an open session"
                 );
             }
+            Transition::CStartHealthCheck {
+                key_index,
+                device_id,
+            } => {
+                let req = run
+                    .coordinator
+                    .request_health_check(
+                        device_id,
+                        finished_keygens[key_index],
+                        TEST_ENCRYPTION_KEY,
+                        rng,
+                    )
+                    .unwrap();
+                assert_nonces_unused(run, device_id, req.request.nonces);
+                health_checks.insert(device_id, req.request.session_id());
+                run.extend(req);
+            }
+            Transition::DAckHealthCheck { device_id } => {
+                health_checks.remove(&device_id);
+                let phase = env.health_check_reqs.remove(&device_id).unwrap();
+                // The device refuses any nonce it has already signed with, so this succeeding
+                // means neither signing nor another check reused it.
+                let ack = run
+                    .device(device_id)
+                    .health_check_ack(phase, &mut TestDeviceKeyGen)
+                    .unwrap();
+                run.extend_from_device(device_id, ack);
+            }
+            Transition::DDropHealthCheck { device_id } => {
+                env.health_check_reqs.remove(&device_id);
+                let session_id = health_checks.remove(&device_id).unwrap();
+                run.coordinator.cancel_health_check(device_id, session_id);
+            }
         }
 
         run.run_until_finished(env, rng).unwrap();
@@ -954,7 +1169,32 @@ impl StateMachineTest for HappyPathTest {
                 assert!(state.env.finished_signatures.contains(&ssid));
             }
         }
+        assert_eq!(
+            state.env.health_check_outcomes.len(),
+            ref_state.n_health_checks_acked
+        );
+        assert!(state
+            .env
+            .health_check_outcomes
+            .iter()
+            .all(|outcome| *outcome == HealthCheckOutcome::Healthy));
     }
+}
+
+/// The coordinator must never offer a nonce the device has already signed with.
+fn assert_nonces_unused(run: &mut Run, device_id: DeviceId, nonces: CoordNonceStreamState) {
+    let device_next = run
+        .device(device_id)
+        .nonce_slots()
+        .get(nonces.stream_id)
+        .and_then(|slot| slot.read_slot())
+        .map(|slot| slot.index)
+        .unwrap_or(0);
+    assert!(
+        nonces.index >= device_next,
+        "coordinator offered nonce {} but the device is at {device_next}",
+        nonces.index
+    );
 }
 
 // Setup the state machine test using the `prop_state_machine!` macro

@@ -127,10 +127,13 @@ impl NonceCache {
         available
     }
 
+    /// While a device has a locked stream no new stream is opened: a device short of free slots
+    /// would make room for it by evicting one of its streams, and could pick the locked one.
     pub fn generate_nonce_stream_opening_requests(
         &self,
         device_id: DeviceId,
         min_streams: usize,
+        locked_streams: &BTreeSet<NonceStreamId>,
         rng: &mut impl rand_core::RngCore,
     ) -> impl IntoIterator<Item = CoordNonceStreamState> {
         let mut stream_ids = vec![];
@@ -140,7 +143,15 @@ impl NonceCache {
             .cloned()
             .unwrap_or_default()
             .into_iter();
-        let new_streams_needed = min_streams.saturating_sub(streams.len());
+        let any_locked = self
+            .by_device
+            .get(&device_id)
+            .is_some_and(|streams| streams.keys().any(|id| locked_streams.contains(id)));
+        let new_streams_needed = if any_locked {
+            0
+        } else {
+            min_streams.saturating_sub(streams.len())
+        };
         for _ in 0..new_streams_needed {
             stream_ids.push(CoordNonceStreamState {
                 stream_id: NonceStreamId::random(rng),

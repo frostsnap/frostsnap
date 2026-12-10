@@ -1,7 +1,6 @@
 /// Tests to ensure backward compatibility of device mutations
-mod common;
-
 use frost_backup::ShareBackup;
+use frostsnap_core::assert_bincode_hex_eq;
 use frostsnap_core::device::{
     restoration::*, EncryptedSecretShare, KeyPurpose, Mutation, SaveShareMutation,
 };

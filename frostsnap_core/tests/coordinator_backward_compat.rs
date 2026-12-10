@@ -1,6 +1,5 @@
 /// Tests to ensure backward compatibility of coordinator mutations
-mod common;
-
+use frostsnap_core::assert_bincode_hex_eq;
 use frostsnap_core::coordinator::{
     keys::KeyMutation,
     restoration::{PendingConsolidation, RestorationMutation},

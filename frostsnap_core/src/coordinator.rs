@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet};
 use tracing::{event, Level};
 
 mod coordinator_to_user;
+pub mod healthcheck;
 pub mod keys;
 pub mod restoration;
 pub mod signing;
@@ -52,6 +53,7 @@ pub struct FrostCoordinator {
     active_signing_sessions: BTreeMap<SignSessionId, ActiveSignSession>,
     active_sign_session_order: Vec<SignSessionId>,
     finished_signing_sessions: BTreeMap<SignSessionId, FinishedSignSession>,
+    live_health_checks: BTreeMap<DeviceId, healthcheck::LiveHealthCheck>,
     restoration: restoration::State,
     pub keygen_fingerprint: schnorr_fun::frost::Fingerprint,
 }
@@ -625,7 +627,13 @@ impl FrostCoordinator {
                 crate::message::signing::DeviceSigning::NonceResponse { segments },
             ) => {
                 let mut outgoing = vec![];
+                let locked_streams = self.locked_nonce_streams();
                 for new_segment in segments {
+                    // A locked stream's nonces are spoken for, and this report can predate them
+                    // being used.
+                    if locked_streams.contains(&new_segment.stream_id) {
+                        continue;
+                    }
                     self.nonce_cache
                         .check_can_extend(from, &new_segment)
                         .map_err(|e| {
@@ -634,7 +642,6 @@ impl FrostCoordinator {
                                 format!("couldn't extend nonces: {e}"),
                             )
                         })?;
-
                     self.mutate(Mutation::Signing(SigningMutation::NewNonces {
                         device_id: from,
                         nonce_segment: new_segment,
@@ -977,6 +984,9 @@ impl FrostCoordinator {
             DeviceToCoordinatorMessage::Restoration(message) => {
                 self.recv_restoration_message(from, message)
             }
+            DeviceToCoordinatorMessage::HealthCheck(message) => {
+                self.recv_health_check_message(from, message, message_kind)
+            }
         }
     }
 
@@ -1139,11 +1149,7 @@ impl FrostCoordinator {
 
         let nonces_by_device = self
             .nonce_cache
-            .new_signing_session(
-                signing_devices,
-                n_signatures,
-                &self.all_used_nonce_streams(),
-            )
+            .new_signing_session(signing_devices, n_signatures, &self.locked_nonce_streams())
             .map_err(StartSignError::NotEnoughNoncesForDevice)?;
 
         let nonces_by_party = nonces_by_device
@@ -1276,6 +1282,7 @@ impl FrostCoordinator {
         desired_nonce_streams: usize,
         rng: &mut impl rand_core::RngCore,
     ) -> NonceReplenishRequest {
+        let locked_streams = self.locked_nonce_streams();
         let replenish_requests = devices
             .iter()
             .map(|device_id| {
@@ -1285,6 +1292,7 @@ impl FrostCoordinator {
                         .generate_nonce_stream_opening_requests(
                             *device_id,
                             desired_nonce_streams,
+                            &locked_streams,
                             rng,
                         )
                         .into_iter()
@@ -1328,7 +1336,7 @@ impl FrostCoordinator {
 
     pub fn nonces_available(&self, device_id: DeviceId) -> BTreeMap<NonceStreamId, u32> {
         self.nonce_cache
-            .nonces_available(device_id, &self.all_used_nonce_streams())
+            .nonces_available(device_id, &self.locked_nonce_streams())
     }
 
     pub fn get_access_structure(
@@ -1430,7 +1438,9 @@ impl FrostCoordinator {
         Ok(())
     }
 
-    pub fn all_used_nonce_streams(&self) -> BTreeSet<NonceStreamId> {
+    /// The nonce streams in use, by active signing sessions and live health checks. Nothing else
+    /// may take nonces from them or replenish them until they are released.
+    pub fn locked_nonce_streams(&self) -> BTreeSet<NonceStreamId> {
         self.active_signing_sessions
             .values()
             .flat_map(|session| {
@@ -1440,6 +1450,11 @@ impl FrostCoordinator {
                     .values()
                     .map(|device_nonces| device_nonces.stream_id)
             })
+            .chain(
+                self.live_health_checks
+                    .values()
+                    .map(|check| check.stream_id()),
+            )
             .collect()
     }
 
@@ -1572,6 +1587,7 @@ impl FrostCoordinator {
 
     pub fn clear_tmp_data(&mut self) {
         self.pending_keygens.clear();
+        self.live_health_checks.clear();
         self.restoration.clear_tmp_data();
     }
 

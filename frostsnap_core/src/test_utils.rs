@@ -1,7 +1,9 @@
-use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
-use frostsnap_core::device::{DevicePrf, DeviceToUserMessage, KeyPurpose};
-use frostsnap_core::message::{CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage};
-use frostsnap_core::{
+//! Runs a coordinator and devices against each other in memory. Core's own tests are built on
+//! it, and it is public so that other crates' tests can start from a real wallet.
+
+use crate::device::{DevicePrf, DeviceToUserMessage, KeyPurpose};
+use crate::message::{CoordinatorToDeviceMessage, DeviceSend, DeviceToCoordinatorMessage};
+use crate::{
     coordinator::{
         keys::KeyMutation, restoration::RestorationMutation, signing::SigningMutation, BeginKeygen,
         CoordinatorSend, CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage,
@@ -10,8 +12,13 @@ use frostsnap_core::{
     device::FrostSigner,
     DeviceId, MessageResult, SymmetricKey,
 };
-use rand::RngCore;
+use alloc::{string::ToString, vec::Vec};
+use bitcoin::hashes::{sha256, Hash, HashEngine, Hmac, HmacEngine};
+use rand_core::RngCore;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+mod env;
+pub use env::TestEnv;
 
 pub const TEST_ENCRYPTION_KEY: SymmetricKey = SymmetricKey([42u8; 32]);
 
@@ -87,7 +94,6 @@ impl DevicePrf for TestDeviceKeyGen {
     }
 }
 
-#[allow(unused)]
 pub trait Env {
     fn user_react_to_coordinator(
         &mut self,
@@ -136,8 +142,15 @@ pub trait Env {
                     .unwrap();
                 run.extend_from_device(from, sign_ack);
             }
+            DeviceToUserMessage::HealthCheckRequest { phase, .. } => {
+                let ack = run
+                    .device(from)
+                    .health_check_ack(*phase, &mut TestDeviceKeyGen)
+                    .unwrap();
+                run.extend_from_device(from, ack);
+            }
             DeviceToUserMessage::Restoration(restoration) => {
-                use frostsnap_core::device::restoration::ToUserRestoration::*;
+                use crate::device::restoration::ToUserRestoration::*;
                 match *restoration {
                     ConsolidateBackup(phase) => {
                         let ack = run.device(from).finish_consolidation(
@@ -212,7 +225,6 @@ impl Run {
         Self::generate_with_nonce_slots_and_batch_size(n_devices, rng, 8, 10)
     }
 
-    #[allow(unused)]
     pub fn start_after_keygen(
         n_devices: usize,
         threshold: u16,
@@ -226,7 +238,6 @@ impl Run {
     }
 
     /// Generates a key on all of the run's devices.
-    #[allow(unused)]
     pub fn keygen(
         &mut self,
         threshold: u16,
@@ -257,7 +268,6 @@ impl Run {
         self.run_until_finished(env, rng).unwrap();
     }
 
-    #[allow(unused)]
     pub fn start_after_keygen_and_nonces(
         n_devices: usize,
         threshold: u16,
@@ -290,7 +300,6 @@ impl Run {
         }
     }
 
-    #[allow(unused)]
     pub fn clear_coordinator(&mut self) {
         let mut coordinator = FrostCoordinator::new();
         coordinator.keygen_fingerprint = TEST_FINGERPRINT;
@@ -299,7 +308,6 @@ impl Run {
         self.coordinator_log.clear();
     }
 
-    #[allow(unused)]
     pub fn new_device(&mut self, rng: &mut impl rand_core::RngCore) -> DeviceId {
         let mut signer = FrostSigner::new_random_with_nonce_batch_size(rng, 8, 10);
         signer.keygen_fingerprint = TEST_FINGERPRINT;
@@ -313,7 +321,6 @@ impl Run {
         self.devices.keys().cloned().collect()
     }
 
-    #[allow(unused)]
     pub fn device_vec(&self) -> Vec<DeviceId> {
         self.devices.keys().cloned().collect()
     }
@@ -403,7 +410,6 @@ impl Run {
     }
 
     /// Replaces the coordinator with one rebuilt from what it has persisted, as a restart would.
-    #[allow(unused)]
     pub fn restart_coordinator(&mut self) {
         self.check_mutations();
         self.coordinator = self.replayed_coordinator();
@@ -482,7 +488,7 @@ impl Drop for Run {
 macro_rules! assert_bincode_hex_eq {
     ($mutation:expr, $expected_hex:expr) => {
         // Decode hex string to bytes
-        let expected_bytes = frostsnap_core::hex::decode($expected_hex)
+        let expected_bytes = $crate::hex::decode($expected_hex)
             .expect(&format!("Failed to parse hex for {:?}", $mutation.kind()));
 
         // Decode the bytes back to the type

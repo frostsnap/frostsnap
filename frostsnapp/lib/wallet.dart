@@ -5,6 +5,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/device_list.dart';
 import 'package:frostsnap/firmware_upgrade_bubble.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/health_check.dart';
 import 'package:frostsnap/id_ext.dart';
 import 'package:frostsnap/keygen.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
@@ -172,6 +173,12 @@ class WalletHome extends StatelessWidget {
                           Navigator.pop(context, false);
                         },
                       ),
+                    );
+                  }
+                  if (context.mounted) {
+                    await offerHealthCheckAfterRecovery(
+                      context,
+                      accessStructure,
                     );
                   }
                 },
