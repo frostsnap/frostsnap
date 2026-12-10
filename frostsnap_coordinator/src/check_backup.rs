@@ -43,7 +43,7 @@ impl CheckBackupProtocol {
         firmware: FirmwareVersion,
         sink: impl Sink<CheckBackupState> + 'static,
     ) -> anyhow::Result<Self> {
-        let (messages, kind) = if firmware.features().check_backup {
+        let (messages, kind) = if crate::firmware::features(&firmware).check_backup {
             let messages = coord
                 .request_device_check_backup(device_id, access_structure_ref, encryption_key)?
                 .into_iter()
