@@ -13,6 +13,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
+import 'package:frostsnap/data_dir_in_use.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/serialport.dart';
 import 'package:frostsnap/settings.dart';
@@ -68,6 +69,10 @@ Future<void> main(List<String> args) async {
     } else {
       appDirPath = (await getApplicationSupportDirectory()).path;
     }
+    if (await api.lockDataDir(appDir: appDirPath) == DataDirAccess.inUse) {
+      runApp(const MyApp(startupScreen: DataDirInUseScreen()));
+      return;
+    }
     if (Platform.isAndroid) {
       final (coord_, appCtx_, ffiserial) = await api.loadHostHandlesSerial(
         appDir: appDirPath,
@@ -92,7 +97,7 @@ Future<void> main(List<String> args) async {
   }
 
   if (startupError != null) {
-    runApp(MyApp(startupError: startupError));
+    runApp(MyApp(startupScreen: StartupErrorWidget(error: startupError)));
   } else {
     GlobalStreams.deviceListSubject.forEach((update) {
       // If we detect a device that's in recovery mode we should tell it to exit
@@ -182,9 +187,10 @@ Widget buildMainWidget(AppCtx appCtx, Stream<String> logStream) {
 }
 
 class MyApp extends StatefulWidget {
-  final String? startupError;
+  /// Shown instead of the wallets when the app can't start.
+  final Widget? startupScreen;
 
-  const MyApp({super.key, this.startupError});
+  const MyApp({super.key, this.startupScreen});
 
   @override
   State<MyApp> createState() => _MyAppState();
@@ -236,9 +242,7 @@ class _MyAppState extends State<MyApp> {
             colorScheme: colorScheme,
             textTheme: textTheme,
           ),
-          home: widget.startupError == null
-              ? const MyHomePage()
-              : StartupErrorWidget(error: widget.startupError!),
+          home: widget.startupScreen ?? const MyHomePage(),
           debugShowCheckedModeBanner: false,
         );
       },
