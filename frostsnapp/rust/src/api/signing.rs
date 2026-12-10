@@ -9,6 +9,7 @@ use crate::{coordinator::FfiCoordinator, frb_generated::StreamSink, sink_wrap::S
 use anyhow::{anyhow, Result};
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::frostsnap_core::coordinator::FrostCoordinator;
+use frostsnap_coordinator::nonce_topup::NonceTopups;
 use frostsnap_coordinator::persist::Persisted;
 pub use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::signing::{DispatcherCommand, SigningDispatcher};
@@ -52,6 +53,7 @@ pub struct _SigningState {
     pub finished_signatures: Option<Vec<EncodedSignature>>,
     pub aborted: Option<String>,
     pub connected_but_need_request: Vec<DeviceId>,
+    pub not_responding: Vec<DeviceId>,
 }
 
 #[frb(mirror(ActiveSignSession), unignore)]
@@ -82,6 +84,7 @@ impl ActiveSignSessionExt for ActiveSignSession {
             finished_signatures: None,
             aborted: None,
             connected_but_need_request: Default::default(),
+            not_responding: Default::default(),
         };
 
         state
@@ -287,6 +290,7 @@ broadcast_handle! { pub struct SigningStateBcast(pub BehaviorBroadcast<SigningSt
 pub struct SigningSessionHandle {
     coordinator: Arc<Mutex<Persisted<FrostCoordinator>>>,
     db: Arc<Mutex<rusqlite::Connection>>,
+    nonce_topups: Arc<Mutex<NonceTopups>>,
     /// `None` once cancelled. Requests and [`Self::cancel`] take `&mut self`, so frb's
     /// `RustAutoOpaque` write lock keeps a request from persisting a sign request after `cancel`
     /// returns.
@@ -313,6 +317,7 @@ impl SigningSessionHandle {
     }
 
     /// Fails once this handle is cancelled or its session has been aborted or has finished.
+    /// Does nothing yet for a device still answering a nonce top-up.
     #[frb(sync)]
     pub fn request_device_sign(
         &mut self,
@@ -340,6 +345,14 @@ impl SigningSessionHandle {
             .ok_or_else(ended)?;
         if !session.init.nonces.contains_key(&device_id) {
             return Err(anyhow!("that device is not part of this signing session"));
+        }
+        // A device still answering a nonce top-up waits, because its answer could give back the
+        // nonces this request uses. The signing state is sent again when it answers, and the
+        // request is made then. The worker takes `db` before `nonce_topups`, so this lets go of
+        // `nonce_topups` before it takes `db`.
+        let busy = self.nonce_topups.lock().unwrap().is_busy(device_id);
+        if busy {
+            return Ok(());
         }
         let sign_req = coordinator.staged_mutate(&mut self.db.lock().unwrap(), |coordinator| {
             Ok(coordinator.request_device_sign(self.session_id, device_id, encryption_key))
@@ -371,6 +384,7 @@ impl SigningSessionHandle {
         let handle = Self {
             coordinator: ffi.coordinator.clone(),
             db: ffi.db.clone(),
+            nonce_topups: ffi.nonce_topups.clone(),
             commands: Some(commands),
             state,
             session_id: dispatcher.session_id,

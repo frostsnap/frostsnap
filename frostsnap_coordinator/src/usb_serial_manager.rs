@@ -409,18 +409,21 @@ impl UsbSerialManager {
                                 DeviceSendBody::Core(core_msg) => {
                                     device_changes.push(DeviceChange::AppMessage(AppMessage {
                                         from: message.from,
+                                        port: port_name.clone(),
                                         body: AppMessageBody::Core(Box::new(core_msg)),
                                     }));
                                 }
                                 DeviceSendBody::_LegacyAckUpgradeMode => {
                                     device_changes.push(DeviceChange::AppMessage(AppMessage {
                                         from: message.from,
+                                        port: port_name.clone(),
                                         body: AppMessageBody::Misc(CommsMisc::AckUpgradeMode),
                                     }))
                                 }
                                 DeviceSendBody::Misc(inner) => {
                                     device_changes.push(DeviceChange::AppMessage(AppMessage {
                                         from: message.from,
+                                        port: port_name.clone(),
                                         body: AppMessageBody::Misc(inner),
                                     }))
                                 }
@@ -455,9 +458,11 @@ impl UsbSerialManager {
                     "Registered device"
                 );
                 self.registered_devices.insert(*device_id);
+                let port = self.device_ports[device_id].port.clone();
                 device_changes.push(DeviceChange::Registered {
                     id: *device_id,
                     name: device_label.to_string(),
+                    port,
                 });
             }
         }
@@ -825,6 +830,8 @@ pub enum DeviceChange {
     Registered {
         id: DeviceId,
         name: String,
+        /// The port it's plugged into, maybe through other devices
+        port: String,
     },
     Disconnected {
         id: DeviceId,
@@ -839,6 +846,8 @@ pub enum DeviceChange {
 #[derive(Debug, Clone)]
 pub struct AppMessage {
     pub from: DeviceId,
+    /// The port it came in on
+    pub port: String,
     pub body: AppMessageBody,
 }
 

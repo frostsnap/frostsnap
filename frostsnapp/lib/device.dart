@@ -217,8 +217,8 @@ class _DeviceDetailsState extends State<DeviceDetails> {
         CopyListTile(
           data: '$noncesAvailable',
           contentPadding: EdgeInsets.symmetric(horizontal: 16),
-          title: Text('Nonces'),
-          subtitle: Text('$noncesAvailable'),
+          title: Text('Ready to sign'),
+          subtitle: Text('$noncesAvailable inputs'),
           leading: Icon(Icons.numbers_rounded),
         ),
       if (!isEmpty)

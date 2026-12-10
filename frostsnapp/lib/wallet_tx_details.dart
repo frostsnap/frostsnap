@@ -12,6 +12,7 @@ import 'package:frostsnap/device_action.dart';
 import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/id_ext.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/psbt.dart';
 import 'package:frostsnap/signing_driver.dart';
 import 'package:frostsnap/snackbar.dart';
@@ -364,6 +365,9 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
 
   FullscreenActionDialogController<void>? actionDialogController;
 
+  /// Devices signing waits on that haven't answered a nonce top-up
+  final _notResponding = ValueNotifier<List<DeviceId>>(const []);
+
   FullscreenActionDialogController<void> _buildActionDialogController(
     List<DeviceId> devices,
   ) {
@@ -371,6 +375,16 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
       context: context,
       devices: devices,
       title: 'Sign transaction with connected device',
+      body: (context) => ValueListenableBuilder(
+        valueListenable: _notResponding,
+        builder: (context, devices, _) => devices.isEmpty
+            ? const SizedBox()
+            : Text(
+                notRespondingMessage(devices),
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+      ),
       actionButtons: [
         Builder(
           builder: (context) => OutlinedButton(
@@ -452,6 +466,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
       ssid = data.sessionId;
       if (psbt != null) this.psbt = psbt;
     });
+    _notResponding.value = data.notResponding;
 
     await actionDialogController?.batchRemoveActionNeeded(data.gotShares);
   }
@@ -563,6 +578,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     _stopSigning();
     txStateSub.cancel();
     actionDialogController?.dispose();
+    _notResponding.dispose();
     super.dispose();
   }
 

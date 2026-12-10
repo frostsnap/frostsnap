@@ -3,7 +3,6 @@ import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/restoration/recovery_flow.dart';
 import 'package:frostsnap/restoration/recovery_flow_controller.dart';
 import 'package:frostsnap/restoration/state.dart';
@@ -12,7 +11,6 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
-import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
 import 'package:frostsnap/src/rust/api/recovery.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/frb_generated.dart';
@@ -97,30 +95,13 @@ class FakeTargetDevice extends TargetDevice {
 }
 
 class FakeProtocol extends RecoveryProtocol {
-  bool needNonces = false;
-  int replenishCalls = 0;
-  int cancelCalls = 0;
   int enterBackupCalls = 0;
-  StreamController<NonceReplenishState>? replenish;
   StreamController<EnterPhysicalBackupState>? backupEvents;
   final created = <RestorationId>[];
   final cancelled = <RestorationId>[];
   final saves = <RestorationId>[];
   Completer<RestorePhysicalBackupError?>? check;
   Completer<void>? save;
-
-  @override
-  bool noncesNeeded(DeviceId device) => needNonces;
-
-  @override
-  Stream<NonceReplenishState> replenishNonces(DeviceId device) {
-    replenishCalls++;
-    replenish = StreamController<NonceReplenishState>();
-    return replenish!.stream;
-  }
-
-  @override
-  void cancelProtocol() => cancelCalls++;
 
   @override
   Stream<EnterPhysicalBackupState> enterPhysicalBackup(DeviceId device) {
@@ -204,8 +185,7 @@ void main() {
   setUpAll(() => RustLib.initMock(api: FakeRustApi()));
 
   group('stage side effects', () {
-    test('generating nonces holds one replenish per entry and releases it '
-        'on leaving', () {
+    test('a confirmed candidate goes straight to enrolling its share', () {
       final h = Harness(
         context: addingToWallet,
         initialStage: RecoveryFlowStage.candidateReady(
@@ -213,50 +193,10 @@ void main() {
         ),
       );
       final ctrl = h.controller;
-      expect(h.protocol.replenishCalls, 0);
-      expect(h.device.watchCount, 0);
 
       ctrl.confirmCandidate();
-      expect(ctrl.stage, isA<GeneratingNoncesStage>());
-      expect(h.protocol.replenishCalls, 1);
-      expect(h.protocol.replenish!.hasListener, isTrue);
-      expect(h.device.watchCount, 1);
-
-      ctrl.notifyListeners();
-      ctrl.notifyListeners();
-      expect(h.protocol.replenishCalls, 1);
-      expect(h.device.watchCount, 1);
-
-      final firstReplenish = h.protocol.replenish!;
-      ctrl.back();
-      expect(ctrl.stage, isA<CandidateReadyStage>());
-      expect(h.protocol.cancelCalls, 1);
-      expect(firstReplenish.hasListener, isFalse);
-      expect(ctrl.nonceStream, isNull);
-      expect(h.device.watchCount, 0);
-
-      ctrl.confirmCandidate();
-      expect(h.protocol.replenishCalls, 2);
-      expect(h.device.watchCount, 1);
-      ctrl.dispose();
-      expect(h.protocol.cancelCalls, 2);
-      expect(h.protocol.replenish!.hasListener, isFalse);
-      expect(h.device.watchCount, 0);
-    });
-
-    test('a completed replenish is not cancelled on leaving', () {
-      final h = Harness(
-        context: addingToWallet,
-        initialStage: const RecoveryFlowStage.enterDeviceName(),
-      );
-      h.protocol.needNonces = true;
-      final ctrl = h.controller;
-
-      ctrl.submitDeviceName('frosty');
-      ctrl.onNonceTerminal(const NonceReplenishCompleted());
-      expect(ctrl.stage, isA<EnterBackupStage>());
-      expect(h.protocol.cancelCalls, 0);
-      expect(h.device.watchCount, 0);
+      expect(ctrl.stage, isA<CompletingDeviceShareEnrollmentStage>());
+      expect(h.keyRequests, ['recover this key into the wallet']);
       ctrl.dispose();
     });
 
@@ -293,45 +233,29 @@ void main() {
         final ctrl = h.controller;
         expect(h.device.watchCount, 1);
 
-        h.protocol.needNonces = true;
-        ctrl.submitDeviceName('frosty');
-        expect(ctrl.stage, isA<GeneratingNoncesStage>());
-        expect(h.device.watchCount, 1);
-        final firstReplenish = h.protocol.replenish!;
-
         h.device.setConnected(false);
         await pumpEventQueue();
         expect(ctrl.stage, isA<WaitReconnectDeviceStage>());
-        expect(firstReplenish.hasListener, isFalse);
-        expect(h.protocol.cancelCalls, 1);
         expect(h.device.watchCount, 1);
 
         h.device.setConnected(true);
         await pumpEventQueue();
-        expect(ctrl.stage, isA<GeneratingNoncesStage>());
-        expect(h.protocol.replenishCalls, 2);
-        expect(h.protocol.replenish!.hasListener, isTrue);
-        expect(h.device.watchCount, 1);
-
-        ctrl.back();
         expect(ctrl.stage, isA<EnterDeviceNameStage>());
-        expect(h.protocol.cancelCalls, 2);
         expect(h.device.watchCount, 1);
         ctrl.dispose();
         expect(h.device.watchCount, 0);
       },
     );
 
-    testWidgets('rebuilding the steps never repeats protocol work', (
+    testWidgets('rebuilding the steps never repeats stage work', (
       tester,
     ) async {
       final h = Harness(
         context: addingToWallet,
-        initialStage: RecoveryFlowStage.candidateReady(
-          candidate: StubRecoverShare(),
+        initialStage: const RecoveryFlowStage.waitReconnectDevice(
+          nextStage: RecoveryFlowStage.enterDeviceName(),
         ),
       );
-      h.controller.confirmCandidate();
       late StateSetter rebuild;
       await tester.pumpWidget(
         MaterialApp(
@@ -349,8 +273,7 @@ void main() {
         rebuild(() {});
         await tester.pump();
       }
-      expect(find.text('Preparing Device'), findsOneWidget);
-      expect(h.protocol.replenishCalls, 1);
+      expect(h.controller.stage, isA<WaitReconnectDeviceStage>());
       expect(h.device.watchCount, 1);
 
       await tester.pumpWidget(const SizedBox());
@@ -435,30 +358,36 @@ void main() {
       ctrl.dispose();
     });
 
-    test('an error pops the stage it came from and retry returns to it', () {
-      final h = Harness(
-        context: addingToWallet,
-        initialStage: RecoveryFlowStage.candidateReady(
-          candidate: StubRecoverShare(),
-        ),
-      );
-      final ctrl = h.controller;
+    test(
+      'an error pops the stage it came from and retry returns to it',
+      () async {
+        final h = Harness(
+          context: addingToWallet,
+          initialStage: const RecoveryFlowStage.enterDeviceName(),
+        );
+        final ctrl = h.controller;
 
-      ctrl.confirmCandidate();
-      ctrl.onNonceTerminal(const NonceReplenishAborted());
-      final stage = ctrl.stage;
-      expect(stage, isA<ErrorStage>());
-      expect((stage as ErrorStage).returnStage, isA<CandidateReadyStage>());
+        ctrl.submitDeviceName('frosty');
+        h.protocol.backupEvents!.add(
+          EnterPhysicalBackupState(
+            deviceId: deviceId(1),
+            saved: false,
+            abort: 'cancelled on the device',
+          ),
+        );
+        await pumpEventQueue();
+        await ctrl.completeBackupEntry();
+        final stage = ctrl.stage;
+        expect(stage, isA<ErrorStage>());
+        expect((stage as ErrorStage).returnStage, isA<EnterDeviceNameStage>());
 
-      ctrl.onNonceTerminal(const NonceReplenishCompleted());
-      expect(ctrl.stage, isA<ErrorStage>());
-
-      ctrl.retryFromError();
-      expect(ctrl.stage, isA<CandidateReadyStage>());
-      ctrl.back();
-      expect(ctrl.outcome, isA<RecoveryFlowDismissed>());
-      ctrl.dispose();
-    });
+        ctrl.retryFromError();
+        expect(ctrl.stage, isA<EnterDeviceNameStage>());
+        ctrl.back();
+        expect(ctrl.outcome, isA<RecoveryFlowDismissed>());
+        ctrl.dispose();
+      },
+    );
 
     test('back is ignored while the share is being enrolled', () {
       final h = Harness(
@@ -470,7 +399,6 @@ void main() {
       );
       final ctrl = h.controller;
       ctrl.confirmCandidate();
-      ctrl.onNonceTerminal(const NonceReplenishCompleted());
       expect(ctrl.stage, isA<CompletingDeviceShareEnrollmentStage>());
 
       ctrl.back();
@@ -491,7 +419,6 @@ void main() {
       final ctrl = h.controller;
 
       ctrl.confirmCandidate();
-      ctrl.onNonceTerminal(const NonceReplenishCompleted());
       await pumpEventQueue();
 
       expect(h.keyRequests, ['recover this key into the wallet']);
