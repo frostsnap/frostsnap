@@ -1,6 +1,11 @@
 pub use crate::api::firmware::{FirmwareUpgradeEligibility, FirmwareVersion};
 use anyhow::Result;
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::firmware::FirmwareFeatures;
+pub use frostsnap_coordinator::frostsnap_comms::signer_protocol::{
+    SignerAnnouncement, SignerProtocolVersion,
+};
+use frostsnap_coordinator::signer_identity::SignerIdentity;
 use frostsnap_coordinator::DeviceMode;
 use frostsnap_core::{AccessStructureRef, DeviceId};
 
@@ -127,10 +132,25 @@ pub enum RecoveryMode {
     },
 }
 
+/// How a third-party signer introduced itself.
+#[frb(mirror(SignerAnnouncement))]
+pub struct _SignerAnnouncement {
+    pub protocol: SignerProtocolVersion,
+    pub maker: String,
+    pub model: String,
+    pub software_version: String,
+}
+
+#[frb(mirror(SignerProtocolVersion))]
+pub struct _SignerProtocolVersion(pub u16);
+
 #[derive(Clone, Debug)]
 pub struct ConnectedDevice {
     pub name: Option<String>,
-    pub firmware: FirmwareVersion,
+    /// `None` for a third-party signer, which runs no Frostsnap firmware.
+    pub firmware: Option<FirmwareVersion>,
+    /// `Some` for a signer from another maker.
+    pub third_party: Option<SignerAnnouncement>,
     pub latest_firmware: Option<FirmwareVersion>,
     pub id: DeviceId,
     pub recovery_mode: RecoveryMode,
@@ -138,6 +158,49 @@ pub struct ConnectedDevice {
 }
 
 impl ConnectedDevice {
+    /// A device as the coordinator first sees it, before it has a name.
+    #[frb(ignore)]
+    pub(crate) fn connected(
+        id: DeviceId,
+        identity: SignerIdentity,
+        latest_firmware: Option<FirmwareVersion>,
+    ) -> Self {
+        let genuine = GenuineStatus::Unverified {
+            firmware_supports_check: identity.features().genuine_check,
+        };
+        let (firmware, third_party) = match identity {
+            SignerIdentity::Frostsnap(firmware) => (Some(firmware), None),
+            SignerIdentity::ThirdParty(announcement) => (None, Some(announcement)),
+        };
+        Self {
+            name: None,
+            firmware,
+            third_party,
+            latest_firmware,
+            id,
+            recovery_mode: RecoveryMode::Off,
+            genuine,
+        }
+    }
+
+    /// The identity [`Self::connected`] was given. `None` only for a device built outside Rust
+    /// with neither field set.
+    #[frb(ignore)]
+    pub(crate) fn identity(&self) -> Option<SignerIdentity> {
+        match (&self.third_party, self.firmware) {
+            (Some(announcement), _) => Some(SignerIdentity::ThirdParty(announcement.clone())),
+            (None, Some(firmware)) => Some(SignerIdentity::Frostsnap(firmware)),
+            (None, None) => None,
+        }
+    }
+
+    #[frb(ignore)]
+    pub(crate) fn features(&self) -> FirmwareFeatures {
+        self.identity()
+            .map(|identity| identity.features())
+            .unwrap_or_default()
+    }
+
     #[frb(sync)]
     pub fn ready(&self) -> bool {
         self.name.is_some() && self.firmware_is_up_to_date()
@@ -159,23 +222,23 @@ impl ConnectedDevice {
         )
     }
 
+    /// A third-party signer counts: it has no Frostsnap firmware to be behind on.
     #[frb(ignore)]
     pub(crate) fn firmware_is_up_to_date(&self) -> bool {
         matches!(
             self.firmware_upgrade_eligibility(),
-            FirmwareUpgradeEligibility::UpToDate
+            FirmwareUpgradeEligibility::UpToDate | FirmwareUpgradeEligibility::NotApplicable
         )
     }
 
     #[frb(sync)]
     pub fn firmware_upgrade_eligibility(&self) -> FirmwareUpgradeEligibility {
-        let Some(latest_firmware) = &self.latest_firmware else {
-            return FirmwareUpgradeEligibility::CannotUpgrade {
-                reason: "No firmware available in app".to_string(),
-            };
-        };
-
-        latest_firmware.check_upgrade_eligibility(&self.firmware.digest)
+        match self.identity() {
+            Some(identity) => identity.upgrade_eligibility(self.latest_firmware.as_ref()),
+            None => FirmwareUpgradeEligibility::CannotUpgrade {
+                reason: "Unknown device".to_string(),
+            },
+        }
     }
 
     #[frb(ignore)]

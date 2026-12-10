@@ -33,6 +33,7 @@ impl Serial for FakeSerial {
             id: PORT.into(),
             vid: USB_VID,
             pid: USB_PID,
+            product: None,
         }]
     }
 

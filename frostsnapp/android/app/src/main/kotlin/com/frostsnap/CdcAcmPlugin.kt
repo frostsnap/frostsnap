@@ -176,11 +176,13 @@ fun deviceId(dev: UsbDevice) : String {
     return dev.deviceName ?: "usb_fd_conn_${dev.deviceId}"
 }
 
-fun deviceToMap(dev: UsbDevice) : Map<String, Any> {
+fun deviceToMap(dev: UsbDevice) : Map<String, Any?> {
     val id = deviceId(dev)
     return mapOf(
         "id" to id,
         "vid" to dev.vendorId,
         "pid" to dev.productId,
+        // null when the device has no product string
+        "product" to dev.productName,
     )
 }

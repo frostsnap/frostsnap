@@ -81,7 +81,13 @@ class HostPortHandler {
         final vid = details['vid'] as int;
         final pid = details['pid'] as int;
         final id = details['id'] as String;
-        _approvedSystemDevices[id] = PortDesc(pid: pid, vid: vid, id: id);
+        final product = details['product'] as String?;
+        _approvedSystemDevices[id] = PortDesc(
+          pid: pid,
+          vid: vid,
+          id: id,
+          product: product,
+        );
         _updateFfiAvailablePorts();
         return "Dart: Processed system-approved device $id";
       }
@@ -122,6 +128,7 @@ class HostPortHandler {
                   id: map["id"] as String,
                   vid: map["vid"] as int,
                   pid: map["pid"] as int,
+                  product: map["product"] as String?,
                 ),
               )
               .toList() ??
@@ -171,6 +178,7 @@ class UsbSystemEvent {
         id: map["device"]["id"] as String,
         vid: map["device"]["vid"] as int,
         pid: map["device"]["pid"] as int,
+        product: map["device"]["product"] as String?,
       ),
     );
   }

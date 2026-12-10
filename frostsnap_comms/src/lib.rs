@@ -11,6 +11,7 @@ pub mod firmware_version;
 pub mod fixed_string;
 pub mod genuine_certificate;
 pub mod genuine_check;
+pub mod signer_protocol;
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -239,6 +240,20 @@ pub enum CoordinatorSendBody {
     /// relay can forward. Never sent, and ignored by current firmware.
     _LegacyChallenge(Box<GenuineChallenge>),
     GenuineCheck(genuine_check::CoordinatorMessage),
+}
+
+impl CoordinatorSendBody {
+    /// Whether only Frostsnap firmware may be sent this body: firmware upgrades and the genuine
+    /// check. The app never addresses these to a third-party signer, and never sends them on a
+    /// port where third-party signers are the only devices (docs/signer-protocol.md, section 4).
+    pub fn is_frostsnap_only(&self) -> bool {
+        matches!(
+            self,
+            CoordinatorSendBody::Upgrade(_)
+                | CoordinatorSendBody::GenuineCheck(_)
+                | CoordinatorSendBody::_LegacyChallenge(_)
+        )
+    }
 }
 
 impl From<genuine_check::CoordinatorMessage> for CoordinatorSendBody {
@@ -477,6 +492,9 @@ pub enum DeviceSendBody {
         certificate: Box<Certificate>,
     },
     GenuineCheck(genuine_check::DeviceMessage),
+    /// A third-party signer's announcement, in place of `Announce`. Last, so the variants before
+    /// it keep their bincode indices and older apps fail to decode it rather than misread it.
+    AnnounceSigner(signer_protocol::SignerAnnouncement),
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -581,6 +599,13 @@ impl Gist for DeviceSendBody {
                     attested.certificate().unverified_raw_serial()
                 )
             }
+            DeviceSendBody::AnnounceSigner(announcement) => format!(
+                "AnnounceSigner({} {:?} {:?} {:?})",
+                announcement.protocol,
+                announcement.maker,
+                announcement.model,
+                announcement.software_version
+            ),
             _ => format!("{self:?}"),
         }
     }

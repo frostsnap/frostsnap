@@ -1,4 +1,5 @@
-use crate::{Completion, DeviceMode, FirmwareVersion, Sink, UiProtocol};
+use crate::firmware::FirmwareFeatures;
+use crate::{Completion, DeviceMode, Sink, UiProtocol};
 use frostsnap_comms::{CommsMisc, CoordinatorSendMessage};
 use frostsnap_core::schnorr_fun::frost::{ShareImage, ShareIndex};
 use frostsnap_core::{
@@ -40,10 +41,10 @@ impl CheckBackupProtocol {
         access_structure_ref: AccessStructureRef,
         share_index: ShareIndex,
         encryption_key: SymmetricKey,
-        firmware: FirmwareVersion,
+        features: FirmwareFeatures,
         sink: impl Sink<CheckBackupState> + 'static,
     ) -> anyhow::Result<Self> {
-        let (messages, kind) = if firmware.features().check_backup {
+        let (messages, kind) = if features.check_backup {
             let messages = coord
                 .request_device_check_backup(device_id, access_structure_ref, encryption_key)?
                 .into_iter()

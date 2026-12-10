@@ -3,4 +3,6 @@
 <resources>
     <!--    esp32c3 JTAG serial device-->
     <usb-device vendor-id="12346" product-id="4097" />
+    <!--    any maker's signer, named by its USB product string (exact match) -->
+    <usb-device product-name="FROST Signer" />
 </resources>
