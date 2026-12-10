@@ -30,6 +30,8 @@ The 25 BIP39 words encode 275 bits (11 bits per word):
 | 256-263  | 8      | 24       | [Polynomial checksum](#polynomial-checksum)    |
 | 264-274  | 11     | 25       | [Words checksum](#words-checksum)         |
 
+The scalar must be less than the secp256k1 group order.
+
 ## Checksums
 
 The checksums are [SHA256] hashes of the input data.
