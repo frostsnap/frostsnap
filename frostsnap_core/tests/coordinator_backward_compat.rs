@@ -3,8 +3,11 @@ mod common;
 
 use frostsnap_core::coordinator::{
     keys::KeyMutation,
+    remote_signing::{
+        RemoteSignSession, RemoteSignSessionId, RemoteSignStatus, RemoteSigningMutation,
+    },
     restoration::{PendingConsolidation, RestorationMutation},
-    signing::SigningMutation,
+    signing::{ParticipantSignatureShares, SigningMutation},
     ActiveSignSession, CompleteKey, CoordAccessStructure, Mutation, SignSessionProgress, StartSign,
 };
 use frostsnap_core::device::KeyPurpose;
@@ -137,7 +140,7 @@ fn test_all_coordinator_mutations() {
     let active_sign_session = ActiveSignSession {
         progress: vec![sign_session_progress],
         init: StartSign {
-            nonces: {
+            local_nonces: {
                 let mut nonces = BTreeMap::new();
                 // Add some device nonce states
                 nonces.insert(
@@ -197,6 +200,8 @@ fn test_all_coordinator_mutations() {
 
     // Create EncodedSignature
     let encoded_sig = EncodedSignature([14u8; 64]);
+
+    let test_nonce = binonce::Nonce([g!(30 * G).normalize(), g!(31 * G).normalize()]);
 
     // Create all mutation variants we want to test
     let mutations = vec![
@@ -283,7 +288,9 @@ fn test_all_coordinator_mutations() {
             device_id: DeviceId([6u8; 33]),
             nonce_segment,
         }),
-        Mutation::Signing(SigningMutation::NewSigningSession(active_sign_session)),
+        Mutation::Signing(SigningMutation::NewSigningSession(
+            active_sign_session.clone(),
+        )),
         Mutation::Signing(SigningMutation::SentSignReq {
             session_id: SignSessionId([12u8; 32]),
             device_id: DeviceId([6u8; 33]),
@@ -304,6 +311,43 @@ fn test_all_coordinator_mutations() {
             device_id: DeviceId([6u8; 33]),
             stream_id: NonceStreamId([7u8; 16]),
             up_to_but_not_including: 5,
+        }),
+        Mutation::RemoteSigning(RemoteSigningMutation::NewRemoteSignSession {
+            id: RemoteSignSessionId::from_binonces(&[test_nonce]),
+            device_id: DeviceId([6u8; 33]),
+            session: RemoteSignSession {
+                access_structure_ref: AccessStructureRef {
+                    key_id: KeyId([3u8; 32]),
+                    access_structure_id: AccessStructureId([4u8; 32]),
+                },
+                sign_task: WireSignTask::Test {
+                    message: "test message for signing".to_string(),
+                },
+                binonces: vec![test_nonce],
+                nonce_state: CoordNonceStreamState {
+                    stream_id: NonceStreamId([7u8; 16]),
+                    index: 3,
+                    remaining: 10,
+                },
+                status: RemoteSignStatus::Open,
+            },
+        }),
+        Mutation::RemoteSigning(RemoteSigningMutation::UseRemoteSignSession {
+            id: RemoteSignSessionId::from_binonces(&[test_nonce]),
+            device_id: DeviceId([6u8; 33]),
+            sign_session_id: SignSessionId([12u8; 32]),
+            active: active_sign_session.clone(),
+        }),
+        Mutation::RemoteSigning(RemoteSigningMutation::CompleteSigning {
+            id: RemoteSignSessionId::from_binonces(&[test_nonce]),
+            device_id: DeviceId([6u8; 33]),
+            shares: ParticipantSignatureShares {
+                share_index: s!(1).public(),
+                signature_shares: vec![s!(15).public().mark_zero()],
+            },
+        }),
+        Mutation::RemoteSigning(RemoteSigningMutation::CancelRemoteSignSession {
+            id: RemoteSignSessionId::from_binonces(&[test_nonce]),
         }),
     ];
 
@@ -439,6 +483,50 @@ fn test_all_coordinator_mutations() {
                     "0207010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202020103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404000000000000000000000000000000000000000000000000000000000000000102fe8d1eb1bcb3432b1db5833ff5f2226d9cb5e65cee430558c18ed3a3c86ce1af01020108746573745f6b657901010001"
                 );
             }
+            Mutation::RemoteSigning(RemoteSigningMutation::NewRemoteSignSession { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "0300a15626c386bac025b773664e8a7584d47a746a997aeabd960806a8111865cce906060606060606060606060606060606060606060606060606060606060606060603030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404001874657374206d65737361676520666f72207369676e696e6701036d2b085e9e382ed10b69fc311a03f8641ccfff21574de0927513a49d9a688a00026a245bf6dc698504c89a20cfded60853152b695336c28063b61c65cbd269e6b407070707070707070707070707070707030a00"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::UseRemoteSignSession { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "0301a15626c386bac025b773664e8a7584d47a746a997aeabd960806a8111865cce90606060606060606060606060606060606060606060606060606060606060606060c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c011474657374206d65737361676520746f207369676e00e4c0f99327353b433529c3866724204c4cc4537ff70fb1d9e63d19f33a2acfe4ae0e79e032ed91b6dd96d578e3f57a6794fc2a90bc4a33f94887b73f50484176279e7da397bd000278831221e2af872cca129bc310d612e77de05d1c459bfe69f0f15eb113f0ae254fe2a32d1b5c9653b3531ebd2169ca38d3667bac0c3be8e20329d39ee36b67586040d955065276b1eb4c75e0a06d7fd7fe7e1693aedbce9e1a03bf23c1542d16eab70b1051eaf832823cfc4c6f1dcdbafd81e37918e6f874ef8b020000000000000000000000000000000000000000000000000000000000000001026d2b085e9e382ed10b69fc311a03f8641ccfff21574de0927513a49d9a688a00036a245bf6dc698504c89a20cfded60853152b695336c28063b61c65cbd269e6b4000000000000000000000000000000000000000000000000000000000000000202d30199d74fb5a22d47b6e054e2f378cedacffcb89904a61d75d0dbd407143e65031697ffa6fd9de627c077e3d2fe541084ce13300b0bec1146f95ae57f0d0bd6a55ddbd8dd9c88337982ae52c0ecf50f73e97a8b083de7b0990da1e78f580857da000203daed4f2be3a8bf278e70132fb0beb7522f570e144bf615c07e996d443dee87290255eb67d7b7238a70a7fa6f64d5dc3c826b31536da6eb344dc39a66f904f979681d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d0210101010101010101010101010101010101010101010101010101010101010101011111111111111111111111111111111020a12121212121212121212121212121212121212121212121212121212121212121213131313131313131313131313131313030f0300000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000302024ce119c96e2fa357200b559b2f7dd5a5f02d5290aff74b03f3e471b273211c9702352bbf4a4cdd12564f93fa332ce333301d9ad40271f8107181340aef25be59d503421f5fc9a21065445c96fdb91c0c1e2f2431741c72713b4b99ddcb316f31e9fc032fa2104d6b38d11b0230010559879124e42ab8dfeff5ff29dc9cdadd4ecacc3f001874657374206d65737361676520666f72207369676e696e670e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d02121212121212121212121212121212121212121212121212121212121212121212101010101010101010101010101010101010101010101010101010101010101010"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::CompleteSigning { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "0302a15626c386bac025b773664e8a7584d47a746a997aeabd960806a8111865cce9060606060606060606060606060606060606060606060606060606060606060606000000000000000000000000000000000000000000000000000000000000000101000000000000000000000000000000000000000000000000000000000000000f"
+                );
+            }
+            Mutation::RemoteSigning(RemoteSigningMutation::CancelRemoteSignSession { .. }) => {
+                assert_bincode_hex_eq!(
+                    mutation,
+                    "0303a15626c386bac025b773664e8a7584d47a746a997aeabd960806a8111865cce9"
+                );
+            }
         }
     }
+}
+
+/// Pins the ids derived from a root key. Persisted keys are looked up by these, so a change here
+/// would orphan every existing wallet.
+#[test]
+fn access_structure_ref_derivation_is_pinned() {
+    let poly = vec![
+        g!(42 * G).normalize().mark_zero(),
+        g!(7 * G).normalize().mark_zero(),
+    ];
+    let shared_key = SharedKey::from_poly(poly).non_zero().unwrap();
+    let access_structure_ref = AccessStructureRef::from_root_shared_key(&shared_key);
+    assert_eq!(
+        access_structure_ref.key_id.to_string(),
+        "68c6176c7de547f2801b33fd022af0fc81f041e4d8d57395503b50de273c7534"
+    );
+    assert_eq!(
+        access_structure_ref.access_structure_id.to_string(),
+        "9ff5bbc835416ff0ebff7de7c776dcdec465086d62c726a6ac9863eb8c810a1b"
+    );
 }
