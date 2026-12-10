@@ -42,17 +42,10 @@ where
 async fn assert_mainnet_default_connects(url: &str) {
     let network = bitcoin::Network::Bitcoin;
     let mut db = rusqlite::Connection::open_in_memory().unwrap();
-    let mut trusted_certs = Persisted::<TrustedCertificates>::new(&mut db, network).unwrap();
+    let trusted_certs = Persisted::<TrustedCertificates>::new(&mut db, network).unwrap();
     let genesis_hash = constants::genesis_block(Params::new(network)).block_hash();
 
-    let conn = match Conn::new(
-        genesis_hash,
-        url,
-        Duration::from_secs(30),
-        &mut trusted_certs,
-    )
-    .await
-    {
+    let conn = match Conn::new(genesis_hash, url, Duration::from_secs(30), &trusted_certs).await {
         Ok(conn) => conn,
         Err(TofuError::NotTrusted(cert)) => panic!(
             "{url} would prompt to trust certificate {}",
