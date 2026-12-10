@@ -1061,31 +1061,47 @@ impl FrostCoordinator {
         Ok(SendBeginKeygen(begin_message))
     }
 
+    /// Tells the devices to save their shares. The key itself is saved by
+    /// [`Self::persist_keygen`], which should only be called once every device has reported its
+    /// share saved: otherwise a device that failed to save leaves a wallet that may not be able
+    /// to sign.
     pub fn finalize_keygen(
+        &mut self,
+        keygen_id: KeygenId,
+    ) -> Result<SendFinalizeKeygen, ActionError> {
+        let Some(KeyGenState::NeedsFinalize(finalize)) = self.pending_keygens.get(&keygen_id)
+        else {
+            return Err(ActionError::StateInconsistent("no such keygen".into()));
+        };
+        let finalize = finalize.clone();
+        let devices = finalize.device_to_share_index.keys().copied().collect();
+        self.pending_keygens
+            .insert(keygen_id, KeyGenState::Finalizing(finalize));
+        Ok(SendFinalizeKeygen { devices, keygen_id })
+    }
+
+    /// Saves the key of a keygen that [`Self::finalize_keygen`] has been called on.
+    pub fn persist_keygen(
         &mut self,
         keygen_id: KeygenId,
         encryption_key: SymmetricKey,
         rng: &mut impl rand_core::RngCore,
-    ) -> Result<SendFinalizeKeygen, ActionError> {
-        match self.pending_keygens.remove(&keygen_id) {
-            Some(KeyGenState::NeedsFinalize(finalize)) => {
-                let devices = finalize.device_to_share_index.keys().copied().collect();
-                let access_structure_ref = self.mutate_new_key(
-                    finalize.pending_key_name,
-                    finalize.root_shared_key,
-                    finalize.device_to_share_index,
-                    encryption_key,
-                    finalize.purpose,
-                    rng,
-                );
-                Ok(SendFinalizeKeygen {
-                    devices,
-                    access_structure_ref,
-                    keygen_id,
-                })
-            }
-            _ => Err(ActionError::StateInconsistent("no such keygen".into())),
-        }
+    ) -> Result<AccessStructureRef, ActionError> {
+        let Some(KeyGenState::Finalizing(finalize)) = self.pending_keygens.get(&keygen_id) else {
+            return Err(ActionError::StateInconsistent(
+                "keygen wasn't finalized".into(),
+            ));
+        };
+        let finalize = finalize.clone();
+        self.pending_keygens.remove(&keygen_id);
+        Ok(self.mutate_new_key(
+            finalize.pending_key_name,
+            finalize.root_shared_key,
+            finalize.device_to_share_index,
+            encryption_key,
+            finalize.purpose,
+            rng,
+        ))
     }
 
     pub fn start_sign(
@@ -1785,6 +1801,7 @@ pub enum KeyGenState {
     WaitingForCertificates(KeyGenWaitingForCertificates),
     WaitingForAcks(KeyGenWaitingForAcks),
     NeedsFinalize(KeyGenNeedsFinalize),
+    Finalizing(KeyGenNeedsFinalize),
 }
 
 #[derive(Clone, Debug, bincode::Encode, bincode::Decode, PartialEq)]
@@ -2128,7 +2145,6 @@ impl IntoIterator for SendBeginKeygen {
 
 pub struct SendFinalizeKeygen {
     pub devices: Vec<DeviceId>,
-    pub access_structure_ref: AccessStructureRef,
     pub keygen_id: KeygenId,
 }
 

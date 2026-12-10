@@ -316,6 +316,7 @@ impl FfiCoordinator {
                                     }
                                 }
                             }
+                            DeviceChange::NameSaved { id } => ui_stack.name_saved(id),
                             DeviceChange::AppMessage(message) => {
                                 messages_from_devices.push(message.clone());
                             }
@@ -486,8 +487,14 @@ impl FfiCoordinator {
         threshold: u16,
         key_name: String,
         purpose: KeyPurpose,
+        device_names: Vec<crate::api::keygen::DeviceNameCommit>,
         sink: impl Sink<frostsnap_coordinator::keygen::KeyGenState>,
     ) -> anyhow::Result<()> {
+        // A name the device can't hold is left out, which aborts the keygen like a missing one.
+        let device_names = device_names
+            .into_iter()
+            .filter_map(|commit| Some((commit.id, commit.name.as_str().try_into().ok()?)))
+            .collect();
         let device_list = self.device_list.lock().unwrap();
         let devices = devices.into_iter().collect();
         // sort them as connected so we get #1 assigned to the first one etc
@@ -508,6 +515,7 @@ impl FfiCoordinator {
             self.coordinator.lock().unwrap().MUTATE_NO_PERSIST(),
             currently_connected.into_iter().collect(),
             begin_keygen,
+            &device_names,
             &mut rand::thread_rng(),
         );
 
@@ -729,6 +737,52 @@ impl FfiCoordinator {
         symmetric_key: SymmetricKey,
         device_names: Vec<crate::api::keygen::DeviceNameCommit>,
     ) -> Result<AccessStructureRef> {
+        // The key is saved only once every device has saved its share, so a device that failed
+        // to save can't leave behind a wallet that may not be able to sign.
+        let devices_saved = {
+            let mut coordinator = self.coordinator.lock().unwrap();
+            let mut ui_stack = self.ui_stack.lock().unwrap();
+            let keygen = ui_stack
+                .get_mut::<frostsnap_coordinator::keygen::KeyGen>()
+                .ok_or(anyhow!(
+                    "Key generation was cancelled, so the wallet wasn't created."
+                ))?;
+            let send_finalize_keygen =
+                coordinator.MUTATE_NO_PERSIST().finalize_keygen(keygen_id)?;
+            let devices_saved = keygen.await_devices_saved();
+            self.usb_sender.send_from_core(send_finalize_keygen);
+            devices_saved
+        };
+
+        // A save is one flash write, so the timeout only bounds a device that has hung.
+        let unsaved = match devices_saved.recv_timeout(Duration::from_secs(30)) {
+            Ok(unsaved) if unsaved.is_empty() => None,
+            // The keygen aborted, which has already cancelled it.
+            Ok(unsaved) => Some(unsaved),
+            Err(_) => {
+                // Cancelling aborts the keygen, which reports who is still outstanding.
+                self.cancel_protocol();
+                Some(devices_saved.try_recv().unwrap_or_default())
+            }
+        };
+        if let Some(unsaved) = unsaved {
+            let names: Vec<&str> = device_names
+                .iter()
+                .filter(|commit| unsaved.contains(&commit.id))
+                .map(|commit| commit.name.as_str())
+                .collect();
+            let who = match names.as_slice() {
+                [] => "Some devices".to_string(),
+                [one] => one.to_string(),
+                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+            };
+            return Err(anyhow!(
+                "{who} didn't confirm saving the key, so the wallet wasn't created. Any device \
+                 that did save now holds an unused key with no funds. Erase it before adding it \
+                 to a new wallet."
+            ));
+        }
+
         let access_structure_ref = {
             let mut coordinator = self.coordinator.lock().unwrap();
             let mut db = self.db.lock().unwrap();
@@ -739,16 +793,14 @@ impl FfiCoordinator {
 
             let participant_set: BTreeSet<DeviceId> = keygen.devices().iter().copied().collect();
 
-            let finalized_keygen = coordinator.staged_mutate(&mut db, |coordinator| {
-                Ok(coordinator.finalize_keygen(
-                    keygen_id,
-                    symmetric_key,
-                    &mut rand::thread_rng(),
-                )?)
-            })?;
-            let access_structure_ref = finalized_keygen.access_structure_ref;
-
-            self.usb_sender.send_from_core(finalized_keygen);
+            let access_structure_ref =
+                coordinator.staged_mutate(&mut db, |coordinator| {
+                    Ok(coordinator.persist_keygen(
+                        keygen_id,
+                        symmetric_key,
+                        &mut rand::thread_rng(),
+                    )?)
+                })?;
 
             for commit in device_names {
                 if !participant_set.contains(&commit.id) {

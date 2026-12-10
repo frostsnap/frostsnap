@@ -383,6 +383,8 @@ impl UsbSerialManager {
                                             name: name_string,
                                         });
                                     }
+                                    device_changes
+                                        .push(DeviceChange::NameSaved { id: message.from });
                                 }
                                 DeviceSendBody::Announce { firmware_digest } => {
                                     self.handle_announce(
@@ -821,6 +823,11 @@ pub enum DeviceChange {
     NameChange {
         id: DeviceId,
         name: String,
+    },
+    /// The device sent the name it has saved. It does this on connecting and after saving a
+    /// share to flash, which is how the app knows a keygen share is saved.
+    NameSaved {
+        id: DeviceId,
     },
     Registered {
         id: DeviceId,

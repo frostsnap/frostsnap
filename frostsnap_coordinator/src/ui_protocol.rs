@@ -18,6 +18,7 @@ pub trait UiProtocol: Send + Any + 'static {
     fn is_complete(&self) -> Option<Completion>;
     fn connected(&mut self, _id: DeviceId, _state: DeviceMode) {}
     fn disconnected(&mut self, _id: DeviceId) {}
+    fn name_saved(&mut self, _id: DeviceId) {}
     fn process_to_user_message(&mut self, _message: CoordinatorToUserMessage) -> bool {
         false
     }
@@ -122,6 +123,12 @@ impl UiStack {
     pub fn disconnected(&mut self, id: DeviceId) {
         for protocol in self.protocols.iter_mut().rev() {
             protocol.disconnected(id);
+        }
+    }
+
+    pub fn name_saved(&mut self, id: DeviceId) {
+        for protocol in self.protocols.iter_mut().rev() {
+            protocol.name_saved(id);
         }
     }
 
