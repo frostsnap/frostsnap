@@ -269,6 +269,7 @@ impl Env for TestEnv {
             DeviceToUserMessage::VerifyAddress {
                 address,
                 bip32_path,
+                ..
             } => {
                 self.verification_requests
                     .insert(from, (address, bip32_path));

@@ -18,6 +18,7 @@ pub enum DeviceToUserMessage {
         phase: Box<SignPhase1>,
     },
     VerifyAddress {
+        key_id: KeyId,
         address: Address<NetworkChecked>,
         bip32_path: BitcoinBip32Path,
     },
