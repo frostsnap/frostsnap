@@ -14,7 +14,7 @@ pub enum ShareBackupError {
     },
     /// The encoded scalar is not less than the secp256k1 group order
     InvalidScalar,
-    /// The share index could not be parsed as a number
+    /// The backup does not start with `#` and a decimal index that fits in 32 bits
     ShareIndexParseError,
     /// The words checksum verification failed
     WordsChecksumFailed,

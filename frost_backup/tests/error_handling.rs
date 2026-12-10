@@ -69,3 +69,31 @@ fn test_scalar_must_be_below_group_order() {
     let result = ShareBackup::from_words(1, ["ZOO"; 25]);
     assert_eq!(result, Err(ShareBackupError::InvalidScalar));
 }
+
+#[test]
+fn test_fromstr_index_format() {
+    use std::str::FromStr;
+
+    let words = ["ABANDON"; 25].join(" ");
+    for index in [
+        "1",
+        "##1",
+        "#+1",
+        "#-1",
+        "#",
+        "#1a",
+        "#\u{0661}",
+        "#4294967296",
+    ] {
+        assert_eq!(
+            ShareBackup::from_str(&format!("{index} {words}")),
+            Err(ShareBackupError::ShareIndexParseError),
+            "{index}"
+        );
+    }
+    // A no-break space does not separate words, so the index part is malformed
+    assert_eq!(
+        ShareBackup::from_str(&format!("#1\u{00A0}{words}")),
+        Err(ShareBackupError::ShareIndexParseError)
+    );
+}
