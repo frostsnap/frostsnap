@@ -43,6 +43,7 @@ required-features = ["cli"]
 
 [dev-dependencies]
 proptest = { workspace = true }
+serde_json = "1"
 secp256kfun = { workspace = true, features = ["proptest"] }
 rand = { workspace = true }
 miniscript = { version = "12.3" }

@@ -119,7 +119,7 @@ impl ShareBackup {
             }
         }
 
-        let scalar = Scalar::from_bytes_mod_order(scalar_bytes);
+        let scalar = Scalar::from_bytes(scalar_bytes).ok_or(ShareBackupError::InvalidScalar)?;
 
         // Verify words checksum before creating the share
         let expected_words_checksum = Self::compute_words_checksum(index, scalar, poly_checksum);
@@ -321,16 +321,21 @@ impl FromStr for ShareBackup {
     type Err = ShareBackupError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let mut parts = s.split_whitespace();
+        // Space, tab, CR and LF separate parts, as the BIP specifies.
+        // `split_whitespace` would also split on Unicode spaces, and
+        // `split_ascii_whitespace` on form feed.
+        let mut parts = s
+            .split([' ', '\t', '\r', '\n'])
+            .filter(|part| !part.is_empty());
 
-        // Get the index
-        let index_str = parts
+        // `u32::from_str` accepts a leading `+`, which the BIP forbids.
+        // Leading zeros are allowed.
+        let index = parts
             .next()
-            .ok_or(ShareBackupError::ShareIndexParseError)?
-            .trim_start_matches('#');
-        let index = index_str
-            .parse::<u32>()
-            .map_err(|_| ShareBackupError::ShareIndexParseError)?;
+            .and_then(|part| part.strip_prefix('#'))
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .ok_or(ShareBackupError::ShareIndexParseError)?;
 
         // Get the NUM_WORDS words
         let mut words = [""; NUM_WORDS];
