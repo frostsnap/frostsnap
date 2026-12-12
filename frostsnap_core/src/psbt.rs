@@ -35,7 +35,7 @@ impl TransactionTemplate {
     pub fn from_psbt(
         psbt: &Psbt,
         master_appkeys: &[MasterAppkey],
-    ) -> Result<TransactionTemplate, PsbtValidationError> {
+    ) -> Result<(TransactionTemplate, Vec<SighashType>), PsbtValidationError> {
         // A fingerprint is four bytes, so two of our own keys can share one. Holding every
         // candidate and letting the script decide means a collision cannot hide the real owner.
         let mut ours_by_fingerprint: BTreeMap<Fingerprint, Vec<MasterAppkey>> = BTreeMap::new();
@@ -50,6 +50,7 @@ impl TransactionTemplate {
         }
 
         let mut template = TransactionTemplate::new();
+        let mut sighash_types = Vec::with_capacity(psbt.inputs.len());
         let unsigned_tx = &psbt.unsigned_tx;
         template.set_version(unsigned_tx.version);
         template.set_lock_time(unsigned_tx.lock_time);
@@ -87,6 +88,7 @@ impl TransactionTemplate {
                 );
                 $category += 1;
                 template.push_foreign_input(input_push);
+                sighash_types.push(SighashType::Default);
                 continue;
 
             }};
@@ -118,7 +120,8 @@ impl TransactionTemplate {
             push_owned(candidates, bip32_path, |owner| {
                 template.push_owned_input(input_push, owner)
             })?;
-            resolve_sighash_type(i, input)?;
+            let sighash_type = resolve_sighash_type(i, input)?;
+            sighash_types.push(sighash_type);
             owned_count += 1;
         }
 
@@ -151,7 +154,8 @@ impl TransactionTemplate {
             });
         }
 
-        Ok(template)
+        debug_assert_eq!(sighash_types.len(), template.inputs().len());
+        Ok((template, sighash_types))
     }
 }
 
@@ -545,6 +549,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -566,6 +571,84 @@ mod test {
         let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
 
         assert!(TransactionTemplate::from_psbt(&psbt, &[key]).is_ok());
+    }
+
+    #[test]
+    fn absent_sighash_produces_default() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let psbt = psbt_of(
+            vec![owned_input(key, path, 100_000)],
+            vec![foreign_txout(90_000)],
+        );
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(sighash_types, vec![SighashType::Default]);
+        assert_eq!(sighash_types.len(), template.inputs().len());
+    }
+
+    #[test]
+    fn explicit_default_sighash_produces_default() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut input = owned_input(key, path, 100_000);
+        input.sighash_type = Some(bitcoin::sighash::TapSighashType::Default.into());
+        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(sighash_types, vec![SighashType::Default]);
+        assert_eq!(sighash_types.len(), template.inputs().len());
+    }
+
+    /// `SIGHASH_ALL` is not signed for yet, so it is still rejected — never downgraded.
+    #[test]
+    fn sighash_all_is_still_rejected() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut input = owned_input(key, path, 100_000);
+        input.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+
+        let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
+        assert!(matches!(
+            &err,
+            PsbtValidationError::UnsupportedSighash { .. }
+        ));
+    }
+
+    /// Foreign and already-signed inputs still occupy a slot, defaulted to `Default`, so the
+    /// vector stays aligned with `template.inputs`.
+    #[test]
+    fn foreign_and_signed_inputs_receive_default() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+
+        let mut foreign = foreign_input(100_000, 0xaa);
+        foreign.sighash_type = Some(bitcoin::sighash::TapSighashType::None.into());
+
+        let mut signed = owned_input(key, BitcoinBip32Path::external(idx(5)), 100_000);
+        signed.final_script_witness = Some(Witness::from_slice(&[[3u8; 64].as_slice()]));
+        signed.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+
+        let psbt = psbt_of(
+            vec![foreign, signed, owned_input(key, path, 100_000)],
+            vec![foreign_txout(150_000)],
+        );
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(
+            sighash_types,
+            vec![
+                SighashType::Default,
+                SighashType::Default,
+                SighashType::Default
+            ]
+        );
+        assert_eq!(sighash_types.len(), template.inputs().len());
+        assert_eq!(template.inputs().len(), 3);
     }
 
     /// The sighash type only binds the signer for inputs it is asked to sign.
@@ -657,6 +740,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         let signed = template
@@ -769,7 +853,7 @@ mod test {
             vec![foreign_txout(150_000)],
         );
 
-        let template = TransactionTemplate::from_psbt(&psbt, &[ours, sibling]).unwrap();
+        let (template, _) = TransactionTemplate::from_psbt(&psbt, &[ours, sibling]).unwrap();
 
         let owner_of = |i: usize| {
             template.inputs()[i]
@@ -815,7 +899,7 @@ mod test {
             vec![foreign_txout(150_000)],
         );
 
-        let template = TransactionTemplate::from_psbt(&psbt, &[ours]).unwrap();
+        let (template, _) = TransactionTemplate::from_psbt(&psbt, &[ours]).unwrap();
 
         assert!(template.inputs()[0].owner().local_owner().is_some());
         assert!(matches!(template.inputs()[1].owner(), SpkOwner::Foreign(_)));
@@ -930,6 +1014,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -963,6 +1048,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -1051,6 +1137,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -1079,6 +1166,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -1130,6 +1218,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -1178,6 +1267,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -1220,6 +1310,7 @@ mod test {
         );
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         let signed = template
@@ -1251,6 +1342,7 @@ mod test {
         );
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         let signed = template
@@ -1281,6 +1373,7 @@ mod test {
         );
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert!(template.attach_signatures_to_psbt(&[], &psbt, &[]).is_err());

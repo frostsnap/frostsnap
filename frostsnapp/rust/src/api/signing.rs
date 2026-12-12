@@ -134,7 +134,7 @@ impl UnsignedTx {
         master_appkey: MasterAppkey,
         signers: &mut SignerSelection,
     ) -> Result<Self, PsbtValidationError> {
-        let template = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
+        let (template, _) = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
 
         // Unreachable while one key goes in: `from_psbt` returning `Ok` already means that key
         // owns an input. It is the guard for the day more than one does.
