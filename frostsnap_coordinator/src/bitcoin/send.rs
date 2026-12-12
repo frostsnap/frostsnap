@@ -2210,7 +2210,9 @@ pub(crate) mod test {
             )
             .unwrap();
         let template = f.wallet.commit_send(&plan, []).unwrap();
-        let prompt = template.as_seen_by(f.master_appkey).user_prompt(NETWORK);
+        let prompt = template
+            .as_seen_by(f.master_appkey)
+            .user_prompt(NETWORK, &[]);
 
         // Change first, then the recipient, both ours: with nothing foreign left to contrast it
         // against, the change output stops being the skippable half of an ordinary send and is

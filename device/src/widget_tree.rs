@@ -137,7 +137,7 @@ impl WidgetTree {
                 tx_template,
                 network,
             } => {
-                let prompt = tx_template.user_prompt(*network);
+                let prompt = tx_template.user_prompt(*network, &[]);
                 let widget = Box::new(SignTxPrompt::new_with_seed(prompt, rand_seed));
                 Self::SignTxPrompt {
                     widget,

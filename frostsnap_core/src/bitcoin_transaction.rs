@@ -161,21 +161,25 @@ impl<S> TransactionTemplate<S> {
     }
 
     /// One digest per input, honouring each input's sighash type.
-    pub fn iter_sighash(&self) -> impl Iterator<Item = TapSighash> {
+    pub fn iter_sighash(&self, sighash_types: &[SighashType]) -> impl Iterator<Item = TapSighash> {
         let tx = self.to_rust_bitcoin_tx();
         let mut sighash_cache = SighashCache::new(tx);
         let prevouts = self.inputs.iter().map(Input::txout).collect::<Vec<_>>();
-        let sighash_types = self
-            .inputs
-            .iter()
-            .map(Input::sighash_type)
+        let tap_sighash_types = (0..self.inputs.len())
+            .map(|i| {
+                sighash_types
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SighashType::Default)
+                    .tap_sighash_type()
+            })
             .collect::<Vec<_>>();
         (0..self.inputs.len()).map(move |i| {
             sighash_cache
                 .taproot_key_spend_signature_hash(
                     i,
                     &bitcoin::sighash::Prevouts::All(&prevouts),
-                    sighash_types[i],
+                    tap_sighash_types[i],
                 )
                 .expect("inputs are right length")
         })
@@ -217,7 +221,6 @@ impl TransactionTemplate<Unscoped> {
             owner: SpkOwner::Foreign(txout.script_pubkey.clone()),
             value: txout.value.to_sat(),
             sequence: input.sequence,
-            sighash_type: SighashType::Default,
         })
     }
     pub fn push_owned_input(
@@ -233,14 +236,8 @@ impl TransactionTemplate<Unscoped> {
             owner: SpkOwner::Local(owner),
             value: txout.value.to_sat(),
             sequence: input.sequence,
-            sighash_type: SighashType::Default,
         });
         Ok(())
-    }
-
-    /// Sets the sighash type `from_psbt` resolved; every other builder leaves `Default`.
-    pub fn set_input_sighash_type(&mut self, index: usize, sighash_type: SighashType) {
-        self.inputs[index].sighash_type = sighash_type;
     }
 
     pub fn push_imaginary_owned_input(&mut self, owner: LocalSpk, value: bitcoin::Amount) {
@@ -325,13 +322,18 @@ impl TransactionTemplate<ScopedTo> {
         self.scope.0
     }
 
-    pub fn feerate(&self) -> Option<f64> {
+    pub fn feerate(&self, sighash_types: &[SighashType]) -> Option<f64> {
         let mut tx = self.to_rust_bitcoin_tx();
 
         for (i, input) in self.inputs.iter().enumerate() {
             if input.owner().local_owner().is_some() {
                 // Non-default sighash types append a type byte, so the sig is 65 bytes.
-                let sig_len = if input.sighash_type() == TapSighashType::Default {
+                let sig_len = if sighash_types
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SighashType::Default)
+                    == SighashType::Default
+                {
                     64
                 } else {
                     65
@@ -346,10 +348,13 @@ impl TransactionTemplate<ScopedTo> {
         Some(self.fee()? as f64 / vbytes)
     }
 
-    pub fn iter_our_input_sighashes(&self) -> impl Iterator<Item = (LocalSpk, TapSighash)> + '_ {
+    pub fn iter_our_input_sighashes(
+        &self,
+        sighash_types: &[SighashType],
+    ) -> impl Iterator<Item = (LocalSpk, TapSighash)> + '_ {
         self.inputs
             .iter()
-            .zip(self.iter_sighash())
+            .zip(self.iter_sighash(sighash_types))
             .filter_map(|(input, sighash)| {
                 let owner = input.owner.local_owner()?.clone();
                 Some((owner, sighash))
@@ -406,10 +411,18 @@ impl TransactionTemplate<ScopedTo> {
     pub fn to_signed_rust_bitcoin_tx(
         &self,
         signatures: &[EncodedSignature],
+        sighash_types: &[SighashType],
     ) -> Result<bitcoin::Transaction, SignatureCountMismatch> {
         let mut tx = self.to_rust_bitcoin_tx();
         for (i, signature) in self.signatures_by_input_index(signatures)? {
-            tx.input[i].witness = signature_witness(signature, self.inputs[i].sighash_type());
+            tx.input[i].witness = signature_witness(
+                signature,
+                sighash_types
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SighashType::Default)
+                    .tap_sighash_type(),
+            );
         }
         Ok(tx)
     }
@@ -468,13 +481,17 @@ impl TransactionTemplate<ScopedTo> {
             })
     }
 
-    pub fn user_prompt(&self, network: bitcoin::Network) -> PromptSignBitcoinTx {
+    pub fn user_prompt(
+        &self,
+        network: bitcoin::Network,
+        sighash_types: &[SighashType],
+    ) -> PromptSignBitcoinTx {
         let fee = bitcoin::Amount::from_sat(
             self.fee()
                 .expect("transaction validity should have already been checked"),
         );
         // Calculate fee rate in sats/vB
-        let fee_rate_sats_per_vbyte = self.feerate();
+        let fee_rate_sats_per_vbyte = self.feerate(sighash_types);
 
         let any_foreign = self
             .outputs
@@ -673,7 +690,6 @@ pub struct Input {
     owner: SpkOwner,
     #[bincode(with_serde)]
     sequence: bitcoin::Sequence,
-    sighash_type: SighashType,
 }
 
 impl Input {
@@ -693,10 +709,6 @@ impl Input {
 
     pub fn owner(&self) -> &SpkOwner {
         &self.owner
-    }
-
-    pub fn sighash_type(&self) -> TapSighashType {
-        self.sighash_type.tap_sighash_type()
     }
 }
 

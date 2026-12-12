@@ -178,7 +178,7 @@ impl CheckedSignTask {
                 app_tweak: AppTweak::Nostr,
             }],
             SignTask::BitcoinTransaction { tx_template, .. } => tx_template
-                .iter_our_input_sighashes()
+                .iter_our_input_sighashes(&[])
                 .map(|(owner, sighash)| SignItem {
                     message: sighash.as_raw_hash().to_byte_array().to_vec(),
                     app_tweak: AppTweak::Bitcoin(owner.bip32_path),
@@ -316,7 +316,7 @@ mod test {
         // What the signer is actually shown. `owned` is the load-bearing part: without
         // normalising, the prompt would derive it from `SpkOwner::Local` and tell the user
         // another key's output comes back to them.
-        let prompt = tx_template.user_prompt(Network::Bitcoin);
+        let prompt = tx_template.user_prompt(Network::Bitcoin, &[]);
         let their_address = bitcoin::Address::from_script(
             their_spk.spk().as_script(),
             bitcoin::params::Params::MAINNET,
@@ -367,7 +367,7 @@ mod test {
             panic!("expected a bitcoin task")
         };
 
-        let prompt = tx_template.user_prompt(Network::Bitcoin);
+        let prompt = tx_template.user_prompt(Network::Bitcoin, &[]);
 
         assert_eq!(
             prompt.recipients.len(),
@@ -428,7 +428,7 @@ mod test {
         };
 
         assert_eq!(
-            tx_template.user_prompt(Network::Bitcoin).recipients,
+            tx_template.user_prompt(Network::Bitcoin, &[]).recipients,
             alloc::vec![PromptRecipient {
                 destination: PromptDestination::UnrecognizedScript(bare_multisig),
                 amount: Amount::from_sat(90_000),

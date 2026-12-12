@@ -180,7 +180,7 @@ impl UnsignedTx {
 
     #[frb(sync)]
     pub fn feerate(&self) -> Option<f64> {
-        self.scoped().feerate()
+        self.scoped().feerate(&[])
     }
 
     #[frb(sync)]
@@ -194,7 +194,7 @@ impl UnsignedTx {
     /// transaction that came from a signing session has one. `signatures_by_input_index` on
     /// the scoped template stays the only thing deciding which signature belongs where.
     pub fn with_signatures(&self, signatures: Vec<EncodedSignature>) -> Result<RTransaction> {
-        Ok(self.scoped().to_signed_rust_bitcoin_tx(&signatures)?)
+        Ok(self.scoped().to_signed_rust_bitcoin_tx(&signatures, &[])?)
     }
 
     /// `None` when the signatures cannot be placed — the list does not match the inputs this
@@ -205,7 +205,10 @@ impl UnsignedTx {
         signatures: Vec<EncodedSignature>,
         psbt: &Psbt,
     ) -> Option<Psbt> {
-        match self.scoped().attach_signatures_to_psbt(&signatures, psbt) {
+        match self
+            .scoped()
+            .attach_signatures_to_psbt(&signatures, psbt, &[])
+        {
             Ok(psbt) => Some(psbt),
             Err(e) => {
                 event!(Level::ERROR, error = e.to_string(), "couldn't sign PSBT");
@@ -217,7 +220,7 @@ impl UnsignedTx {
     #[frb(sync)]
     pub fn complete(&self, signatures: Vec<EncodedSignature>) -> Result<SignedTx> {
         Ok(SignedTx {
-            signed_tx: self.scoped().to_signed_rust_bitcoin_tx(&signatures)?,
+            signed_tx: self.scoped().to_signed_rust_bitcoin_tx(&signatures, &[])?,
             unsigned_tx: self.clone(),
         })
     }
@@ -243,7 +246,7 @@ impl UnsignedTx {
         Ok(EffectOfTx {
             net_value: scoped.our_net_value(),
             fee,
-            feerate: scoped.feerate(),
+            feerate: scoped.feerate(&[]),
             foreign_outputs,
         })
     }

@@ -224,7 +224,7 @@ impl Transaction {
             // `raw_tx` has no witnesses yet, so its own size is not the size this will be
             // broadcast at. The template knows: every input it can sign is a taproot keyspend
             // witnessed by exactly 64 bytes.
-            feerate: tx_temp.feerate(),
+            feerate: tx_temp.feerate(&[]),
         }
     }
 
@@ -242,7 +242,7 @@ impl Transaction {
         tx_temp: &TransactionTemplate<ScopedTo>,
         signatures: &[EncodedSignature],
     ) -> Result<Self> {
-        let inner = tx_temp.to_signed_rust_bitcoin_tx(signatures)?;
+        let inner = tx_temp.to_signed_rust_bitcoin_tx(signatures, &[])?;
         Ok(Self {
             inner,
             ..Self::from_template(tx_temp)
@@ -869,7 +869,7 @@ mod test {
                 Transaction::signed_from_template(&scoped, &signatures)
                     .ok()
                     .map(|tx| tx.inner),
-                scoped.to_signed_rust_bitcoin_tx(&signatures).ok(),
+                scoped.to_signed_rust_bitcoin_tx(&signatures, &[]).ok(),
                 "construction must not have its own idea of where a signature goes"
             );
         }
@@ -955,7 +955,7 @@ mod test {
 
         let unsigned_rate = tx.fee().unwrap() as f64 / tx.inner.vsize() as f64;
 
-        assert_eq!(tx.feerate, scoped.feerate());
+        assert_eq!(tx.feerate, scoped.feerate(&[]));
         assert!(
             tx.feerate.unwrap() < unsigned_rate,
             "witnessing can only make it bigger, so the honest rate is below the empty-witness \
