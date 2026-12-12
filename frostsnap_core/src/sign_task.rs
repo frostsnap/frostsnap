@@ -39,7 +39,7 @@ pub enum SignTask {
         event: Box<crate::nostr::UnsignedEvent>,
     },
     BitcoinTransaction {
-        tx_template: bitcoin_transaction::TransactionTemplate<bitcoin_transaction::ScopedTo>,
+        tx_template: Box<bitcoin_transaction::TransactionTemplate<bitcoin_transaction::ScopedTo>>,
         sighash_types: Box<[bitcoin_transaction::SighashType]>,
         network: bitcoin::Network,
     },
@@ -156,7 +156,7 @@ impl WireSignTask {
                         .into_boxed_slice();
 
                 SignTask::BitcoinTransaction {
-                    tx_template,
+                    tx_template: Box::new(tx_template),
                     sighash_types,
                     network,
                 }
@@ -181,7 +181,7 @@ impl WireSignTask {
                 check_bitcoin_template(&tx_template)?;
 
                 SignTask::BitcoinTransaction {
-                    tx_template,
+                    tx_template: Box::new(tx_template),
                     sighash_types: sighash_types.into_boxed_slice(),
                     network,
                 }
