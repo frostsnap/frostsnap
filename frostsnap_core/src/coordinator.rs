@@ -340,7 +340,7 @@ impl FrostCoordinator {
             Signing(SigningMutation::NewSigningSession(ref signing_session_state)) => {
                 let ssid = signing_session_state.init.group_request.session_id();
                 self.active_signing_sessions
-                    .insert(ssid, signing_session_state.clone());
+                    .insert(ssid, signing_session_state.as_ref().clone());
                 self.active_sign_session_order.push(ssid);
             }
             Signing(SigningMutation::GotSignatureSharesFromDevice {
@@ -1208,7 +1208,7 @@ impl FrostCoordinator {
         };
 
         self.mutate(Mutation::Signing(SigningMutation::NewSigningSession(
-            local_session,
+            Box::new(local_session),
         )));
 
         Ok(session_id)

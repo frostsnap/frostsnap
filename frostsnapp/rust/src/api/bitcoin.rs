@@ -12,7 +12,7 @@ use frostsnap_coordinator::bitcoin::chain_sync::{
 pub use frostsnap_coordinator::bitcoin::wallet::ConfirmationTime;
 use frostsnap_coordinator::bitcoin::wallet::Transaction as WalletTransaction;
 pub use frostsnap_coordinator::frostsnap_core::{self, MasterAppkey};
-use frostsnap_core::bitcoin_transaction::{ScopedTo, TransactionTemplate};
+use frostsnap_core::bitcoin_transaction::{ScopedTo, SighashType, TransactionTemplate};
 use frostsnap_core::message::EncodedSignature;
 pub use frostsnap_core::tweak::BitcoinBip32Path;
 use frostsnap_core::tweak::Keychain;
@@ -203,7 +203,10 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    pub(crate) fn from_template(tx_temp: &TransactionTemplate<ScopedTo>) -> Self {
+    pub(crate) fn from_template(
+        tx_temp: &TransactionTemplate<ScopedTo>,
+        sighash_types: &[SighashType],
+    ) -> Self {
         let raw_tx = tx_temp.to_rust_bitcoin_tx();
         let txid = tx_temp.txid();
         let is_mine = tx_temp.our_spks().into_iter().collect::<HashMap<_, _>>();
@@ -224,7 +227,7 @@ impl Transaction {
             // `raw_tx` has no witnesses yet, so its own size is not the size this will be
             // broadcast at. The template knows: every input it can sign is a taproot keyspend
             // witnessed by exactly 64 bytes.
-            feerate: tx_temp.feerate(&[]),
+            feerate: tx_temp.feerate(sighash_types),
         }
     }
 
@@ -241,11 +244,12 @@ impl Transaction {
     pub(crate) fn signed_from_template(
         tx_temp: &TransactionTemplate<ScopedTo>,
         signatures: &[EncodedSignature],
+        sighash_types: &[SighashType],
     ) -> Result<Self> {
-        let inner = tx_temp.to_signed_rust_bitcoin_tx(signatures, &[])?;
+        let inner = tx_temp.to_signed_rust_bitcoin_tx(signatures, sighash_types)?;
         Ok(Self {
             inner,
-            ..Self::from_template(tx_temp)
+            ..Self::from_template(tx_temp, sighash_types)
         })
     }
 
@@ -670,8 +674,9 @@ mod test {
     /// data output crashed the review screen.
     #[test]
     fn effect_reports_a_data_output_instead_of_panicking_on_it() {
-        let unsigned = UnsignedTx::new(template_with_a_duplicate_payee_and_a_data_output(), key())
-            .expect("the template spends an input of ours");
+        let unsigned =
+            UnsignedTx::new_default(template_with_a_duplicate_payee_and_a_data_output(), key())
+                .expect("the template spends an input of ours");
         let effect = unsigned.effect().unwrap();
         let data_output = effect.foreign_outputs.last().unwrap();
 
@@ -686,8 +691,9 @@ mod test {
     /// understated what was leaving.
     #[test]
     fn two_payments_to_one_address_stay_two_rows() {
-        let unsigned = UnsignedTx::new(template_with_a_duplicate_payee_and_a_data_output(), key())
-            .expect("the template spends an input of ours");
+        let unsigned =
+            UnsignedTx::new_default(template_with_a_duplicate_payee_and_a_data_output(), key())
+                .expect("the template spends an input of ours");
         let effect = unsigned.effect().unwrap();
 
         assert_eq!(effect.foreign_outputs.len(), 3);
@@ -866,7 +872,7 @@ mod test {
 
         for signatures in [vec![], vec![signature(7)], vec![signature(1), signature(2)]] {
             assert_eq!(
-                Transaction::signed_from_template(&scoped, &signatures)
+                Transaction::signed_from_template(&scoped, &signatures, &[])
                     .ok()
                     .map(|tx| tx.inner),
                 scoped.to_signed_rust_bitcoin_tx(&signatures, &[]).ok(),
@@ -886,11 +892,11 @@ mod test {
         let scoped = single_owned_input_template().as_seen_by(key());
 
         assert!(
-            Transaction::signed_from_template(&scoped, &[]).is_err(),
+            Transaction::signed_from_template(&scoped, &[], &[]).is_err(),
             "no signatures cannot mean a broadcastable transaction"
         );
         assert!(
-            Transaction::signed_from_template(&scoped, &[signature(1)]).is_ok(),
+            Transaction::signed_from_template(&scoped, &[signature(1)], &[]).is_ok(),
             "and the same call with what the session produced succeeds — the signatures were \
              never far away, the screen was asking the wrong object for them"
         );
@@ -913,7 +919,8 @@ mod test {
              guard: it answers a different question"
         );
 
-        let signed = Transaction::signed_from_template(&partly_theirs, &[signature(7)]).unwrap();
+        let signed =
+            Transaction::signed_from_template(&partly_theirs, &[signature(7)], &[]).unwrap();
         assert!(
             signed.inner.input[0].witness.is_empty(),
             "and this is what would be broadcast: an input nobody has signed"
@@ -933,7 +940,7 @@ mod test {
             "input 0 is the foreign one: the ordering that made zip wrong"
         );
 
-        let tx = Transaction::signed_from_template(&scoped, &[signature(7)]).unwrap();
+        let tx = Transaction::signed_from_template(&scoped, &[signature(7)], &[]).unwrap();
 
         assert!(
             tx.inner.input[0].witness.is_empty(),
@@ -951,7 +958,7 @@ mod test {
     #[test]
     fn feerate_is_over_the_signed_size_not_the_unsigned_one() {
         let scoped = single_owned_input_template().as_seen_by(key());
-        let tx = Transaction::from_template(&scoped);
+        let tx = Transaction::from_template(&scoped, &[]);
 
         let unsigned_rate = tx.fee().unwrap() as f64 / tx.inner.vsize() as f64;
 
@@ -969,8 +976,8 @@ mod test {
     #[test]
     fn witnessing_does_not_change_the_feerate() {
         let scoped = single_owned_input_template().as_seen_by(key());
-        let unsigned = Transaction::from_template(&scoped);
-        let signed = Transaction::signed_from_template(&scoped, &[signature(1)]).unwrap();
+        let unsigned = Transaction::from_template(&scoped, &[]);
+        let signed = Transaction::signed_from_template(&scoped, &[signature(1)], &[]).unwrap();
 
         assert_eq!(signed.feerate, unsigned.feerate);
         assert_eq!(
@@ -998,7 +1005,7 @@ mod test {
                 owner,
             )
             .unwrap();
-        Transaction::from_template(&template.as_seen_by(key)).recipients()
+        Transaction::from_template(&template.as_seen_by(key), &[]).recipients()
     }
 
     #[test]
@@ -1024,7 +1031,7 @@ mod test {
     }
 
     fn pending(first_seen: Option<u64>, last_seen: Option<u64>) -> WalletTransaction {
-        let tx = Transaction::from_template(&single_owned_input_template().as_seen_by(key()));
+        let tx = Transaction::from_template(&single_owned_input_template().as_seen_by(key()), &[]);
         WalletTransaction {
             txid: tx.raw_txid(),
             inner: std::sync::Arc::new(tx.inner),
@@ -1058,8 +1065,10 @@ mod test {
     /// feerate disappeared from the review screen for exactly those transactions.
     #[test]
     fn fee_survives_an_input_the_wallet_has_never_seen() {
-        let tx =
-            Transaction::from_template(&template_with_a_foreign_input_first().as_seen_by(key()));
+        let tx = Transaction::from_template(
+            &template_with_a_foreign_input_first().as_seen_by(key()),
+            &[],
+        );
 
         assert_eq!(tx.prevouts.len(), 2, "both inputs, foreign one included");
         assert_eq!(tx.fee(), Some(50_000));

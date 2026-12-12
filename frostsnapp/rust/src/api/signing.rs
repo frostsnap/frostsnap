@@ -12,7 +12,7 @@ use frostsnap_coordinator::frostsnap_core::coordinator::FrostCoordinator;
 use frostsnap_coordinator::persist::Persisted;
 pub use frostsnap_coordinator::signing::SigningState;
 use frostsnap_coordinator::signing::{DispatcherCommand, SigningDispatcher};
-pub use frostsnap_core::bitcoin_transaction::{ScopedTo, TransactionTemplate};
+pub use frostsnap_core::bitcoin_transaction::{ScopedTo, SighashType, TransactionTemplate};
 pub use frostsnap_core::coordinator::ActiveSignSession;
 pub use frostsnap_core::coordinator::{SignSessionProgress, StartSign};
 use frostsnap_core::MasterAppkey;
@@ -102,8 +102,23 @@ pub struct UnsignedTx {
     /// invariant rather than a habit of the two callers. It also leaves frb no accessor to
     /// generate, which it could not do for a second instantiation of a generic anyway.
     template_tx: TransactionTemplate,
+    /// One entry per input of `template_tx`, aligned by index: how each input is signed.
+    sighash_types: Vec<SighashType>,
     /// Whose transaction this is. Every question about ownership needs it.
     pub master_appkey: MasterAppkey,
+}
+
+fn task_template_and_sighashes(
+    sign_task: &WireSignTask,
+) -> Option<(&TransactionTemplate, &[SighashType])> {
+    match sign_task {
+        WireSignTask::BitcoinTransaction(template) => Some((template, &[])),
+        WireSignTask::BitcoinTransactionAll {
+            template,
+            sighash_types,
+        } => Some((template, sighash_types)),
+        _ => None,
+    }
 }
 
 impl UnsignedTx {
@@ -118,14 +133,28 @@ impl UnsignedTx {
     pub(crate) fn new(
         template_tx: TransactionTemplate,
         master_appkey: MasterAppkey,
+        sighash_types: Vec<SighashType>,
     ) -> Option<Self> {
+        debug_assert_eq!(sighash_types.len(), template_tx.inputs().len());
         template_tx
             .as_seen_by(master_appkey)
             .has_any_inputs_to_sign()
             .then_some(Self {
                 template_tx,
+                sighash_types,
                 master_appkey,
             })
+    }
+
+    /// The all-`Default` case, which is every transaction that did not come from a PSBT asking
+    /// for something else.
+    #[frb(ignore)]
+    pub(crate) fn new_default(
+        template_tx: TransactionTemplate,
+        master_appkey: MasterAppkey,
+    ) -> Option<Self> {
+        let sighash_types = vec![SighashType::Default; template_tx.inputs().len()];
+        Self::new(template_tx, master_appkey, sighash_types)
     }
 
     #[frb(ignore)]
@@ -134,11 +163,11 @@ impl UnsignedTx {
         master_appkey: MasterAppkey,
         signers: &mut SignerSelection,
     ) -> Result<Self, PsbtValidationError> {
-        let (template, _) = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
+        let (template, sighash_types) = TransactionTemplate::from_psbt(psbt, &[master_appkey])?;
 
         // Unreachable while one key goes in: `from_psbt` returning `Ok` already means that key
         // owns an input. It is the guard for the day more than one does.
-        let unsigned_tx = Self::new(template, master_appkey).ok_or_else(|| {
+        let unsigned_tx = Self::new(template, master_appkey, sighash_types).ok_or_else(|| {
             PsbtValidationError::Other("no input in this PSBT belongs to this key".into())
         })?;
         signers.require_nonces(unsigned_tx.owned_input_count());
@@ -180,12 +209,12 @@ impl UnsignedTx {
 
     #[frb(sync)]
     pub fn feerate(&self) -> Option<f64> {
-        self.scoped().feerate(&[])
+        self.scoped().feerate(&self.sighash_types)
     }
 
     #[frb(sync)]
     pub fn details(&self) -> Transaction {
-        Transaction::from_template(&self.scoped())
+        Transaction::from_template(&self.scoped(), &self.sighash_types)
     }
 
     /// The transaction with these signatures witnessed onto the inputs they were produced for.
@@ -194,7 +223,9 @@ impl UnsignedTx {
     /// transaction that came from a signing session has one. `signatures_by_input_index` on
     /// the scoped template stays the only thing deciding which signature belongs where.
     pub fn with_signatures(&self, signatures: Vec<EncodedSignature>) -> Result<RTransaction> {
-        Ok(self.scoped().to_signed_rust_bitcoin_tx(&signatures, &[])?)
+        Ok(self
+            .scoped()
+            .to_signed_rust_bitcoin_tx(&signatures, &self.sighash_types)?)
     }
 
     /// `None` when the signatures cannot be placed — the list does not match the inputs this
@@ -207,7 +238,7 @@ impl UnsignedTx {
     ) -> Option<Psbt> {
         match self
             .scoped()
-            .attach_signatures_to_psbt(&signatures, psbt, &[])
+            .attach_signatures_to_psbt(&signatures, psbt, &self.sighash_types)
         {
             Ok(psbt) => Some(psbt),
             Err(e) => {
@@ -220,7 +251,9 @@ impl UnsignedTx {
     #[frb(sync)]
     pub fn complete(&self, signatures: Vec<EncodedSignature>) -> Result<SignedTx> {
         Ok(SignedTx {
-            signed_tx: self.scoped().to_signed_rust_bitcoin_tx(&signatures, &[])?,
+            signed_tx: self
+                .scoped()
+                .to_signed_rust_bitcoin_tx(&signatures, &self.sighash_types)?,
             unsigned_tx: self.clone(),
         })
     }
@@ -246,7 +279,7 @@ impl UnsignedTx {
         Ok(EffectOfTx {
             net_value: scoped.our_net_value(),
             fee,
-            feerate: scoped.feerate(&[]),
+            feerate: scoped.feerate(&self.sighash_types),
             foreign_outputs,
         })
     }
@@ -408,11 +441,19 @@ impl Coordinator {
         unsigned_tx: &UnsignedTx,
         devices: Vec<DeviceId>,
     ) -> Result<SigningSessionHandle> {
-        self.start_signing_task(
-            access_structure_ref,
-            devices.into_iter().collect(),
-            WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone()),
-        )
+        let task = if unsigned_tx
+            .sighash_types
+            .iter()
+            .any(|sighash_type| *sighash_type != SighashType::Default)
+        {
+            WireSignTask::BitcoinTransactionAll {
+                template: unsigned_tx.template_tx.clone(),
+                sighash_types: unsigned_tx.sighash_types.clone(),
+            }
+        } else {
+            WireSignTask::BitcoinTransaction(unsigned_tx.template_tx.clone())
+        };
+        self.start_signing_task(access_structure_ref, devices.into_iter().collect(), task)
     }
 
     fn start_signing_task(
@@ -501,21 +542,26 @@ impl Coordinator {
     ) -> Option<FinishedSigning> {
         let coord = self.0.inner();
         let session = coord.finished_signing_sessions().get(&session_id)?;
-        match &session.init.group_request.sign_task {
+        let unsigned_tx = match &session.init.group_request.sign_task {
             WireSignTask::BitcoinTransaction(tx_temp) => {
-                // A session with no signatures has not finished anything. Returning it would
-                // hand a screen an empty list that reads as "ready to broadcast" and fails at
-                // the count check, which is the failure this whole plan is about.
-                if session.signatures.is_empty() {
-                    return None;
-                }
-                Some(FinishedSigning {
-                    unsigned_tx: UnsignedTx::new(tx_temp.clone(), master_appkey)?,
-                    signatures: session.signatures.clone(),
-                })
+                UnsignedTx::new_default(tx_temp.clone(), master_appkey)?
             }
-            _ => None,
+            WireSignTask::BitcoinTransactionAll {
+                template,
+                sighash_types,
+            } => UnsignedTx::new(template.clone(), master_appkey, sighash_types.clone())?,
+            _ => return None,
+        };
+        // A session with no signatures has not finished anything. Returning it would
+        // hand a screen an empty list that reads as "ready to broadcast" and fails at
+        // the count check, which is the failure this whole plan is about.
+        if session.signatures.is_empty() {
+            return None;
         }
+        Some(FinishedSigning {
+            unsigned_tx,
+            signatures: session.signatures.clone(),
+        })
     }
 
     /// The transaction an in-flight session is signing, as `master_appkey` sees it.
@@ -549,7 +595,13 @@ impl Coordinator {
                     .map(|session| session.init.group_request.sign_task.clone())
             })?;
         match sign_task {
-            WireSignTask::BitcoinTransaction(tx_temp) => UnsignedTx::new(tx_temp, master_appkey),
+            WireSignTask::BitcoinTransaction(tx_temp) => {
+                UnsignedTx::new_default(tx_temp, master_appkey)
+            }
+            WireSignTask::BitcoinTransactionAll {
+                template,
+                sighash_types,
+            } => UnsignedTx::new(template, master_appkey, sighash_types),
             _ => None,
         }
     }
@@ -584,53 +636,48 @@ impl Coordinator {
             .filter(|session| session.key_id == key_id)
             .filter_map(|session| {
                 let sign_task = &session.init.group_request.sign_task;
-                match sign_task {
-                    WireSignTask::BitcoinTransaction(tx_temp) => {
-                        let tx = Transaction::from_template(&tx_temp.as_seen_by(master_appkey));
-                        let session_id = session.session_id();
-                        Some(UnbroadcastedTx {
-                            tx,
-                            session_id,
-                            active_session: Some(session),
-                        })
-                    }
-                    _ => None,
-                }
+                let (template, sighash_types) = task_template_and_sighashes(sign_task)?;
+                let tx =
+                    Transaction::from_template(&template.as_seen_by(master_appkey), sighash_types);
+                let session_id = session.session_id();
+                Some(UnbroadcastedTx {
+                    tx,
+                    session_id,
+                    active_session: Some(session),
+                })
             });
 
         let unbroadcasted_txs = coord
             .finished_signing_sessions()
             .iter()
             .filter(|(_, session)| session.key_id == key_id)
-            .filter_map(
-                |(&session_id, session)| match &session.init.group_request.sign_task {
-                    WireSignTask::BitcoinTransaction(tx_temp) => {
-                        // Showing an unbroadcastable transaction is worse than omitting it:
-                        // its witnesses would be on inputs that did not produce them.
-                        let tx = match Transaction::signed_from_template(
-                            &tx_temp.as_seen_by(master_appkey),
-                            &session.signatures,
-                        ) {
-                            Ok(tx) => tx,
-                            Err(e) => {
-                                event!(
-                                    Level::ERROR,
-                                    session = session_id.to_string(),
-                                    error = e.to_string(),
-                                    "signatures don't match the transaction they signed"
-                                );
-                                return None;
-                            }
-                        };
-                        Some(UnbroadcastedTx {
-                            tx,
-                            session_id,
-                            active_session: None,
-                        })
+            .filter_map(|(&session_id, session)| {
+                let (template, sighash_types) =
+                    task_template_and_sighashes(&session.init.group_request.sign_task)?;
+                // Showing an unbroadcastable transaction is worse than omitting it:
+                // its witnesses would be on inputs that did not produce them.
+                let tx = match Transaction::signed_from_template(
+                    &template.as_seen_by(master_appkey),
+                    &session.signatures,
+                    sighash_types,
+                ) {
+                    Ok(tx) => tx,
+                    Err(e) => {
+                        event!(
+                            Level::ERROR,
+                            session = session_id.to_string(),
+                            error = e.to_string(),
+                            "signatures don't match the transaction they signed"
+                        );
+                        return None;
                     }
-                    _ => None,
-                },
-            );
+                };
+                Some(UnbroadcastedTx {
+                    tx,
+                    session_id,
+                    active_session: None,
+                })
+            });
 
         unsigned_txs
             .chain(unbroadcasted_txs)

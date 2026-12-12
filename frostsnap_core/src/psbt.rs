@@ -224,7 +224,7 @@ impl core::fmt::Display for AttachSignaturesError {
 
 impl std::error::Error for AttachSignaturesError {}
 
-/// Maps PSBT sighash requests to our supported types (`Default`).
+/// Maps PSBT sighash requests to our supported types (`Default` or `All`).
 /// Rejects unsupported types per BIP174. Absent fields default to `Default`.
 fn resolve_sighash_type(
     input_index: usize,
@@ -234,6 +234,7 @@ fn resolve_sighash_type(
         None => Ok(SighashType::Default),
         Some(sighash_type) => match sighash_type.taproot_hash_ty() {
             Ok(bitcoin::sighash::TapSighashType::Default) => Ok(SighashType::Default),
+            Ok(bitcoin::sighash::TapSighashType::All) => Ok(SighashType::All),
             _ => Err(PsbtValidationError::UnsupportedSighash {
                 input: input_index,
                 sighash_type,
@@ -602,20 +603,48 @@ mod test {
         assert_eq!(sighash_types.len(), template.inputs().len());
     }
 
-    /// `SIGHASH_ALL` is not signed for yet, so it is still rejected — never downgraded.
+    /// An owned input asking for `SIGHASH_ALL` is honoured, not downgraded.
     #[test]
-    fn sighash_all_is_still_rejected() {
+    fn sighash_all_input_produces_all() {
         let key = our_key();
         let path = BitcoinBip32Path::external(idx(4));
         let mut input = owned_input(key, path, 100_000);
         input.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
         let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
 
-        let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
-        assert!(matches!(
-            &err,
-            PsbtValidationError::UnsupportedSighash { .. }
-        ));
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(sighash_types, vec![SighashType::All]);
+        assert_eq!(sighash_types.len(), template.inputs().len());
+    }
+
+    /// `SIGHASH_ALL` and `SIGHASH_DEFAULT` commit to different digests.
+    #[test]
+    fn all_and_default_produce_different_sighashes() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut default_input = owned_input(key, path, 100_000);
+        default_input.sighash_type = Some(bitcoin::sighash::TapSighashType::Default.into());
+        let mut all_input = owned_input(key, path, 100_000);
+        all_input.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+
+        let (default_template, default_types) = TransactionTemplate::from_psbt(
+            &psbt_of(vec![default_input], vec![foreign_txout(90_000)]),
+            &[key],
+        )
+        .unwrap();
+        let (all_template, all_types) = TransactionTemplate::from_psbt(
+            &psbt_of(vec![all_input], vec![foreign_txout(90_000)]),
+            &[key],
+        )
+        .unwrap();
+
+        let default_sighash = default_template
+            .iter_sighash(&default_types)
+            .collect::<Vec<_>>();
+        let all_sighash = all_template.iter_sighash(&all_types).collect::<Vec<_>>();
+
+        assert_ne!(default_sighash, all_sighash);
     }
 
     /// Foreign and already-signed inputs still occupy a slot, defaulted to `Default`, so the
@@ -750,6 +779,34 @@ mod test {
         assert_eq!(
             signed.inputs[0].tap_key_sig.unwrap().sighash_type,
             bitcoin::sighash::TapSighashType::Default
+        );
+    }
+
+    /// Attachment writes the ALL type byte, producing a 65-byte signature.
+    #[test]
+    fn attaching_sighash_all_succeeds() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut input = owned_input(key, path, 100_000);
+        input.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+        let template = template.as_seen_by(key);
+
+        let signed = template
+            .attach_signatures_to_psbt(&[signature(1)], &psbt, &sighash_types)
+            .unwrap();
+
+        let tap_key_sig = signed.inputs[0].tap_key_sig.unwrap();
+        assert_eq!(
+            tap_key_sig.sighash_type,
+            bitcoin::sighash::TapSighashType::All
+        );
+        assert_eq!(
+            tap_key_sig.to_vec().len(),
+            65,
+            "a non-default sighash appends the type byte to the signature"
         );
     }
 

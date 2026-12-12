@@ -135,9 +135,10 @@ impl WidgetTree {
         match &sign_task.inner {
             SignTask::BitcoinTransaction {
                 tx_template,
+                sighash_types,
                 network,
             } => {
-                let prompt = tx_template.user_prompt(*network, &[]);
+                let prompt = tx_template.user_prompt(*network, sighash_types);
                 let widget = Box::new(SignTxPrompt::new_with_seed(prompt, rand_seed));
                 Self::SignTxPrompt {
                     widget,

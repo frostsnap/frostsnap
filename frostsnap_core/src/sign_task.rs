@@ -24,6 +24,10 @@ pub enum WireSignTask {
         event: Box<crate::nostr::UnsignedEvent>,
     },
     BitcoinTransaction(bitcoin_transaction::TransactionTemplate),
+    BitcoinTransactionAll {
+        template: bitcoin_transaction::TransactionTemplate,
+        sighash_types: Vec<bitcoin_transaction::SighashType>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +40,7 @@ pub enum SignTask {
     },
     BitcoinTransaction {
         tx_template: bitcoin_transaction::TransactionTemplate<bitcoin_transaction::ScopedTo>,
+        sighash_types: Vec<bitcoin_transaction::SighashType>,
         network: bitcoin::Network,
     },
 }
@@ -47,6 +52,47 @@ pub struct CheckedSignTask {
     /// transaction was signing inputs whose public key was derived from this.
     pub master_appkey: MasterAppkey,
     pub inner: SignTask,
+}
+
+fn check_bitcoin_template(
+    tx_template: &bitcoin_transaction::TransactionTemplate<bitcoin_transaction::ScopedTo>,
+) -> Result<(), SignTaskError> {
+    // TEMPORARY. A blunt narrowing of the paths a coordinator may present as ours,
+    // while the wallet's account and address-issuance model is still implicit. Not a
+    // considered final model.
+    //
+    // Outputs only. An input path is self-certifying: `Input::txout` builds the
+    // prevout from the claimed path's own spk, so the sighash commits to it and a
+    // forged path signs against a prevout that is not on chain. Policing inputs would
+    // buy nothing and would strand coins a PSBT legitimately imports.
+    //
+    // The known cost is that only this side is bounded: an honest coordinator that
+    // allocated change or revealed an address past the ceiling would have its own task
+    // refused here. Reaching that is implausible today, and closing it properly means
+    // one shared issuance boundary in the wallet, which is the cleanup.
+    for (_, _, owner) in tx_template.iter_our_outputs() {
+        let path = owner.bip32_path;
+
+        if path.account_keychain.account != BitcoinAccount::default() {
+            return Err(SignTaskError::UnwatchedAccount {
+                account: path.account_keychain.account,
+            });
+        }
+
+        if path.index.to_u32() >= OUTPUT_INDEX_LIMIT {
+            return Err(SignTaskError::OutputIndexOutOfRange { index: path.index });
+        }
+    }
+
+    if !tx_template.has_any_inputs_to_sign() {
+        return Err(SignTaskError::NothingToSign);
+    }
+
+    if tx_template.fee().is_none() {
+        return Err(SignTaskError::InvalidBitcoinTransaction);
+    }
+
+    Ok(())
 }
 
 impl WireSignTask {
@@ -63,7 +109,8 @@ impl WireSignTask {
             keychain: Keychain::Internal,
         };
         let template = match self {
-            WireSignTask::BitcoinTransaction(template) => Some(template),
+            WireSignTask::BitcoinTransaction(template)
+            | WireSignTask::BitcoinTransactionAll { template, .. } => Some(template),
             _ => None,
         };
         template.into_iter().flat_map(move |template| {
@@ -103,44 +150,38 @@ impl WireSignTask {
                 // business. What it may not do is have them reach us as ours, so they are
                 // demoted to foreign here and every reader below is right by construction.
                 let tx_template = tx_template.as_seen_by(master_appkey);
-
-                // TEMPORARY. A blunt narrowing of the paths a coordinator may present as ours,
-                // while the wallet's account and address-issuance model is still implicit. Not a
-                // considered final model.
-                //
-                // Outputs only. An input path is self-certifying: `Input::txout` builds the
-                // prevout from the claimed path's own spk, so the sighash commits to it and a
-                // forged path signs against a prevout that is not on chain. Policing inputs would
-                // buy nothing and would strand coins a PSBT legitimately imports.
-                //
-                // The known cost is that only this side is bounded: an honest coordinator that
-                // allocated change or revealed an address past the ceiling would have its own task
-                // refused here. Reaching that is implausible today, and closing it properly means
-                // one shared issuance boundary in the wallet, which is the cleanup.
-                for (_, _, owner) in tx_template.iter_our_outputs() {
-                    let path = owner.bip32_path;
-
-                    if path.account_keychain.account != BitcoinAccount::default() {
-                        return Err(SignTaskError::UnwatchedAccount {
-                            account: path.account_keychain.account,
-                        });
-                    }
-
-                    if path.index.to_u32() >= OUTPUT_INDEX_LIMIT {
-                        return Err(SignTaskError::OutputIndexOutOfRange { index: path.index });
-                    }
-                }
-
-                if !tx_template.has_any_inputs_to_sign() {
-                    return Err(SignTaskError::NothingToSign);
-                }
-
-                if tx_template.fee().is_none() {
-                    return Err(SignTaskError::InvalidBitcoinTransaction);
-                }
+                check_bitcoin_template(&tx_template)?;
+                let sighash_types =
+                    vec![bitcoin_transaction::SighashType::Default; tx_template.inputs().len()];
 
                 SignTask::BitcoinTransaction {
                     tx_template,
+                    sighash_types,
+                    network,
+                }
+            }
+            WireSignTask::BitcoinTransactionAll {
+                template,
+                sighash_types,
+            } => {
+                let network = match purpose {
+                    KeyPurpose::Bitcoin(network) => network,
+                    _ => return Err(SignTaskError::WrongPurpose),
+                };
+                // Data from the wire, so validate rather than assume the length lines up with
+                // the inputs the template actually carries.
+                if sighash_types.len() != template.inputs().len() {
+                    return Err(SignTaskError::SighashTypesLengthMismatch {
+                        inputs: template.inputs().len(),
+                        sighash_types: sighash_types.len(),
+                    });
+                }
+                let tx_template = template.as_seen_by(master_appkey);
+                check_bitcoin_template(&tx_template)?;
+
+                SignTask::BitcoinTransaction {
+                    tx_template,
+                    sighash_types,
                     network,
                 }
             }
@@ -177,8 +218,12 @@ impl CheckedSignTask {
                 message: event.hash_bytes.clone(),
                 app_tweak: AppTweak::Nostr,
             }],
-            SignTask::BitcoinTransaction { tx_template, .. } => tx_template
-                .iter_our_input_sighashes(&[])
+            SignTask::BitcoinTransaction {
+                tx_template,
+                sighash_types,
+                ..
+            } => tx_template
+                .iter_our_input_sighashes(sighash_types)
                 .map(|(owner, sighash)| SignItem {
                     message: sighash.as_raw_hash().to_byte_array().to_vec(),
                     app_tweak: AppTweak::Bitcoin(owner.bip32_path),
@@ -219,6 +264,7 @@ impl SignItem {
 pub enum SignTaskError {
     UnwatchedAccount { account: BitcoinAccount },
     OutputIndexOutOfRange { index: NormalIndex },
+    SighashTypesLengthMismatch { inputs: usize, sighash_types: usize },
     WrongPurpose,
     InvalidBitcoinTransaction,
     NothingToSign,
@@ -234,6 +280,13 @@ impl core::fmt::Display for SignTaskError {
             SignTaskError::OutputIndexOutOfRange { index } => write!(
                 f,
                 "sign task has an output at index {index}, past the limit of {OUTPUT_INDEX_LIMIT}",
+            ),
+            SignTaskError::SighashTypesLengthMismatch {
+                inputs,
+                sighash_types,
+            } => write!(
+                f,
+                "sign task has {inputs} inputs but {sighash_types} sighash types",
             ),
             SignTaskError::InvalidBitcoinTransaction => {
                 write!(f, "Bitcoin transaction input value was less than outputs")
@@ -257,7 +310,7 @@ impl std::error::Error for SignTaskError {}
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::bitcoin_transaction::{LocalSpk, TransactionTemplate};
+    use crate::bitcoin_transaction::{LocalSpk, SighashType, TransactionTemplate};
     use crate::bitcoin_transaction::{PromptDestination, PromptRecipient};
     use crate::tweak::{BitcoinBip32Path, NormalIndex};
     use bitcoin::{Amount, Network, ScriptBuf, TxOut};
@@ -553,6 +606,124 @@ mod test {
         assert!(
             spend_to_self(in_other_account, external(NormalIndex::ZERO)).is_ok(),
             "an input is a coin we control whatever its path, so it must stay spendable"
+        );
+    }
+
+    fn one_owned_input_template() -> TransactionTemplate {
+        let signing = signing_key();
+        let mut tx_template = TransactionTemplate::new();
+        tx_template.push_imaginary_owned_input(
+            LocalSpk {
+                master_appkey: signing,
+                bip32_path: BitcoinBip32Path::external(NormalIndex::ZERO),
+            },
+            Amount::from_sat(100_000),
+        );
+        tx_template.push_owned_output(
+            Amount::from_sat(90_000),
+            LocalSpk {
+                master_appkey: signing,
+                bip32_path: BitcoinBip32Path::internal(NormalIndex::ZERO),
+            },
+        );
+        tx_template
+    }
+
+    /// `BitcoinTransaction` must keep its original variant index so old wire data still decodes;
+    /// `BitcoinTransactionAll` is appended after it.
+    #[test]
+    fn transaction_variant_indices_are_stable() {
+        let template = one_owned_input_template();
+        let default_bytes = bincode::encode_to_vec(
+            WireSignTask::BitcoinTransaction(template.clone()),
+            bincode::config::standard(),
+        )
+        .unwrap();
+        let all_bytes = bincode::encode_to_vec(
+            WireSignTask::BitcoinTransactionAll {
+                template,
+                sighash_types: vec![SighashType::All],
+            },
+            bincode::config::standard(),
+        )
+        .unwrap();
+
+        // bincode's standard config uses variable-length integer encoding, so a small variant
+        // index is a single leading byte.
+        assert_eq!(
+            default_bytes[0], 2,
+            "BitcoinTransaction keeps variant index 2"
+        );
+        assert_eq!(
+            all_bytes[0], 3,
+            "BitcoinTransactionAll is appended as index 3, never inserted"
+        );
+    }
+
+    /// The new wire variant round-trips, carrying its per-input sighash vector intact.
+    #[test]
+    fn bitcoin_transaction_all_round_trips_with_its_sighash_vector() {
+        let task = WireSignTask::BitcoinTransactionAll {
+            template: one_owned_input_template(),
+            sighash_types: vec![SighashType::All],
+        };
+
+        let bytes = bincode::encode_to_vec(task.clone(), bincode::config::standard()).unwrap();
+        let (decoded, _): (WireSignTask, _) =
+            bincode::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+
+        assert_eq!(decoded, task);
+        let WireSignTask::BitcoinTransactionAll { sighash_types, .. } = decoded else {
+            panic!("decoded back to the wrong variant");
+        };
+        assert_eq!(sighash_types, vec![SighashType::All]);
+    }
+
+    /// A vector whose length does not match the inputs is refused on the device, rather than
+    /// silently signing some inputs with the wrong type. This data arrives from the wire.
+    #[test]
+    fn mismatched_sighash_vector_length_is_rejected() {
+        let signing = signing_key();
+        let task = WireSignTask::BitcoinTransactionAll {
+            template: one_owned_input_template(),
+            sighash_types: vec![SighashType::All, SighashType::All],
+        };
+
+        let result = task.check(signing, KeyPurpose::Bitcoin(Network::Bitcoin));
+
+        assert!(matches!(
+            result,
+            Err(SignTaskError::SighashTypesLengthMismatch {
+                inputs: 1,
+                sighash_types: 2,
+            })
+        ));
+    }
+
+    /// The device signs the ALL digest for an ALL task, which differs from the DEFAULT digest.
+    #[test]
+    fn bitcoin_transaction_all_signs_with_all() {
+        let signing = signing_key();
+        let template = one_owned_input_template();
+
+        let default_task = WireSignTask::BitcoinTransaction(template.clone())
+            .check(signing, KeyPurpose::Bitcoin(Network::Bitcoin))
+            .expect("default task is signable");
+        let all_task = WireSignTask::BitcoinTransactionAll {
+            template,
+            sighash_types: vec![SighashType::All],
+        }
+        .check(signing, KeyPurpose::Bitcoin(Network::Bitcoin))
+        .expect("all task is signable");
+
+        let default_items = default_task.sign_items();
+        let all_items = all_task.sign_items();
+
+        assert_eq!(default_items.len(), 1);
+        assert_eq!(all_items.len(), 1);
+        assert_ne!(
+            default_items[0].message, all_items[0].message,
+            "ALL commits to a different digest than DEFAULT"
         );
     }
 }
