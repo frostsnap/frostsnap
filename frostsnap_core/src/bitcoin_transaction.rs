@@ -4,7 +4,7 @@ use bitcoin::{
     consensus::Encodable,
     hashes::{sha256d, Hash},
     key::TweakedPublicKey,
-    sighash::SighashCache,
+    sighash::{SighashCache, TapSighashType},
     OutPoint, Script, ScriptBuf, TapSighash, TxOut, Txid,
 };
 
@@ -160,17 +160,26 @@ impl<S> TransactionTemplate<S> {
         &self.outputs
     }
 
-    pub fn iter_sighash(&self) -> impl Iterator<Item = TapSighash> {
+    /// One digest per input, honouring each input's sighash type.
+    pub fn iter_sighash(&self, sighash_types: &[SighashType]) -> impl Iterator<Item = TapSighash> {
         let tx = self.to_rust_bitcoin_tx();
         let mut sighash_cache = SighashCache::new(tx);
-        let schnorr_sighashty = bitcoin::sighash::TapSighashType::Default;
         let prevouts = self.inputs.iter().map(Input::txout).collect::<Vec<_>>();
+        let tap_sighash_types = (0..self.inputs.len())
+            .map(|i| {
+                sighash_types
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SighashType::Default)
+                    .tap_sighash_type()
+            })
+            .collect::<Vec<_>>();
         (0..self.inputs.len()).map(move |i| {
             sighash_cache
                 .taproot_key_spend_signature_hash(
                     i,
                     &bitcoin::sighash::Prevouts::All(&prevouts),
-                    schnorr_sighashty,
+                    tap_sighash_types[i],
                 )
                 .expect("inputs are right length")
         })
@@ -313,12 +322,23 @@ impl TransactionTemplate<ScopedTo> {
         self.scope.0
     }
 
-    pub fn feerate(&self) -> Option<f64> {
+    pub fn feerate(&self, sighash_types: &[SighashType]) -> Option<f64> {
         let mut tx = self.to_rust_bitcoin_tx();
 
         for (i, input) in self.inputs.iter().enumerate() {
             if input.owner().local_owner().is_some() {
-                tx.input[i].witness.push([0u8; 64]);
+                // Non-default sighash types append a type byte, so the sig is 65 bytes.
+                let sig_len = if sighash_types
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SighashType::Default)
+                    == SighashType::Default
+                {
+                    64
+                } else {
+                    65
+                };
+                tx.input[i].witness.push(vec![0u8; sig_len]);
             } else {
                 return None;
             }
@@ -328,10 +348,13 @@ impl TransactionTemplate<ScopedTo> {
         Some(self.fee()? as f64 / vbytes)
     }
 
-    pub fn iter_our_input_sighashes(&self) -> impl Iterator<Item = (LocalSpk, TapSighash)> + '_ {
+    pub fn iter_our_input_sighashes(
+        &self,
+        sighash_types: &[SighashType],
+    ) -> impl Iterator<Item = (LocalSpk, TapSighash)> + '_ {
         self.inputs
             .iter()
-            .zip(self.iter_sighash())
+            .zip(self.iter_sighash(sighash_types))
             .filter_map(|(input, sighash)| {
                 let owner = input.owner.local_owner()?.clone();
                 Some((owner, sighash))
@@ -388,10 +411,18 @@ impl TransactionTemplate<ScopedTo> {
     pub fn to_signed_rust_bitcoin_tx(
         &self,
         signatures: &[EncodedSignature],
+        sighash_types: &[SighashType],
     ) -> Result<bitcoin::Transaction, SignatureCountMismatch> {
         let mut tx = self.to_rust_bitcoin_tx();
         for (i, signature) in self.signatures_by_input_index(signatures)? {
-            tx.input[i].witness = signature_witness(signature);
+            tx.input[i].witness = signature_witness(
+                signature,
+                sighash_types
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SighashType::Default)
+                    .tap_sighash_type(),
+            );
         }
         Ok(tx)
     }
@@ -450,13 +481,17 @@ impl TransactionTemplate<ScopedTo> {
             })
     }
 
-    pub fn user_prompt(&self, network: bitcoin::Network) -> PromptSignBitcoinTx {
+    pub fn user_prompt(
+        &self,
+        network: bitcoin::Network,
+        sighash_types: &[SighashType],
+    ) -> PromptSignBitcoinTx {
         let fee = bitcoin::Amount::from_sat(
             self.fee()
                 .expect("transaction validity should have already been checked"),
         );
         // Calculate fee rate in sats/vB
-        let fee_rate_sats_per_vbyte = self.feerate();
+        let fee_rate_sats_per_vbyte = self.feerate(sighash_types);
 
         let any_foreign = self
             .outputs
@@ -599,11 +634,14 @@ impl core::fmt::Display for SignatureCountMismatch {
 impl std::error::Error for SignatureCountMismatch {}
 
 /// A key-path taproot spend witness, which is what every input this wallet owns uses.
-pub fn signature_witness(signature: &EncodedSignature) -> bitcoin::Witness {
+pub fn signature_witness(
+    signature: &EncodedSignature,
+    sighash_type: TapSighashType,
+) -> bitcoin::Witness {
     let signature = bitcoin::taproot::Signature {
         signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&signature.0)
             .expect("a schnorr signature is 64 bytes"),
-        sighash_type: bitcoin::sighash::TapSighashType::Default,
+        sighash_type,
     };
     bitcoin::Witness::from_slice(&[signature.to_vec()])
 }
@@ -625,6 +663,24 @@ impl core::fmt::Display for SpkDoesntMatchPathError {
 
 #[cfg(feature = "std")]
 impl std::error::Error for SpkDoesntMatchPathError {}
+
+/// The sighash types we sign with. Deliberately not `TapSighashType`: the wire can only carry
+/// these two, so a coordinator can't ask us to sign e.g. `SIGHASH_NONE`.
+#[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SighashType {
+    Default,
+    All,
+}
+
+impl SighashType {
+    /// The matching [`TapSighashType`].
+    pub fn tap_sighash_type(self) -> TapSighashType {
+        match self {
+            SighashType::Default => TapSighashType::Default,
+            SighashType::All => TapSighashType::All,
+        }
+    }
+}
 
 #[derive(bincode::Decode, bincode::Encode, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Input {

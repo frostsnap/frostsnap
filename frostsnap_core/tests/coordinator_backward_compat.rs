@@ -283,7 +283,9 @@ fn test_all_coordinator_mutations() {
             device_id: DeviceId([6u8; 33]),
             nonce_segment,
         }),
-        Mutation::Signing(SigningMutation::NewSigningSession(active_sign_session)),
+        Mutation::Signing(SigningMutation::NewSigningSession(Box::new(
+            active_sign_session,
+        ))),
         Mutation::Signing(SigningMutation::SentSignReq {
             session_id: SignSessionId([12u8; 32]),
             device_id: DeviceId([6u8; 33]),
