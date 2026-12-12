@@ -25,7 +25,7 @@ pub enum WireSignTask {
     },
     BitcoinTransaction(bitcoin_transaction::TransactionTemplate),
     BitcoinTransactionAll {
-        template: bitcoin_transaction::TransactionTemplate,
+        template: Box<bitcoin_transaction::TransactionTemplate>,
         sighash_types: Vec<bitcoin_transaction::SighashType>,
     },
 }
@@ -40,7 +40,7 @@ pub enum SignTask {
     },
     BitcoinTransaction {
         tx_template: bitcoin_transaction::TransactionTemplate<bitcoin_transaction::ScopedTo>,
-        sighash_types: Vec<bitcoin_transaction::SighashType>,
+        sighash_types: Box<[bitcoin_transaction::SighashType]>,
         network: bitcoin::Network,
     },
 }
@@ -109,8 +109,8 @@ impl WireSignTask {
             keychain: Keychain::Internal,
         };
         let template = match self {
-            WireSignTask::BitcoinTransaction(template)
-            | WireSignTask::BitcoinTransactionAll { template, .. } => Some(template),
+            WireSignTask::BitcoinTransaction(template) => Some(template),
+            WireSignTask::BitcoinTransactionAll { template, .. } => Some(template.as_ref()),
             _ => None,
         };
         template.into_iter().flat_map(move |template| {
@@ -152,7 +152,8 @@ impl WireSignTask {
                 let tx_template = tx_template.as_seen_by(master_appkey);
                 check_bitcoin_template(&tx_template)?;
                 let sighash_types =
-                    vec![bitcoin_transaction::SighashType::Default; tx_template.inputs().len()];
+                    vec![bitcoin_transaction::SighashType::Default; tx_template.inputs().len()]
+                        .into_boxed_slice();
 
                 SignTask::BitcoinTransaction {
                     tx_template,
@@ -181,7 +182,7 @@ impl WireSignTask {
 
                 SignTask::BitcoinTransaction {
                     tx_template,
-                    sighash_types,
+                    sighash_types: sighash_types.into_boxed_slice(),
                     network,
                 }
             }
@@ -641,7 +642,7 @@ mod test {
         .unwrap();
         let all_bytes = bincode::encode_to_vec(
             WireSignTask::BitcoinTransactionAll {
-                template,
+                template: Box::new(template),
                 sighash_types: vec![SighashType::All],
             },
             bincode::config::standard(),
@@ -660,11 +661,22 @@ mod test {
         );
     }
 
+    /// Boxing the template must not change its wire bytes: `Box<T>` is bincode-transparent.
+    #[test]
+    fn boxing_the_template_is_wire_transparent() {
+        let template = one_owned_input_template();
+        let bare = bincode::encode_to_vec(template.clone(), bincode::config::standard()).unwrap();
+        let boxed =
+            bincode::encode_to_vec(Box::new(template), bincode::config::standard()).unwrap();
+
+        assert_eq!(bare, boxed);
+    }
+
     /// The new wire variant round-trips, carrying its per-input sighash vector intact.
     #[test]
     fn bitcoin_transaction_all_round_trips_with_its_sighash_vector() {
         let task = WireSignTask::BitcoinTransactionAll {
-            template: one_owned_input_template(),
+            template: Box::new(one_owned_input_template()),
             sighash_types: vec![SighashType::All],
         };
 
@@ -685,7 +697,7 @@ mod test {
     fn mismatched_sighash_vector_length_is_rejected() {
         let signing = signing_key();
         let task = WireSignTask::BitcoinTransactionAll {
-            template: one_owned_input_template(),
+            template: Box::new(one_owned_input_template()),
             sighash_types: vec![SighashType::All, SighashType::All],
         };
 
@@ -710,7 +722,7 @@ mod test {
             .check(signing, KeyPurpose::Bitcoin(Network::Bitcoin))
             .expect("default task is signable");
         let all_task = WireSignTask::BitcoinTransactionAll {
-            template,
+            template: Box::new(template),
             sighash_types: vec![SighashType::All],
         }
         .check(signing, KeyPurpose::Bitcoin(Network::Bitcoin))

@@ -116,7 +116,7 @@ fn task_template_and_sighashes(
         WireSignTask::BitcoinTransactionAll {
             template,
             sighash_types,
-        } => Some((template, sighash_types)),
+        } => Some((template.as_ref(), sighash_types)),
         _ => None,
     }
 }
@@ -447,7 +447,7 @@ impl Coordinator {
             .any(|sighash_type| *sighash_type != SighashType::Default)
         {
             WireSignTask::BitcoinTransactionAll {
-                template: unsigned_tx.template_tx.clone(),
+                template: Box::new(unsigned_tx.template_tx.clone()),
                 sighash_types: unsigned_tx.sighash_types.clone(),
             }
         } else {
@@ -549,7 +549,11 @@ impl Coordinator {
             WireSignTask::BitcoinTransactionAll {
                 template,
                 sighash_types,
-            } => UnsignedTx::new(template.clone(), master_appkey, sighash_types.clone())?,
+            } => UnsignedTx::new(
+                template.as_ref().clone(),
+                master_appkey,
+                sighash_types.clone(),
+            )?,
             _ => return None,
         };
         // A session with no signatures has not finished anything. Returning it would
@@ -601,7 +605,7 @@ impl Coordinator {
             WireSignTask::BitcoinTransactionAll {
                 template,
                 sighash_types,
-            } => UnsignedTx::new(template, master_appkey, sighash_types),
+            } => UnsignedTx::new(*template, master_appkey, sighash_types),
             _ => None,
         }
     }
