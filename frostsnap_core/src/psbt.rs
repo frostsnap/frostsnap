@@ -390,7 +390,7 @@ impl core::fmt::Display for PsbtValidationError {
                 sighash_type,
             } => write!(
                 f,
-                "PSBT input {input} asks for {sighash_type}, but this wallet only signs SIGHASH_DEFAULT"
+                "PSBT input {input} asks for {sighash_type}, but this wallet only signs SIGHASH_DEFAULT and SIGHASH_ALL"
             ),
             PsbtValidationError::Other(msg) => write!(f, "{msg}"),
         }
