@@ -34,6 +34,8 @@ class HostPortHandler {
   static Stream<UsbSystemEvent>? _systemEventsStream;
   // Plugged in devices the user hasn't allowed us to use
   final Map<String, PortDesc> _unapprovedDevices = {};
+  // Just plugged in devices whose permission we haven't checked yet
+  final Map<String, ({PortDesc device, Timer timer})> _pendingAttaches = {};
   late final AppLifecycleListener _lifecycleListener;
   final ValueNotifier<UsbPermissionStatus> permissionStatus = ValueNotifier(
     UsbPermissionStatus.none,
@@ -86,6 +88,7 @@ class HostPortHandler {
       "HostPortHandler: System USB Event: ${systemEvent.type} for $id",
     );
     if (systemEvent.type == UsbSystemEventType.detached) {
+      _pendingAttaches.remove(id)?.timer.cancel();
       _approvedSystemDevices.remove(id);
       _unapprovedDevices.remove(id);
       _updateFfiAvailablePorts();
@@ -94,11 +97,26 @@ class HostPortHandler {
         _isFrostsnap(systemEvent.device)) {
       // Android is about to ask the user unless they chose "always open".
       // Give an already approved device a moment to come through first.
-      Future.delayed(const Duration(milliseconds: 500), () async {
-        if (_approvedSystemDevices.containsKey(id)) return;
-        await _checkPermission(systemEvent.device, UsbPermissionStatus.asking);
-      });
+      _pendingAttaches.remove(id)?.timer.cancel();
+      late final Timer timer;
+      timer = Timer(
+        const Duration(milliseconds: 500),
+        () => _checkAttached(systemEvent.device, timer),
+      );
+      _pendingAttaches[id] = (device: systemEvent.device, timer: timer);
     }
+  }
+
+  Future<void> _checkAttached(PortDesc device, Timer timer) async {
+    if (_approvedSystemDevices.containsKey(device.id)) {
+      _pendingAttaches.remove(device.id);
+      return;
+    }
+    final granted = await hasPermission(device.id);
+    // A resume or detach while we waited has already dealt with it
+    if (_pendingAttaches[device.id]?.timer != timer) return;
+    _pendingAttaches.remove(device.id);
+    _recordPermission(device, granted, UsbPermissionStatus.asking);
   }
 
   static bool _isFrostsnap(PortDesc device) =>
@@ -108,7 +126,14 @@ class HostPortHandler {
     PortDesc device,
     UsbPermissionStatus ifMissing,
   ) async {
-    final granted = await hasPermission(device.id);
+    _recordPermission(device, await hasPermission(device.id), ifMissing);
+  }
+
+  void _recordPermission(
+    PortDesc device,
+    bool? granted,
+    UsbPermissionStatus ifMissing,
+  ) {
     if (granted == null) return;
     if (granted) {
       _approve(device);
@@ -119,6 +144,12 @@ class HostPortHandler {
   }
 
   void _onResume() {
+    // The user can dismiss Android's dialog before the attach delay is over
+    for (final pending in _pendingAttaches.values) {
+      pending.timer.cancel();
+      _unapprovedDevices[pending.device.id] = pending.device;
+    }
+    _pendingAttaches.clear();
     if (_unapprovedDevices.isEmpty) return;
     // Android records the user's answer as its dialog closes, which can be
     // just after we resume.
@@ -156,6 +187,7 @@ class HostPortHandler {
   }
 
   void _approve(PortDesc device) {
+    _pendingAttaches.remove(device.id)?.timer.cancel();
     _unapprovedDevices.remove(device.id);
     _approvedSystemDevices[device.id] = device;
     _updateFfiAvailablePorts();
@@ -191,6 +223,10 @@ class HostPortHandler {
     _systemUsbEventsSubscription?.cancel();
     _usbPermissionsChannel.setMethodCallHandler(null);
     _lifecycleListener.dispose();
+    for (final pending in _pendingAttaches.values) {
+      pending.timer.cancel();
+    }
+    _pendingAttaches.clear();
     _approvedSystemDevices.clear();
     _unapprovedDevices.clear();
     _updateFfiAvailablePorts();
