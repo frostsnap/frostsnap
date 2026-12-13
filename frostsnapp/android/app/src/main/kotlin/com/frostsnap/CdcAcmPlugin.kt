@@ -10,8 +10,10 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcelable
 import android.util.Log
 import androidx.annotation.NonNull
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
@@ -94,25 +96,29 @@ class CdcAcmPlugin : FlutterPlugin, MethodCallHandler {
             applicationContext.registerReceiver(usbAttachDetachReceiver, filter)
         }
 
-        usbPermissionReceiver = object : BroadcastReceiver() {
+        val permissionReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
                 } else {
-                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE) as UsbDevice?
-                }
-                val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                Log.i(TAG, "USB permission result for ${device?.let(::deviceId)}: $granted")
-                val result = device?.let { pendingPermissionResults.remove(deviceId(it)) } ?: return
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra<Parcelable>(UsbManager.EXTRA_DEVICE) as? UsbDevice
+                } ?: return
+                val result = pendingPermissionResults.remove(deviceId(device)) ?: return
+                // Ask UsbManager rather than trusting EXTRA_PERMISSION_GRANTED
+                val granted = usbManager.hasPermission(device)
+                Log.i(TAG, "USB permission result for ${deviceId(device)}: $granted")
                 mainThreadHandler.post { result.success(granted) }
             }
         }
-        val permissionFilter = IntentFilter(ACTION_USB_PERMISSION)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            applicationContext.registerReceiver(usbPermissionReceiver, permissionFilter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            applicationContext.registerReceiver(usbPermissionReceiver, permissionFilter)
-        }
+        usbPermissionReceiver = permissionReceiver
+        // Not exported on every API level, so other apps can't answer our requests
+        ContextCompat.registerReceiver(
+            applicationContext,
+            permissionReceiver,
+            IntentFilter(ACTION_USB_PERMISSION),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
         Log.i(TAG, "CdcAcmPlugin attached. Main channel: $MAIN_CHANNEL_NAME")
     }
 

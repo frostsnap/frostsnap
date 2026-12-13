@@ -145,3 +145,8 @@ android {
 flutter {
     source = "../.."
 }
+
+dependencies {
+    // ContextCompat.RECEIVER_NOT_EXPORTED for the USB permission receiver
+    implementation "androidx.core:core:1.13.1"
+}
