@@ -1,6 +1,7 @@
 /// Tests to ensure backward compatibility of coordinator mutations
 mod common;
 
+use frostsnap_core::bitcoin_transaction::{LocalSpk, TransactionTemplate};
 use frostsnap_core::coordinator::{
     keys::KeyMutation,
     restoration::{PendingConsolidation, RestorationMutation},
@@ -13,6 +14,7 @@ use frostsnap_core::message::{EncodedSignature, GroupSignReq};
 use frostsnap_core::nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment};
 use frostsnap_core::tweak::AppTweak;
 use frostsnap_core::tweak::Xpub;
+use frostsnap_core::tweak::{BitcoinBip32Path, NormalIndex};
 use frostsnap_core::{
     AccessStructureId, AccessStructureKind, AccessStructureRef, KeyId, Kind, MasterAppkey,
     SignItem, WireSignTask,
@@ -443,4 +445,61 @@ fn test_all_coordinator_mutations() {
             }
         }
     }
+}
+
+/// A `NewSigningSession` carrying a bitcoin transaction pins the `TransactionTemplate`/`Input`
+/// layout — the thing that broke existing databases when `Input` gained a field. The
+/// `WireSignTask::Test` fixture inside `test_all_coordinator_mutations` never encodes an `Input`,
+/// so it could not have caught that regression. The expected bytes below were captured from the
+/// base implementation (upstream/master, pre-SIGHASH_ALL); decoding them on this branch must
+/// still produce the same session.
+#[test]
+fn new_signing_session_with_bitcoin_transaction_is_legacy_compatible() {
+    let master_appkey = MasterAppkey::derive_from_rootkey(g!(2 * G).normalize());
+    let mut tx_template = TransactionTemplate::new();
+    tx_template.push_imaginary_owned_input(
+        LocalSpk {
+            master_appkey,
+            bip32_path: BitcoinBip32Path::external(NormalIndex::ZERO),
+        },
+        bitcoin::Amount::from_sat(100_000),
+    );
+    tx_template.push_owned_output(
+        bitcoin::Amount::from_sat(90_000),
+        LocalSpk {
+            master_appkey,
+            bip32_path: BitcoinBip32Path::internal(NormalIndex::ZERO),
+        },
+    );
+
+    let mutation = Mutation::Signing(SigningMutation::NewSigningSession(Box::new(
+        ActiveSignSession {
+            progress: vec![],
+            init: StartSign {
+                nonces: BTreeMap::new(),
+                group_request: GroupSignReq {
+                    parties: BTreeSet::new(),
+                    agg_nonces: vec![],
+                    sign_task: WireSignTask::BitcoinTransaction(tx_template),
+                    access_structure_id: AccessStructureId([9u8; 32]),
+                },
+            },
+            key_id: KeyId([8u8; 32]),
+            sent_req_to_device: HashSet::new(),
+        },
+    )));
+
+    // `assert_bincode_hex_eq!` only checks the decode direction (pinned bytes -> value). Pin the
+    // encode direction (value -> pinned bytes) too, so a change on either side fails here.
+    let legacy_hex = "0101000000000204000120f4e95b21390eefbf572bfdc6ba10e2b0852690525e08253e72a28d6d7e326c2700fca0860100010262e5d80f30c313d69a0186b54c4a1ace22cce7376dea84b689f130b786eb29d1000f25db8615dd0663b2ad400f1c6607163ace291ca8ef284b8d319b54bff90500000000fcfdffffff01fc905f0100010262e5d80f30c313d69a0186b54c4a1ace22cce7376dea84b689f130b786eb29d1000f25db8615dd0663b2ad400f1c6607163ace291ca8ef284b8d319b54bff905000001000909090909090909090909090909090909090909090909090909090909090909080808080808080808080808080808080808080808080808080808080808080800";
+    assert_eq!(
+        frostsnap_core::bincode::encode_to_vec(
+            mutation.clone(),
+            frostsnap_core::bincode::config::standard()
+        )
+        .unwrap(),
+        frostsnap_core::hex::decode(legacy_hex).unwrap(),
+        "encoding this session must reproduce the legacy bytes"
+    );
+    assert_bincode_hex_eq!(mutation, legacy_hex);
 }
