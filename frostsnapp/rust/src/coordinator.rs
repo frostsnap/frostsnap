@@ -836,10 +836,13 @@ impl FfiCoordinator {
 
             let mut backup_state = self.backup_state.lock().unwrap();
             let mut db = self.db.lock().unwrap();
-            backup_state.mutate2(&mut *db, |state, mutations| {
+            // The wallet is saved by now, so an error here must not report the keygen as failed.
+            if let Err(e) = backup_state.mutate2(&mut *db, |state, mutations| {
                 state.start_run(access_structure_ref, share_indices, mutations);
                 Ok(())
-            })?;
+            }) {
+                event!(Level::ERROR, error = %e, "backup setup failed after keygen");
+            }
         }
 
         // Emit backup stream
