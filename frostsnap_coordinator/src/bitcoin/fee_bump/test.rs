@@ -591,25 +591,28 @@ fn an_absurd_feerate_is_refused_rather_than_overflowing() {
 fn a_change_only_transaction_keeps_its_output_when_bumped() {
     let mut f = Fixture::new();
     let coin = f.fund(2_000);
-    // A consolidation: 111 sat for 111 vB.
+    // A consolidation, or a send max to one of our change addresses: 111 sat for 111 vB. Nothing
+    // says the output isn't the payment, so a bump keeps it to the sat.
     let only_change = Fixture::spend(&[coin], vec![Fixture::txout(1_889, f.change_spk(0))]);
+    let kept = only_change.output.clone();
     let txid = f.broadcast(only_change);
 
-    // At 16 sat/vB the fee is 1,776 sat and 224 sat would be left, under dust. A transaction
-    // needs an output, so the change can't go to the fee, and the bump is 106 sat short.
+    // At 16 sat/vB the fee is 1,776 sat, and only 111 sat is left over the payment.
     let err = f.increase_fee(txid, 16.0).unwrap_err();
     assert_eq!(
         refusal(&err),
-        FeeBumpError::InsufficientFunds { missing: 106 }
+        FeeBumpError::InsufficientFunds { missing: 1_665 }
     );
 
-    // A confirmed coin to add pays for it: 169 vB at 16 sat/vB.
+    // A confirmed coin to add pays for it, with new change after the payment: 212 vB at 16 sat/vB.
     f.fund(10_000);
     let plan = f.increase_fee(txid, 16.0).unwrap();
     assert_eq!(plan.added_input_count(), 1);
-    assert_eq!(plan.vsize(), 169);
-    assert_eq!(plan.fee(), 2_704);
-    assert_eq!(plan.change_value(), Some(12_000 - 2_704));
+    assert_eq!(plan.vsize(), 212);
+    assert_eq!(plan.fee(), 3_392);
+    assert_eq!(plan.change_value(), Some(12_000 - 1_889 - 3_392));
+    let replacement = signed(&f.commit(&plan).unwrap());
+    assert_eq!(replacement.output[..1], kept[..]);
 }
 
 #[test]
@@ -660,6 +663,28 @@ fn with_two_change_outputs_neither_pays_the_fee() {
     let replacement = signed(&f.commit(&plan).unwrap());
     assert_eq!(replacement.output[..2], kept[..], "both kept as they were");
     assert_eq!(replacement.output.len(), 3, "and new change after them");
+}
+
+#[test]
+fn a_send_to_our_own_receive_address_takes_the_fee_from_change() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    // A send never puts change on the receive keychain, so the receive output is the payment.
+    let original = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(49_858, f.change_spk(0)),
+            Fixture::txout(50_000, f.receive_spk(5)),
+        ],
+    );
+    let payment = original.output[1].clone();
+    let txid = f.broadcast(original);
+
+    let plan = f.increase_fee(txid, 2.0).unwrap();
+    assert_eq!(plan.added_input_count(), 0);
+    assert_eq!(plan.change_value(), Some(50_000 - plan.fee()));
+    let replacement = signed(&f.commit(&plan).unwrap());
+    assert!(replacement.output.contains(&payment));
 }
 
 #[test]

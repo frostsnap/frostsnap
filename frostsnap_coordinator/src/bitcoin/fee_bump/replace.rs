@@ -313,9 +313,10 @@ impl CoordSuperWallet {
     }
 
     /// The original's outputs as a replacement keeps them: every payment as it was, and the
-    /// change to take the fee from. Change is the one output on this key's change keychain.
-    /// With two or more, one could be a payment the user sent to a change address, and nothing
-    /// says which, so none is taken for change and every one is kept as it was.
+    /// change to take the fee from. Change is the one output on this key's change keychain, beside
+    /// another output. With two or more, or with it alone, it could be a payment the user sent to a
+    /// change address, such as a send max, and nothing says which, so none is taken for change and
+    /// every one is kept as it was.
     fn payments(&self, master_appkey: MasterAppkey, original: &Replaceable) -> Payments {
         let internal = original
             .tx
@@ -328,7 +329,7 @@ impl CoordSuperWallet {
             })
             .collect::<Vec<_>>();
         let change = match internal[..] {
-            [only] => Some(only),
+            [only] if original.tx.output.len() > 1 => Some(only),
             _ => None,
         };
         // A new change output goes last. A send puts change first, but last moves none of the
