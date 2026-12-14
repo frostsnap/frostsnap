@@ -443,4 +443,21 @@ void main() {
 
     expect(find.text(verifyPrompt), findsNothing);
   });
+
+  testWidgets('a request changed and changed back during the copy stays on '
+      'Share', (tester) async {
+    final clipboard = recordClipboard(tester);
+    await pumpReceivePage(tester, SuperWallet.testAddressInfo());
+    final write = clipboard.holdNextWrite = Completer<void>();
+    await tester.tap(find.text('Copy'));
+    await tester.pump();
+
+    final card = tester.widget<ReceiveShareBody>(find.byType(ReceiveShareBody));
+    card.onRequestChanged!(const RequestedAmount(25000, AmountUnit.satoshi));
+    card.onRequestChanged!(const NoAmount());
+    write.complete();
+    await letPageMoveOn(tester);
+
+    expect(find.text(verifyPrompt), findsNothing);
+  });
 }

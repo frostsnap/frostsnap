@@ -426,6 +426,14 @@ class _ReceiverPageState extends State<ReceivePage> {
     _verifyTimer?.cancel();
   }
 
+  /// A copy of the old request must not move the page on, even if the amount
+  /// later comes back to what was copied.
+  void onRequestChanged(AmountRequest request) {
+    final before = shareText;
+    setState(() => _request = request);
+    if (shareText != before) _cancelMoveToVerify();
+  }
+
   /// Copies [text] and moves on to Verify after a short pause. Completes with
   /// whether the copy worked as soon as the copy ends, so the Share card can
   /// say "Copied" during the pause. The page stays on Share if the copy fails,
@@ -588,7 +596,7 @@ class _ReceiverPageState extends State<ReceivePage> {
             // Change addresses are never handed out, so never with a request.
             allowAmount: !isChange,
             onCopy: copyThenVerify,
-            onRequestChanged: (request) => setState(() => _request = request),
+            onRequestChanged: onRequestChanged,
             onShowQr: (data, amount) =>
                 showAddressQr(context, address, data, amount),
           );
