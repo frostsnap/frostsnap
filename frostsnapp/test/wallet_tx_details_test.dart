@@ -9,6 +9,7 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/fee_bump.dart';
 import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
@@ -21,6 +22,12 @@ import 'package:frostsnap/wallet_tx_details.dart';
 
 final _keyId = KeyId(field0: U8Array32(Uint8List(32)));
 final _session = SignSessionId(field0: U8Array32(Uint8List(32)));
+final _device = DeviceId(field0: U8Array33(Uint8List(33)..fillRange(0, 33, 2)));
+final _accessStructureRef = AccessStructureRef(
+  keyId: _keyId,
+  accessStructureId: AccessStructureId(field0: U8Array32(Uint8List(32))),
+);
+const _signDialogTitle = 'Sign transaction with connected device';
 
 class _FakeApi implements RustLibApi {
   @override
@@ -88,7 +95,37 @@ class _FakeFinishedSigning implements FinishedSigning {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+class _FakeDevice implements ConnectedDevice {
+  @override
+  DeviceId get id => _device;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeCoordinator implements Coordinator {
+  /// What the next signing start returns.
+  Future<SigningSessionHandle>? nextSigning;
+
+  @override
+  Future<SigningSessionHandle> startSigningTx({
+    required AccessStructureRef accessStructureRef,
+    required UnsignedTx unsignedTx,
+    required SuperWallet superWallet,
+    required List<DeviceId> devices,
+  }) => nextSigning!;
+
+  @override
+  DeviceListState deviceListState() =>
+      DeviceListState(devices: [_FakeDevice()], unlisted: const [], stateId: 0);
+
+  @override
+  Stream<DeviceListUpdate> subDeviceEvents() => const Stream.empty();
+
+  @override
+  AccessStructure? getAccessStructure({required AccessStructureRef asRef}) =>
+      null;
+
   @override
   FinishedSigning? finishedSigningForSession({
     required SignSessionId sessionId,
@@ -199,4 +236,70 @@ void main() {
       expect(find.text('Broadcast').hitTestable(), findsNothing);
     },
   );
+  // The sign dialog's device art animates forever, so pumpAndSettle never
+  // returns.
+  Future<void> settle(WidgetTester tester) async {
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+  }
+
+  testWidgets('a signing that can not start takes its sign dialog down', (
+    tester,
+  ) async {
+    final start = Completer<SigningSessionHandle>();
+    (coord as _FakeCoordinator).nextSigning = start.future;
+    final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
+    late BuildContext home;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) {
+            home = context;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+    Navigator.of(home).push(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          body: SettingsContext(
+            settings: _FakeSettings(),
+            child: WalletContext(
+              wallet: Wallet(
+                superWallet: _FakeSuperWallet(),
+                masterAppkey: masterAppkey,
+              ),
+              txStream: const Stream.empty(),
+              backupStream: const Stream.empty(),
+              signingSessionSignals: const Stream.empty(),
+              child: TxDetailsPage(
+                txStates: const Stream.empty(),
+                txDetails: TxDetailsModel(
+                  tx: _FakeTx(confirmations: 0),
+                  now: DateTime.now(),
+                ),
+                psbtMan: _FakePsbtManager(),
+                signingParams: StartSigning(
+                  accessStructureRef: _accessStructureRef,
+                  devices: [_device],
+                  unsignedTx: _FakeUnsignedTx(),
+                  superWallet: _FakeSuperWallet(),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await settle(tester);
+    expect(find.text(_signDialogTitle), findsOneWidget);
+
+    start.completeError(Exception('a coin is frozen'));
+    await settle(tester);
+
+    expect(find.byType(TxDetailsPage), findsNothing);
+    expect(find.text(_signDialogTitle), findsNothing);
+  });
 }

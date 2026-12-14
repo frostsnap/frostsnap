@@ -566,6 +566,10 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
               context,
               'Signing failed: ${displayExceptionMessage(error)}',
             );
+            // As in `_onCancelSigning`: the sign dialog sits above this page,
+            // and closing the page alone leaves it up with nothing to sign.
+            await actionDialogController?.clearAllActionsNeeded();
+            if (!mounted) return;
             closeOwnRoute(context);
             return;
           }
