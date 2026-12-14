@@ -38,6 +38,9 @@ class RecoveryProtocol {
     }
   }
 
+  /// Takes the device off the name it was shown, back to its home screen.
+  void cancelNamePreview(DeviceId device) => coord.sendCancel(id: device);
+
   Stream<EnterPhysicalBackupState> enterPhysicalBackup(
     DeviceId device,
     String deviceName,
@@ -250,6 +253,12 @@ class RecoveryFlowController extends ChangeNotifier {
 
   bool _pop() {
     if (_backStack.isEmpty) return false;
+    // The name field, which cancels the preview when the flow closes, is gone
+    // once the flow goes back. A submitted name is not cancelled: the device
+    // saves the backup under it.
+    if (!_disposed && _outcome == null && _stage is EnterDeviceNameStage) {
+      _protocol.cancelNamePreview(targetDevice.id);
+    }
     _go(_backStack.removeLast(), forward: false);
     return true;
   }

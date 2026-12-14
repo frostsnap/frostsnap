@@ -174,6 +174,10 @@ class FakeProtocol extends RecoveryProtocol {
       sent.add('preview #${device.field0[0]} as $name');
 
   @override
+  void cancelNamePreview(DeviceId device) =>
+      sent.add('cancel preview #${device.field0[0]}');
+
+  @override
   Stream<EnterPhysicalBackupState> enterPhysicalBackup(
     DeviceId device,
     String deviceName,
@@ -612,6 +616,44 @@ void main() {
         'preview #1 as fros',
         'enter backup #1 as frosty',
       ]);
+      ctrl.dispose();
+    });
+
+    test('going back from the name step takes the device off the name', () {
+      final h = Harness(
+        context: namedNewRestoration,
+        initialStage: const RecoveryFlowStage.enterThreshold(
+          walletName: 'Rec',
+          network: BitcoinNetwork.regtest,
+        ),
+      );
+      final ctrl = h.controller;
+      ctrl.submitThreshold(2);
+      expect(ctrl.stage, isA<EnterDeviceNameStage>());
+
+      ctrl.previewDeviceName('frosty');
+      ctrl.back();
+      expect(ctrl.stage, isA<EnterThresholdStage>());
+      expect(h.protocol.sent, ['preview #1 as frosty', 'cancel preview #1']);
+      ctrl.dispose();
+    });
+
+    // A back tap can still reach a closing flow, and a later flow may
+    // already have the device entering a backup.
+    test('going back after the flow ended sends no cancel', () {
+      final h = Harness(
+        context: namedNewRestoration,
+        initialStage: const RecoveryFlowStage.enterThreshold(
+          walletName: 'Rec',
+          network: BitcoinNetwork.regtest,
+        ),
+      );
+      final ctrl = h.controller;
+      ctrl.submitThreshold(2);
+
+      ctrl.dismiss();
+      ctrl.back();
+      expect(h.protocol.sent, isEmpty);
       ctrl.dispose();
     });
 
