@@ -235,6 +235,27 @@ void main() {
     await tester.pump(const Duration(seconds: 5));
   });
 
+  testWidgets('a switch on Verify ends the old address\'s verify', (
+    tester,
+  ) async {
+    recordClipboard(tester);
+    await pumpReceivePage(
+      tester,
+      SuperWallet.testAddressInfo(),
+      others: [address25()],
+    );
+    await copyFromShareCard(tester);
+    expect(find.text(verifyPrompt), findsOneWidget);
+    final cancelsBefore = protocolCancels;
+
+    receivePageState(tester).updateToIndex(25, next: ReceivePageFocus.share);
+    await tester.pump();
+
+    expect(protocolCancels, cancelsBefore + 1);
+    expect(find.text(verifyPrompt), findsNothing);
+    expect(find.text('Address #25').hitTestable(), findsOneWidget);
+  });
+
   testWidgets('a switch during the pause before Verify stays on Share', (
     tester,
   ) async {

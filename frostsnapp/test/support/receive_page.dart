@@ -24,6 +24,9 @@ class _Stub {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// How many times the page cancelled a device protocol.
+int protocolCancels = 0;
+
 /// No device is plugged in, so Verify waits on its card and never opens the
 /// fullscreen dialog.
 class _FakeCoordinator extends _Stub implements Coordinator {
@@ -44,7 +47,7 @@ class _FakeCoordinator extends _Stub implements Coordinator {
   }) => const Stream.empty();
 
   @override
-  Future<void> cancelProtocol() async {}
+  Future<void> cancelProtocol() async => protocolCancels++;
 }
 
 class _FakeFrostKey extends _Stub implements FrostKey {

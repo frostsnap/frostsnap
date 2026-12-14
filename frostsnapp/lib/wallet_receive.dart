@@ -364,14 +364,13 @@ class _ReceiverPageState extends State<ReceivePage> {
     super.dispose();
   }
 
+  /// [next] goes through [focus], so leaving Verify ends the old address's
+  /// verify on the device.
   void updateToIndex(int index, {ReceivePageFocus? next}) {
     final addr = wallet.getAddressInfo(index);
-    if (mounted) {
-      setState(() {
-        _address = addr;
-        if (next != null) _focus = next;
-      });
-    }
+    if (!mounted) return;
+    setState(() => _address = addr);
+    if (next != null) focus = next;
   }
 
   /// What Copy on the Share card copies now: the address, or the request
