@@ -14,6 +14,10 @@ runs:
   steps:
     - uses: taiki-e/install-action@just
     - uses: dtolnay/rust-toolchain@stable
+    - name: "Install unzip (Windows)" # flutter-action's setup.sh needs it
+      if: runner.os == 'Windows'
+      shell: bash
+      run: command -v unzip || choco install unzip -y --no-progress
     - uses: subosito/flutter-action@v2
       with:
         flutter-version-file: frostsnapp/.fvmrc
