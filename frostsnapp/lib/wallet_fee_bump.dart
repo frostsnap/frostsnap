@@ -7,6 +7,7 @@ import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api/fee_bump.dart';
+import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/signing.dart';
 import 'package:frostsnap/src/rust/api/transaction.dart';
@@ -67,17 +68,21 @@ enum FeeBump {
     FeeBump.cpfp => options.cpfp,
   };
 
+  /// Increase fee looks `txid` up among the PSBTs in `psbtManager`, since another program's
+  /// PSBT can pay this wallet's change address on purpose.
   FeeBumpPlan plan(
     WalletContext walletCtx, {
     required String txid,
     required double feerate,
     required int? maxInputs,
+    required PsbtManager psbtManager,
   }) => switch (this) {
     FeeBump.increaseFee => walletCtx.superWallet.planIncreaseFee(
       masterAppkey: walletCtx.masterAppkey,
       txid: txid,
       feerate: feerate,
       maxInputs: maxInputs,
+      psbtManager: psbtManager,
     ),
     FeeBump.cancel => walletCtx.superWallet.planCancel(
       masterAppkey: walletCtx.masterAppkey,
@@ -246,6 +251,7 @@ class _FeeBumpPageState extends State<FeeBumpPage> {
         txid: widget.txid,
         feerate: feerate,
         maxInputs: selection.maxSignableInputs(),
+        psbtManager: FrostsnapContext.of(context)!.psbtManager,
       );
       selection.requireNonces(nonces: plan.inputCount());
       setState(() {

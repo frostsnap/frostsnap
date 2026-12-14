@@ -425,8 +425,6 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     _refreshBumpOptions();
   }
 
-  bool isFirstRun = true;
-
   Future<void> onSigningSessionData(SigningState data) async {
     if (!mounted) return;
 
@@ -435,8 +433,6 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
     // without asserting.
     final signingParams = widget.signingParams;
     if (signingParams is! TxNeedsSignatures) return;
-
-    if (signingParams is! StartSigning) this.isFirstRun = false;
 
     // A global cancel aborted it.
     if (data.aborted != null) {
@@ -466,18 +462,7 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
           context,
           'PSBT signed: ${psbt.serialize().length} bytes',
         );
-      }
-
-      if ((widget.signingParams is StartSigning && isFirstRun) ||
-          signatures != null) {
-        isFirstRun = false;
         widget.psbtMan.insert(ssid: data.sessionId, psbt: psbt);
-        if (signatures == null) {
-          showMessageSnackbar(
-            context,
-            'PSBT saved: ${psbt.serialize().length} bytes',
-          );
-        }
       }
     }
 
@@ -573,9 +558,21 @@ class _TxDetailsPageState extends State<TxDetailsPage> {
             closeOwnRoute(context);
             return;
           }
+          // Saved even if the page is gone: the session outlives it, and Increase fee tells an
+          // import from a send by its saved PSBT.
+          final psbt = signingParams is StartSigning ? this.psbt : null;
+          if (psbt != null) {
+            widget.psbtMan.insert(ssid: handle.sessionId(), psbt: psbt);
+          }
           if (!mounted) {
             _releaseSigning(handle);
             return;
+          }
+          if (psbt != null) {
+            showMessageSnackbar(
+              context,
+              'PSBT saved: ${psbt.serialize().length} bytes',
+            );
           }
           signingHandle = handle;
           signingDriver = SigningDriver(

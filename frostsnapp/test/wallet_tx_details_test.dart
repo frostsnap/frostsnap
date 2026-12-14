@@ -147,6 +147,36 @@ class _FakePsbtManager implements PsbtManager {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// Keeps every PSBT saved, by the session it was saved for.
+class _SavingPsbtManager extends _FakePsbtManager {
+  final saved = <(SignSessionId, Psbt)>[];
+
+  @override
+  void insert({required SignSessionId ssid, required Psbt psbt}) =>
+      saved.add((ssid, psbt));
+}
+
+class _FakePsbt implements Psbt {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeSigningSessionHandle implements SigningSessionHandle {
+  bool released = false;
+
+  @override
+  SignSessionId sessionId() => _session;
+
+  @override
+  void cancel() => released = true;
+
+  @override
+  void dispose() {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
 class _FakeSettings implements Settings {
   @override
   Stream<DeveloperSettings> subDeveloperSettings() => const Stream.empty();
@@ -244,10 +274,14 @@ void main() {
     }
   }
 
-  testWidgets('a signing that can not start takes its sign dialog down', (
-    tester,
-  ) async {
-    final start = Completer<SigningSessionHandle>();
+  /// Opens the details of a transaction whose signing starts when `start` completes, on top of
+  /// an empty home screen, returning the home screen's navigator and the details' route.
+  Future<(NavigatorState, Route<void>)> openSigning(
+    WidgetTester tester, {
+    required Completer<SigningSessionHandle> start,
+    PsbtManager? psbtMan,
+    Psbt? psbt,
+  }) async {
     (coord as _FakeCoordinator).nextSigning = start.future;
     final masterAppkey = MasterAppkey(field0: U8Array65(Uint8List(65)));
     late BuildContext home;
@@ -261,39 +295,48 @@ void main() {
         ),
       ),
     );
-    Navigator.of(home).push(
-      MaterialPageRoute<void>(
-        builder: (_) => Scaffold(
-          body: SettingsContext(
-            settings: _FakeSettings(),
-            child: WalletContext(
-              wallet: Wallet(
-                superWallet: _FakeSuperWallet(),
-                masterAppkey: masterAppkey,
+    final route = MaterialPageRoute<void>(
+      builder: (_) => Scaffold(
+        body: SettingsContext(
+          settings: _FakeSettings(),
+          child: WalletContext(
+            wallet: Wallet(
+              superWallet: _FakeSuperWallet(),
+              masterAppkey: masterAppkey,
+            ),
+            txStream: const Stream.empty(),
+            backupStream: const Stream.empty(),
+            signingSessionSignals: const Stream.empty(),
+            child: TxDetailsPage(
+              txStates: const Stream.empty(),
+              txDetails: TxDetailsModel(
+                tx: _FakeTx(confirmations: 0),
+                now: DateTime.now(),
               ),
-              txStream: const Stream.empty(),
-              backupStream: const Stream.empty(),
-              signingSessionSignals: const Stream.empty(),
-              child: TxDetailsPage(
-                txStates: const Stream.empty(),
-                txDetails: TxDetailsModel(
-                  tx: _FakeTx(confirmations: 0),
-                  now: DateTime.now(),
-                ),
-                psbtMan: _FakePsbtManager(),
-                signingParams: StartSigning(
-                  accessStructureRef: _accessStructureRef,
-                  devices: [_device],
-                  unsignedTx: _FakeUnsignedTx(),
-                  superWallet: _FakeSuperWallet(),
-                ),
+              psbtMan: psbtMan ?? _FakePsbtManager(),
+              psbt: psbt,
+              signingParams: StartSigning(
+                accessStructureRef: _accessStructureRef,
+                devices: [_device],
+                unsignedTx: _FakeUnsignedTx(),
+                superWallet: _FakeSuperWallet(),
               ),
             ),
           ),
         ),
       ),
     );
+    final navigator = Navigator.of(home);
+    navigator.push(route);
     await settle(tester);
+    return (navigator, route);
+  }
+
+  testWidgets('a signing that can not start takes its sign dialog down', (
+    tester,
+  ) async {
+    final start = Completer<SigningSessionHandle>();
+    await openSigning(tester, start: start);
     expect(find.text(_signDialogTitle), findsOneWidget);
 
     start.completeError(Exception('a coin is frozen'));
@@ -302,4 +345,32 @@ void main() {
     expect(find.byType(TxDetailsPage), findsNothing);
     expect(find.text(_signDialogTitle), findsNothing);
   });
+
+  testWidgets(
+    'an import closed while its signing starts still saves its PSBT',
+    (tester) async {
+      final start = Completer<SigningSessionHandle>();
+      final psbtMan = _SavingPsbtManager();
+      final psbt = _FakePsbt();
+      final (navigator, route) = await openSigning(
+        tester,
+        start: start,
+        psbtMan: psbtMan,
+        psbt: psbt,
+      );
+      expect(find.text(_signDialogTitle), findsOneWidget);
+
+      navigator.removeRoute(route);
+      await settle(tester);
+      expect(find.byType(TxDetailsPage), findsNothing);
+
+      // The session starts once the page is gone, and outlives it.
+      final handle = _FakeSigningSessionHandle();
+      start.complete(handle);
+      await settle(tester);
+
+      expect(psbtMan.saved, [(_session, psbt)]);
+      expect(handle.released, isTrue);
+    },
+  );
 }

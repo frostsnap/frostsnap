@@ -753,6 +753,7 @@ mod test {
     use crate::test_wallet::{TestWallet, NETWORK};
     use anyhow::Result;
     use bitcoin::OutPoint;
+    use frostsnap_coordinator::bitcoin::fee_bump::TxSource;
     use frostsnap_coordinator::{DesktopSerial, Sink, UsbSerialManager};
     use frostsnap_core::{AccessStructureId, AccessStructureRef, KeyId, SignSessionId};
     use rusqlite::hooks::Action;
@@ -1048,7 +1049,7 @@ mod test {
         let replacement = {
             let mut wallet = w.super_wallet.inner.lock().unwrap();
             let plan = wallet
-                .plan_increase_fee(w.master_appkey, original, 10.0, None)
+                .plan_increase_fee(w.master_appkey, original, 10.0, None, TxSource::Send)
                 .unwrap();
             let template = wallet.commit_fee_bump(&plan, []).unwrap();
             UnsignedTx::new(template, w.master_appkey).unwrap()

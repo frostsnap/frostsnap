@@ -6,9 +6,13 @@ use crate::coordinator::Signers;
 use bitcoin::{
     bip32::{ChildNumber, DerivationPath},
     hashes::Hash,
-    psbt, Amount, Network, OutPoint, Psbt, Transaction, TxIn, TxOut, Txid, XOnlyPublicKey,
+    psbt, Amount, BlockHash, Network, OutPoint, Psbt, Transaction, TxIn, TxOut, Txid,
+    XOnlyPublicKey,
 };
 use frostsnap_coordinator::{
+    bdk_chain::{
+        spk_client::FullScanResponse, BlockId, CheckPoint, ConfirmationBlockTime, TxUpdate,
+    },
     bitcoin::{
         chain_sync::{ChainClient, ConnectionHandler, ElectrumConfig},
         tofu::trusted_certs::TrustedCertificates,
@@ -24,6 +28,7 @@ use frostsnap_core::{
 };
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const NETWORK: Network = Network::Bitcoin;
 
@@ -105,6 +110,56 @@ impl TestWallet {
         OutPoint::new(tx.compute_txid(), 0)
     }
 
+    /// Broadcast `tx`, a replacement of a transaction broadcast moments ago. A broadcast is
+    /// stamped in whole seconds, and of two conflicting transactions seen in the same second the
+    /// wallet may keep either, so the replacement is seen a second later.
+    pub(crate) fn broadcast_replacement(&self, tx: Transaction) -> Txid {
+        let txid = tx.compute_txid();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut tx_update = TxUpdate::default();
+        tx_update.txs = vec![Arc::new(tx)];
+        tx_update.seen_ats = [(txid, now.as_secs() + 1)].into();
+        self.apply(tx_update, None);
+        txid
+    }
+
+    /// Mine `txid` in a new block on the wallet's tip, as a sync reports it. A bump adds only
+    /// confirmed coins, so a coin it may add has to be confirmed first.
+    pub(crate) fn confirm(&self, txid: Txid) {
+        let tip = self.super_wallet.inner.lock().unwrap().chain_tip();
+        let height = tip.height() + 1;
+        let block = BlockId {
+            height,
+            hash: BlockHash::from_byte_array([height as u8; 32]),
+        };
+        let mut tx_update = TxUpdate::default();
+        tx_update.anchors = [(
+            ConfirmationBlockTime {
+                block_id: block,
+                confirmation_time: 0,
+            },
+            txid,
+        )]
+        .into();
+        self.apply(
+            tx_update,
+            Some(tip.push(block).expect("a new block is above the tip")),
+        );
+    }
+
+    fn apply(&self, tx_update: TxUpdate<ConfirmationBlockTime>, chain_update: Option<CheckPoint>) {
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .apply_update(FullScanResponse {
+                tx_update,
+                last_active_indices: Default::default(),
+                chain_update,
+            })
+            .unwrap();
+    }
+
     pub(crate) fn set_frozen(&self, coin: OutPoint, frozen: bool) {
         self.super_wallet
             .inner
@@ -123,6 +178,23 @@ impl TestWallet {
         change_value: u64,
         payment_value: u64,
     ) -> Txid {
+        let tx = self.spend(coin, change_index, change_value, payment_value);
+        self.super_wallet
+            .inner
+            .lock()
+            .unwrap()
+            .broadcast_success(tx.clone());
+        tx.compute_txid()
+    }
+
+    /// The spend [`Self::broadcast_spend`] broadcasts, signed but not broadcast.
+    pub(crate) fn spend(
+        &self,
+        coin: OutPoint,
+        change_index: u32,
+        change_value: u64,
+        payment_value: u64,
+    ) -> Transaction {
         let change_spk = LocalSpk {
             master_appkey: self.master_appkey,
             bip32_path: BitcoinBip32Path::internal(
@@ -135,7 +207,7 @@ impl TestWallet {
             .require_network(NETWORK)
             .unwrap()
             .script_pubkey();
-        let tx = Transaction {
+        Transaction {
             version: bitcoin::transaction::Version::TWO,
             lock_time: bitcoin::absolute::LockTime::ZERO,
             input: vec![TxIn {
@@ -154,13 +226,7 @@ impl TestWallet {
                     script_pubkey: foreign,
                 },
             ],
-        };
-        self.super_wallet
-            .inner
-            .lock()
-            .unwrap()
-            .broadcast_success(tx.clone());
-        tx.compute_txid()
+        }
     }
 
     /// A signer selection with no devices in it, for reading a PSBT where who signs is beside the

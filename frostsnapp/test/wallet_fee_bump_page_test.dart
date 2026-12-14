@@ -8,6 +8,7 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api/fee_bump.dart';
+import 'package:frostsnap/src/rust/api/psbt_manager.dart';
 import 'package:frostsnap/src/rust/api/settings.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
 import 'package:frostsnap/src/rust/api/super_wallet.dart';
@@ -134,6 +135,7 @@ class _FakeSuperWallet implements SuperWallet {
     required String txid,
     required double feerate,
     int? maxInputs,
+    required PsbtManager psbtManager,
   }) {
     plans += 1;
     throw const FeeBumpPlanError(message: 'not planned', rateDependent: true);

@@ -207,7 +207,8 @@ impl Fixture {
     }
 
     pub(super) fn increase_fee(&mut self, txid: Txid, feerate: f64) -> Result<FeeBumpPlan> {
-        self.wallet.plan_increase_fee(self.key, txid, feerate, None)
+        self.wallet
+            .plan_increase_fee(self.key, txid, feerate, None, TxSource::Send)
     }
 
     pub(super) fn cancel(&mut self, txid: Txid, feerate: f64) -> Result<FeeBumpPlan> {
@@ -490,7 +491,7 @@ fn the_input_cap_bounds_a_replacement() {
 
     let err = f
         .wallet
-        .plan_increase_fee(f.key, txid, 10.0, Some(1))
+        .plan_increase_fee(f.key, txid, 10.0, Some(1), TxSource::Send)
         .unwrap_err();
     assert_eq!(
         refusal(&err),
@@ -505,7 +506,7 @@ fn the_input_cap_bounds_a_replacement() {
     f.fund(50_000);
     let err = f
         .wallet
-        .plan_increase_fee(f.key, txid, 20.0, Some(2))
+        .plan_increase_fee(f.key, txid, 20.0, Some(2), TxSource::Send)
         .unwrap_err();
     assert_eq!(
         refusal(&err),
@@ -514,12 +515,12 @@ fn the_input_cap_bounds_a_replacement() {
     // A feerate too low is no reason to offer another one when the cap refuses at any rate.
     let err = f
         .wallet
-        .plan_increase_fee(f.key, txid, 1.0, Some(1))
+        .plan_increase_fee(f.key, txid, 1.0, Some(1), TxSource::Send)
         .unwrap_err();
     assert!(matches!(refusal(&err), FeeBumpError::TooManyInputs { .. }));
     assert!(f
         .wallet
-        .plan_increase_fee(f.key, txid, 20.0, Some(3))
+        .plan_increase_fee(f.key, txid, 20.0, Some(3), TxSource::Send)
         .is_ok());
 }
 
@@ -573,6 +574,60 @@ fn a_broadcast_replacement_takes_the_originals_place() {
         }
     );
     assert_eq!(again.fee(), 1_420);
+}
+
+#[test]
+fn a_bump_keeping_every_output_finds_the_import_and_another_spend_of_its_coin_does_not() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    let import = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(49_716, f.change_spk(0)),
+            Fixture::payment(50_000),
+        ],
+    );
+    let import_txid = f.broadcast(import);
+    f.fund(10_000);
+    let plan = f
+        .wallet
+        .plan_increase_fee(f.key, import_txid, 5.0, None, TxSource::ImportedPsbt)
+        .unwrap();
+    let bump = signed(&f.commit(&plan).unwrap());
+    let bump = f.broadcast(bump);
+    // The import evicted, and its coin spent again by a send paying somebody else.
+    let send = f.broadcast(Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(39_716, f.change_spk(1)),
+            Fixture::payment(60_000),
+        ],
+    ));
+
+    assert_eq!(f.wallet.txids_replaced_keeping_outputs(bump), [import_txid]);
+    assert_eq!(f.wallet.txids_replaced_keeping_outputs(send), []);
+
+    // An import of two coins paying one payment with no change, evicted, and one of its coins
+    // spent elsewhere. A send of the other beside a third coin pays the same payment and change,
+    // and is no bump of the import, which spent a coin it doesn't.
+    let (a, b, c) = (f.fund(60_000), f.fund(50_000), f.fund(70_000));
+    f.broadcast(Fixture::spend(&[a, b], vec![Fixture::payment(100_000)]));
+    f.broadcast(Fixture::spend(
+        &[b],
+        vec![Fixture::txout(49_000, f.receive_spk(9))],
+    ));
+    let same_payment = f.broadcast(Fixture::spend(
+        &[a, c],
+        vec![
+            Fixture::payment(100_000),
+            Fixture::txout(29_000, f.change_spk(2)),
+        ],
+    ));
+    assert_eq!(f.wallet.txids_replaced_keeping_outputs(same_payment), []);
+    assert_eq!(
+        f.wallet.txids_replaced_keeping_outputs(Txid::all_zeros()),
+        []
+    );
 }
 
 #[test]
@@ -685,6 +740,47 @@ fn a_send_to_our_own_receive_address_takes_the_fee_from_change() {
     assert_eq!(plan.change_value(), Some(50_000 - plan.fee()));
     let replacement = signed(&f.commit(&plan).unwrap());
     assert!(replacement.output.contains(&payment));
+}
+
+#[test]
+fn an_imported_psbt_keeps_its_payment_to_our_change_address() {
+    let mut f = Fixture::new();
+    let coin = f.fund(100_000);
+    // Another program's PSBT paying one of our change addresses on purpose, beside somebody
+    // else, with no change. It looks exactly like a send with change.
+    let original = Fixture::spend(
+        &[coin],
+        vec![
+            Fixture::txout(49_716, f.change_spk(0)),
+            Fixture::payment(50_000),
+        ],
+    );
+    let kept = original.output.clone();
+    let txid = f.broadcast(original);
+    f.fund(10_000);
+    let mut plan = |source| f.wallet.plan_increase_fee(f.key, txid, 5.0, None, source);
+
+    // Planned as a send, the change-keychain output is change, and the fee comes out of it: 5
+    // sat/vB over 142 vB is 710 sat, 426 more than the original paid.
+    let as_send = plan(TxSource::Send).unwrap();
+    assert_eq!(as_send.added_input_count(), 0);
+    assert_eq!(as_send.change_value(), Some(49_716 - (710 - 284)));
+
+    // Planned as the import it is, both outputs stay to the sat, and an added coin pays the fee
+    // with new change after them.
+    let as_import = plan(TxSource::ImportedPsbt).unwrap();
+    assert_eq!(as_import.added_input_count(), 1);
+    let replacement = signed(&f.commit(&as_import).unwrap());
+    assert_eq!(replacement.output[..2], kept[..], "both kept as they were");
+    assert_eq!(replacement.output.len(), 3, "and new change after them");
+    assert_eq!(
+        Some(replacement.output[2].value.to_sat()),
+        as_import.change_value()
+    );
+    assert_eq!(
+        as_import.change_value(),
+        Some(110_000 - 99_716 - as_import.fee())
+    );
 }
 
 #[test]

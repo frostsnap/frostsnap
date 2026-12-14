@@ -2,7 +2,8 @@
 
 use super::{
     has_pending_child, is_change, pending, signed_vsize, sized, BumpRefusal, FeeAndSize,
-    FeeBumpError, FeeBumpKind, FeeBumpPlan, Live, PlannedInput, PlannedOutput, SatPerKvb, DUST,
+    FeeBumpError, FeeBumpKind, FeeBumpPlan, Live, PlannedInput, PlannedOutput, SatPerKvb, TxSource,
+    DUST,
 };
 use crate::bitcoin::wallet::CoordSuperWallet;
 use anyhow::{anyhow, Result};
@@ -10,7 +11,11 @@ use bdk_chain::bitcoin::{
     absolute::LockTime, transaction::Version, OutPoint, Sequence, Transaction, TxOut, Txid,
 };
 use frostsnap_core::{tweak::BitcoinBip32Path, MasterAppkey};
-use std::{cmp::Reverse, collections::HashSet, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 /// What a node asks a replacement to pay for its own size on top of the fee it displaces (BIP125
 /// rule 4). Recent Bitcoin Core releases lowered the default to 100 sat/kvB, and older nodes
@@ -282,13 +287,15 @@ impl CoordSuperWallet {
     /// confirmed coins that aren't frozen join until they do, since BIP125 lets a replacement add
     /// an unconfirmed coin only if the original spent it. Change that would be dust goes to the
     /// fee. No payment is ever lowered or dropped to pay the fee, because the recipient was
-    /// promised that amount.
+    /// promised that amount. `source` says who chose the outputs, and with it whether one of them
+    /// can be taken for change at all.
     pub fn plan_increase_fee(
         &mut self,
         master_appkey: MasterAppkey,
         txid: Txid,
         feerate: f64,
         max_inputs: Option<usize>,
+        source: TxSource,
     ) -> Result<FeeBumpPlan> {
         let original = self
             .replaceable(master_appkey, txid)
@@ -299,7 +306,7 @@ impl CoordSuperWallet {
         original.check_input_cap(max_inputs)?;
         let rate = SatPerKvb::from_sat_per_vb(feerate);
         original.check_rate(rate)?;
-        let payments = self.payments(master_appkey, &original);
+        let payments = self.payments(master_appkey, &original, source);
 
         let mut extra = self
             .spendable_coins(master_appkey)
@@ -312,12 +319,46 @@ impl CoordSuperWallet {
         original.plan(master_appkey, FeeBumpKind::IncreaseFee, inputs, outputs)
     }
 
+    /// Every other transaction this wallet has seen whose every input `txid` spends too and whose
+    /// every output `txid` pays too, or none if it never saw `txid`.
+    ///
+    /// A replacement keeps every input of what it replaces, and a bump of an import keeps every
+    /// output too (see [`TxSource::ImportedPsbt`]), so this finds the import behind any chain of
+    /// bumps of it, which stays known after it left the chain. A later spend of one of its coins
+    /// that leaves out another of them or pays somebody else, such as a send made once the import
+    /// was evicted, isn't one.
+    pub fn txids_replaced_keeping_outputs(&self, txid: Txid) -> Vec<Txid> {
+        let graph = self.tx_graph.graph();
+        let Some(tx) = graph.get_tx(txid) else {
+            return Vec::new();
+        };
+        let conflicts = graph
+            .direct_conflicts(&tx)
+            .map(|(_, conflict)| conflict)
+            .collect::<BTreeSet<_>>();
+        conflicts
+            .into_iter()
+            .filter(|&conflict| {
+                graph
+                    .get_tx(conflict)
+                    .is_some_and(|replaced| keeps_everything_of(&tx, &replaced))
+            })
+            .collect()
+    }
+
     /// The original's outputs as a replacement keeps them: every payment as it was, and the
     /// change to take the fee from. Change is the one output on this key's change keychain, beside
     /// another output. With two or more, or with it alone, it could be a payment the user sent to a
     /// change address, such as a send max, and nothing says which, so none is taken for change and
-    /// every one is kept as it was.
-    fn payments(&self, master_appkey: MasterAppkey, original: &Replaceable) -> Payments {
+    /// every one is kept as it was. An imported PSBT's outputs were chosen by another program, which
+    /// can pay a change address of ours on purpose beside a payment, so none of them is taken for
+    /// change either.
+    fn payments(
+        &self,
+        master_appkey: MasterAppkey,
+        original: &Replaceable,
+        source: TxSource,
+    ) -> Payments {
         let internal = original
             .tx
             .output
@@ -329,7 +370,7 @@ impl CoordSuperWallet {
             })
             .collect::<Vec<_>>();
         let change = match internal[..] {
-            [only] if original.tx.output.len() > 1 => Some(only),
+            [only] if source == TxSource::Send && original.tx.output.len() > 1 => Some(only),
             _ => None,
         };
         // A new change output goes last. A send puts change first, but last moves none of the
@@ -482,4 +523,29 @@ impl CoordSuperWallet {
         }
         Ok(())
     }
+}
+
+/// Whether `tx` spends every coin `replaced` spends and pays every output of it.
+fn keeps_everything_of(tx: &Transaction, replaced: &Transaction) -> bool {
+    let spends = |coin| tx.input.iter().any(|txin| txin.previous_output == coin);
+    let spends_every_input = replaced
+        .input
+        .iter()
+        .all(|txin| spends(txin.previous_output));
+    spends_every_input && pays_every_output_of(tx, replaced)
+}
+
+/// Whether `tx` pays every output of `replaced`, each to an output of its own: the same
+/// payment twice in `replaced` has to be there twice in `tx`.
+fn pays_every_output_of(tx: &Transaction, replaced: &Transaction) -> bool {
+    let mut unmatched = tx.output.iter().collect::<Vec<_>>();
+    replaced.output.iter().all(|txout| {
+        match unmatched.iter().position(|&candidate| candidate == txout) {
+            Some(at) => {
+                unmatched.swap_remove(at);
+                true
+            }
+            None => false,
+        }
+    })
 }

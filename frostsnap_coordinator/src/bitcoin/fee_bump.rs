@@ -104,6 +104,17 @@ impl FeeAndSize {
     }
 }
 
+/// Who chose a pending transaction's outputs, which decides whether its change can be told
+/// from its payments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxSource {
+    /// A Frostsnap send, or a transaction not known to be imported.
+    Send,
+    /// A PSBT imported from another program, or a replacement of one, which keeps its outputs.
+    /// Any output to this wallet may be a payment.
+    ImportedPsbt,
+}
+
 /// Which bumps a transaction allows, each with the reason when it doesn't.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FeeBumpOptions {
