@@ -65,10 +65,11 @@ class MainActivity : FlutterActivity() {
                 Log.i(TAG, "HAS PERMISSION IN ACTIVITY (for device from intent)? ---> $hasPermissionInActivity")
 
                 if (hasPermissionInActivity) {
-                    val deviceDetails = HashMap<String, Any>()
+                    val deviceDetails = HashMap<String, Any?>()
                     deviceDetails["vid"] = device.vendorId
                     deviceDetails["pid"] = device.productId
                     deviceDetails["id"] = deviceId(device)
+                    deviceDetails["product"] = device.productName
 
                     mainActivityToDartMethodChannel?.invokeMethod("onUsbDeviceAttached", deviceDetails, object : MethodChannel.Result {
                         override fun success(result: Any?) { Log.i(TAG, "Successfully notified Dart (MainActivity channel). Dart returned: $result") }

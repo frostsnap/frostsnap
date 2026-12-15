@@ -173,7 +173,8 @@ class _DeviceDetailsState extends State<DeviceDetails> {
         ? [
             Builder(
               builder: (context) {
-                final (title, subtitle) = device.genuine.explanation;
+                final look = device.genuineLook;
+                final (title, subtitle) = look.explanation;
                 return ListTile(
                   contentPadding: EdgeInsets.symmetric(horizontal: 16),
                   title: Text(title),
@@ -182,11 +183,15 @@ class _DeviceDetailsState extends State<DeviceDetails> {
                     style: TextStyle(color: theme.colorScheme.onSurfaceVariant),
                   ),
                   leading: Icon(
-                    device.genuine.icon,
-                    color: device.genuine.color(theme.colorScheme),
+                    look.icon,
+                    color: look.color(theme.colorScheme),
                   ),
                   trailing: Icon(Icons.info_outline_rounded),
-                  onTap: () => showGenuineExplanation(context, device.genuine),
+                  onTap: () => showGenuineExplanation(
+                    context,
+                    device.genuine,
+                    look: look,
+                  ),
                 );
               },
             ),
@@ -260,78 +265,89 @@ class _DeviceDetailsState extends State<DeviceDetails> {
       ),
     ];
 
+    Widget latestBadge() => Card.outlined(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4.0, horizontal: 8.0),
+        child: Text('Latest'),
+      ),
+    );
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         ...(isEmpty ? emptyRows : nonEmptyRows),
         ...authenticityRows,
-        CopyListTile(
-          data: device.firmware.digest.toString(),
-          contentPadding: EdgeInsets.symmetric(horizontal: 16),
-          leading: Icon(Icons.system_update_rounded),
-          title: Row(
-            children: [
-              Text('Firmware'),
-              SizedBox(width: 8),
-              Card.filled(
-                color: theme.colorScheme.primaryContainer.withAlpha(80),
-                margin: EdgeInsets.zero,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
+        // A third-party signer runs no Frostsnap firmware, so it shows what it says it is.
+        if (device.thirdParty case final signer?)
+          ListTile(
+            contentPadding: EdgeInsets.symmetric(horizontal: 16),
+            leading: Icon(Icons.developer_board_rounded),
+            title: Text('${signer.maker} ${signer.model}'),
+            subtitle: Text(
+              'Software ${signer.softwareVersion}, signer protocol v${signer.protocol.field0}',
+            ),
+          ),
+        if (device.firmware case final firmware?)
+          CopyListTile(
+            data: firmware.digest.toString(),
+            contentPadding: EdgeInsets.symmetric(horizontal: 16),
+            leading: Icon(Icons.system_update_rounded),
+            title: Row(
+              children: [
+                Text('Firmware'),
+                SizedBox(width: 8),
+                Card.filled(
+                  color: theme.colorScheme.primaryContainer.withAlpha(80),
+                  margin: EdgeInsets.zero,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    child: Text(
+                      firmware.versionName(),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: theme.colorScheme.onPrimaryContainer,
+                      ),
+                    ),
                   ),
-                  child: Text(
-                    device.firmware.versionName(),
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: theme.colorScheme.onPrimaryContainer,
+                ),
+              ],
+            ),
+            subtitle: Text(
+              firmware.digest.toString(),
+              style: monospaceTextStyle,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: upgradeEligibility.when(
+              canUpgrade: () => TextButton.icon(
+                onPressed: () async => await widget.firmwareUpgrade(context),
+                label: Text('Upgrade'),
+              ),
+              upToDate: latestBadge,
+              notApplicable: latestBadge,
+              cannotUpgrade: (reason) => Tooltip(
+                message: reason,
+                child: Card.outlined(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 4.0,
+                      horizontal: 8.0,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.warning_rounded, size: 16),
+                        SizedBox(width: 4),
+                        Text('Incompatible'),
+                      ],
                     ),
                   ),
                 ),
               ),
-            ],
-          ),
-          subtitle: Text(
-            device.firmware.digest.toString(),
-            style: monospaceTextStyle,
-            overflow: TextOverflow.ellipsis,
-          ),
-          trailing: upgradeEligibility.when(
-            canUpgrade: () => TextButton.icon(
-              onPressed: () async => await widget.firmwareUpgrade(context),
-              label: Text('Upgrade'),
-            ),
-            upToDate: () => Card.outlined(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: 4.0,
-                  horizontal: 8.0,
-                ),
-                child: Text('Latest'),
-              ),
-            ),
-            cannotUpgrade: (reason) => Tooltip(
-              message: reason,
-              child: Card.outlined(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    vertical: 4.0,
-                    horizontal: 8.0,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.warning_rounded, size: 16),
-                      SizedBox(width: 4),
-                      Text('Incompatible'),
-                    ],
-                  ),
-                ),
-              ),
             ),
           ),
-        ),
         ...advancedRows,
       ],
     );

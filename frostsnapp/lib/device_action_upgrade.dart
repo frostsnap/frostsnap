@@ -216,17 +216,22 @@ class DeviceActionUpgradeController with ChangeNotifier {
       }
 
       var progress = 0.0;
-      await for (progress in coord.enterFirmwareUpgradeMode()) {
-        progressController.add(
-          FirmwareUpgradeState.progress(progress: progress),
-        );
+      String? failure;
+      try {
+        await for (progress in coord.enterFirmwareUpgradeMode()) {
+          progressController.add(
+            FirmwareUpgradeState.progress(progress: progress),
+          );
+        }
+      } catch (e) {
+        failure = displayExceptionMessage(e);
       }
-      final success = progress == 1.0;
+      final success = failure == null && progress == 1.0;
       await controller.clearAllActionsNeeded();
 
       if (!context.mounted) return false;
 
-      await showUpgradeDoneDialog(context, success);
+      await showUpgradeDoneDialog(context, success, failure: failure);
       return success;
     } finally {
       if (_dialogController == controller) _dialogController = null;
@@ -235,7 +240,12 @@ class DeviceActionUpgradeController with ChangeNotifier {
     }
   }
 
-  Future<void> showUpgradeDoneDialog(BuildContext context, bool success) async {
+  /// [failure] is why the upgrade stopped, when the app knows.
+  Future<void> showUpgradeDoneDialog(
+    BuildContext context,
+    bool success, {
+    String? failure,
+  }) async {
     await showDialog(
       context: context,
       builder: (BuildContext context) {
@@ -266,7 +276,8 @@ class DeviceActionUpgradeController with ChangeNotifier {
                       ),
                     )
                   : Text(
-                      'Either a device was disconnected mid-upgrade, or you have encountered a bug!',
+                      failure ??
+                          'Either a device was disconnected mid-upgrade, or you have encountered a bug!',
                     ),
             ),
           ),

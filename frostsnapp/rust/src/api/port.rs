@@ -12,6 +12,7 @@ pub struct _PortDesc {
     pub id: String,
     pub vid: u16,
     pub pid: u16,
+    pub product: Option<String>,
 }
 
 #[derive(Debug)]

@@ -68,6 +68,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
             final name? => DeviceNameText(name),
             null => const DevicePlaceholderText('Unnamed'),
           },
+          if (device.thirdParty case final signer?) SignerMakerText(signer),
           Text(
             device.name == null
                 ? '~'
@@ -89,6 +90,7 @@ class _DeviceListPageState extends State<DeviceListPage> {
         children: [
           upgradeEligibility.when(
             upToDate: () => SizedBox.shrink(),
+            notApplicable: () => SizedBox.shrink(),
             canUpgrade: () =>
                 Icon(Icons.system_update_alt, color: theme.colorScheme.primary),
             cannotUpgrade: (reason) => Tooltip(

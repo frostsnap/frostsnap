@@ -6,20 +6,43 @@ import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/theme.dart';
 
 const _rulesPath = '/etc/udev/rules.d/99-frostsnap.rules';
-const _rulesContent = '''# Frostsnap USB device
-SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", MODE="0666"
+const _frostsnapRule =
+    'SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", MODE="0666"';
+// Signers from other makers keep their own USB ids and name the protocol in their product string.
+const _signerRule =
+    'SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{product}=="FROST Signer", MODE="0666"';
+// No apostrophes: _installUdevRules wraps this in single quotes.
+const _rulesContent =
+    '''# Frostsnap devices, and other signers by their USB product string
+$_frostsnapRule
+$_signerRule
 ''';
 
+const _writeRulesCommand =
+    "printf '%s\\n' '$_frostsnapRule' '$_signerRule' | sudo tee $_rulesPath";
+
 const _manualCommandsCopy =
-    "echo 'SUBSYSTEM==\"tty\", SUBSYSTEMS==\"usb\", ATTRS{idVendor}==\"303a\", ATTRS{idProduct}==\"1001\", MODE=\"0666\"' | sudo tee $_rulesPath\n"
+    '$_writeRulesCommand\n'
     'sudo udevadm control --reload-rules';
 
 const _manualCommandsDisplay =
-    "\$ echo 'SUBSYSTEM==\"tty\", SUBSYSTEMS==\"usb\", ATTRS{idVendor}==\"303a\", ATTRS{idProduct}==\"1001\", MODE=\"0666\"' | sudo tee $_rulesPath\n"
+    '\$ $_writeRulesCommand\n'
     '\$ sudo udevadm control --reload-rules';
 
+/// Whether [contents], the installed rules file, has every rule this build needs. A file installed
+/// before signers from other makers were supported lacks the signer rule, so it reads as not
+/// installed and installing again replaces it.
+bool udevRulesComplete(String contents) =>
+    contents.contains(_frostsnapRule) && contents.contains(_signerRule);
+
 Future<bool> _areRulesInstalled() async {
-  return File(_rulesPath).exists();
+  final file = File(_rulesPath);
+  if (!await file.exists()) return false;
+  try {
+    return udevRulesComplete(await file.readAsString());
+  } on FileSystemException {
+    return false;
+  }
 }
 
 Future<bool> _installUdevRules() async {

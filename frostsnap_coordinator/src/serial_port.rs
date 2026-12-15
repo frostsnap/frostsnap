@@ -1,6 +1,8 @@
 use frostsnap_comms::{
-    DeviceSupportedFeatures, Direction, Downstream, MagicBytes, ReceiveSerial, BINCODE_CONFIG,
+    Destination, DeviceSupportedFeatures, Direction, Downstream, MagicBytes, ReceiveSerial,
+    BINCODE_CONFIG,
 };
+use frostsnap_core::DeviceId;
 pub use serialport;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
@@ -43,6 +45,34 @@ pub struct PortDesc {
     pub id: String,
     pub vid: u16,
     pub pid: u16,
+    /// The USB product string, where the platform reports it.
+    pub product: Option<String>,
+}
+
+impl FramedSerialPort<Downstream> {
+    /// Takes `id` off every message still queued, dropping those that were for it alone. Used when
+    /// `id`'s connection ends: what was queued for it isn't for whatever announces under the id
+    /// next.
+    pub fn unqueue_for(&mut self, id: DeviceId) {
+        self.send_queue
+            .retain_mut(|message| match &mut message.target_destinations {
+                Destination::All => true,
+                Destination::Particular(ids) => !ids.remove(&id) || !ids.is_empty(),
+            });
+    }
+
+    /// Drops every queued message that only Frostsnap firmware may be sent. Used on a port with no
+    /// Frostsnap device left on it: a message for every device that was queued while one was there
+    /// would otherwise reach the third-party signers alone.
+    pub fn unqueue_frostsnap_only(&mut self) {
+        self.send_queue.retain(|message| {
+            !message
+                .message_body
+                .clone()
+                .decode()
+                .is_some_and(|body| body.is_frostsnap_only())
+        });
+    }
 }
 
 pub struct FramedSerialPort<D: Direction = Downstream> {
@@ -218,6 +248,7 @@ impl Serial for DesktopSerial {
                     id: port.port_name,
                     vid: usb_port.vid,
                     pid: usb_port.pid,
+                    product: usb_port.product,
                 }),
                 _ => None,
             })

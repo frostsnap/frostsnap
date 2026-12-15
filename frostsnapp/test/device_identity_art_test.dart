@@ -29,18 +29,29 @@ GenuineStatus _genuine(CaseColor caseColor) => GenuineStatus.genuine(
   ),
 );
 
+const _acme = SignerAnnouncement(
+  protocol: SignerProtocolVersion(field0: 1),
+  maker: 'Acme',
+  model: 'S1',
+  softwareVersion: '0.1.0',
+);
+
 ConnectedDevice _device({
   int seed = 1,
   String? name,
   GenuineStatus genuine = _unverified,
+  SignerAnnouncement? thirdParty,
 }) {
   final id = Uint8List(33);
   id[0] = seed;
   return ConnectedDevice(
     name: name,
-    firmware: FirmwareVersion(
-      digest: Sha256Digest(field0: U8Array32(Uint8List(32))),
-    ),
+    firmware: thirdParty != null
+        ? null
+        : FirmwareVersion(
+            digest: Sha256Digest(field0: U8Array32(Uint8List(32))),
+          ),
+    thirdParty: thirdParty,
     id: DeviceId(field0: U8Array33(id)),
     recoveryMode: const RecoveryMode.off(),
     genuine: genuine,
@@ -155,6 +166,41 @@ void main() {
       expect(find.text('Unverified device'), findsOneWidget);
       expect(find.text('Serial'), findsNothing);
     });
+
+    // Its features say it can't answer the check, which for Frostsnap firmware means "update to
+    // verify". No update makes another maker's signer checkable.
+    testWidgets('a third-party signer is plainly unverified, never "update to '
+        'verify"', (tester) async {
+      const cannotCheck = GenuineStatus.unverified(
+        firmwareSupportsCheck: false,
+      );
+      await tester.pumpWidget(
+        _app(
+          Column(
+            children: [
+              DeviceIdentityArt.forDevice(
+                _device(genuine: cannotCheck, thirdParty: _acme),
+              ),
+              DeviceIdentityArt.forDevice(
+                _device(seed: 2, genuine: cannotCheck),
+              ),
+            ],
+          ),
+        ),
+      );
+      final labels = tester
+          .widgetList<Tooltip>(find.byType(Tooltip))
+          .map((tooltip) => tooltip.message)
+          .toList();
+      expect(labels, [
+        'Case colour unknown · Unverified',
+        'Case colour unknown · Update to verify',
+      ]);
+
+      await tester.tap(find.byType(DeviceIdentityArt).first);
+      await tester.pumpAndSettle();
+      expect(find.text('Unverified device'), findsOneWidget);
+    });
   });
 
   group('CaseAccent', () {
@@ -212,6 +258,32 @@ void main() {
     );
   });
 
+  group('showGenuineExplanation', () {
+    testWidgets('a look overridden to unverified shows no certificate', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _app(
+          Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showGenuineExplanation(
+                context,
+                _genuine(const CaseColor.red()),
+                look: GenuineLook.unverified,
+              ),
+              child: const Text('explain'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('explain'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Unverified device'), findsOneWidget);
+      expect(find.text('220825002'), findsNothing);
+    });
+  });
+
   group('AddDeviceRow', () {
     Widget row(
       ConnectedDevice device, {
@@ -230,6 +302,21 @@ void main() {
       onEditName: () {},
       onUpgrade: () {},
     );
+
+    testWidgets('a third-party signer is named here, under its maker and '
+        'model', (tester) async {
+      await tester.pumpWidget(
+        _app(
+          row(
+            _device(thirdParty: _acme),
+            eligibility: const FirmwareUpgradeEligibility.notApplicable(),
+          ),
+        ),
+      );
+      expect(find.byType(TextField), findsOneWidget);
+      expect(find.text('Acme S1'), findsOneWidget);
+      expect(find.text('Old firmware'), findsNothing);
+    });
 
     testWidgets('a device that already holds a key says to unplug it', (
       tester,
