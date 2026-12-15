@@ -1294,21 +1294,11 @@ class AboutPage extends StatelessWidget {
               ),
             ),
           ),
-          Builder(
-            builder: (context) {
-              const buildVersion = String.fromEnvironment(
-                'BUILD_VERSION',
-                defaultValue: 'unknown',
-              );
-
-              return CopyListTile(
-                data: buildVersion == 'unknown' ? null : buildVersion,
-                leading: Icon(Icons.info_outline),
-                title: Text('App version'),
-                subtitle: Text(buildVersion, style: monospaceTextStyle),
-                showCopyIcon: true,
-              );
-            },
+          AppVersionTile(
+            buildVersion: const String.fromEnvironment(
+              'BUILD_VERSION',
+              defaultValue: 'unknown',
+            ),
           ),
           Builder(
             builder: (context) {
@@ -1401,6 +1391,72 @@ class AboutPage extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+const latestReleaseUrl =
+    'https://github.com/frostsnap/frostsnap/releases/latest';
+
+Future<void> _openExternally(Uri url) async {
+  if (await canLaunchUrl(url)) {
+    await launchUrl(url, mode: LaunchMode.externalApplication);
+  }
+}
+
+/// The About page's version row. Tapping it offers to copy the version or to
+/// open the latest release in the browser, so users can tell whether they are
+/// up to date without the app making any network request of its own.
+class AppVersionTile extends StatelessWidget {
+  const AppVersionTile({
+    super.key,
+    required this.buildVersion,
+    this.openUrl = _openExternally,
+  });
+
+  final String buildVersion;
+  final Future<void> Function(Uri url) openUrl;
+
+  @override
+  Widget build(BuildContext context) {
+    final versionKnown = buildVersion != 'unknown';
+    return ListTile(
+      leading: Icon(Icons.info_outline),
+      title: Text('App version'),
+      subtitle: Text(buildVersion, style: monospaceTextStyle),
+      trailing: Icon(Icons.more_horiz, size: 20),
+      onTap: () {
+        showAppBottomSheet(
+          context,
+          builder: (context) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (versionKnown)
+                CopyTapTarget(
+                  data: buildVersion,
+                  builder: (ctx, onCopy, checked) => ListTile(
+                    leading: CopyIcon(checked: checked),
+                    title: Text('Copy version'),
+                    onTap: onCopy == null
+                        ? null
+                        : () {
+                            onCopy();
+                            Navigator.pop(context);
+                          },
+                  ),
+                ),
+              ListTile(
+                leading: Icon(Icons.open_in_new),
+                title: Text('Check for latest version'),
+                onTap: () async {
+                  Navigator.pop(context);
+                  await openUrl(Uri.parse(latestReleaseUrl));
+                },
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
