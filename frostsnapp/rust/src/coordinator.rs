@@ -945,11 +945,65 @@ impl FfiCoordinator {
             .get_restoration_state(restoration_id)
     }
 
+    /// Saves a restored wallet. If [`RestorationState::devices_to_confirm`] names any devices, one
+    /// of them must confirm the key first. Only the device can check its backup's checksum, so it
+    /// consolidates the backup against the key and refuses if the key isn't the one the backup was
+    /// made for.
     pub fn finish_restoring(
         &self,
         restoration_id: RestorationId,
         encryption_key: SymmetricKey,
     ) -> Result<AccessStructureRef> {
+        let state = self
+            .get_restoration_state(restoration_id)
+            .ok_or(anyhow!("can't finish restoration that doesn't exist"))?;
+        let devices_to_confirm = state.devices_to_confirm();
+        if !devices_to_confirm.is_empty() {
+            let device_id = {
+                let device_list = self.device_list.lock().unwrap();
+                *devices_to_confirm
+                    .iter()
+                    .find(|id| device_list.get_device(**id).is_some())
+                    .ok_or(anyhow!(
+                        "Plug in a device you entered a backup on to finish restoring"
+                    ))?
+            };
+            let recovered_ref = state
+                .access_structure
+                .access_structure_ref()
+                .expect("only a restoration with a key has devices to confirm");
+            let confirm = self
+                .coordinator
+                .lock()
+                .unwrap()
+                .MUTATE_NO_PERSIST()
+                .tell_device_to_confirm_recovery(restoration_id, device_id)
+                .ok_or(anyhow!(
+                    "the restoration changed while it was being finished"
+                ))?;
+            // Start waiting before sending, so a quick reply can't be missed.
+            let (wait, confirmed) = WaitForToUserMessage::new([device_id], move |to_user| {
+                matches!(
+                    to_user,
+                    CoordinatorToUserMessage::Restoration(ToUserRestoration::FinishedConsolidation {
+                        device_id: got,
+                        access_structure_ref: got_ref,
+                        ..
+                    }) if got == device_id && got_ref == recovered_ref
+                )
+            });
+            self.start_protocol(wait.cancellable());
+            self.usb_sender.send_from_core([confirm]);
+            if !confirmed.recv().expect("unreachable") {
+                let name = self
+                    .get_device_name(device_id)
+                    .unwrap_or_else(|| "The device".to_string());
+                return Err(anyhow!(
+                    "{name} didn't confirm this wallet, so it wasn't restored. If {name} shows an error, this wallet doesn't match the backup entered on it."
+                ));
+            }
+        }
+
         let (assid, needs_consolidation) = {
             let mut coordinator = self.coordinator.lock().unwrap();
             let mut db = self.db.lock().unwrap();

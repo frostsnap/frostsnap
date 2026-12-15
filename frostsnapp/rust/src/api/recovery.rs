@@ -88,6 +88,14 @@ impl super::coordinator::Coordinator {
         )
     }
 
+    #[frb(sync)]
+    pub fn restoration_confirming_devices(&self, restoration_id: RestorationId) -> Vec<DeviceId> {
+        self.0
+            .get_restoration_state(restoration_id)
+            .map(|state| state.devices_to_confirm())
+            .unwrap_or_default()
+    }
+
     pub fn finish_restoring(
         &self,
         restoration_id: RestorationId,
