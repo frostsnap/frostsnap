@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
+import 'package:frostsnap/restoration/confirm_restore_dialog.dart';
 import 'package:frostsnap/device_colors.dart';
 import 'package:frostsnap/restoration.dart';
 import 'package:frostsnap/secure_key_provider.dart';
@@ -181,30 +182,9 @@ class WalletRecoveryPage extends StatelessWidget {
                   ),
                   Flexible(
                     child: isReady
-                        ? FilledButton.icon(
-                            icon: const Icon(Icons.check_rounded),
-                            label: const Text('Restore'),
-                            onPressed: () async {
-                              try {
-                                final encryptionKey =
-                                    await SecureKeyProvider.getEncryptionKey();
-                                final accessStructureRef = await coord
-                                    .finishRestoring(
-                                      restorationId:
-                                          restorationState.restorationId,
-                                      encryptionKey: encryptionKey,
-                                    );
-
-                                onWalletRecovered(accessStructureRef);
-                              } catch (e) {
-                                if (context.mounted) {
-                                  showErrorSnackbar(
-                                    context,
-                                    "Failed to recover wallet: $e",
-                                  );
-                                }
-                              }
-                            },
+                        ? _RestoreButton(
+                            restorationId: restorationState.restorationId,
+                            onWalletRecovered: onWalletRecovered,
                           )
                         : isBlocked
                         ? FilledButton.icon(
@@ -454,6 +434,75 @@ class WalletRecoveryPage extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Restores the wallet, spinning while a device checks it.
+class _RestoreButton extends StatefulWidget {
+  final RestorationId restorationId;
+  final Function(AccessStructureRef) onWalletRecovered;
+
+  const _RestoreButton({
+    required this.restorationId,
+    required this.onWalletRecovered,
+  });
+
+  @override
+  State<_RestoreButton> createState() => _RestoreButtonState();
+}
+
+class _RestoreButtonState extends State<_RestoreButton> {
+  bool _restoring = false;
+
+  Future<void> _restore() async {
+    setState(() => _restoring = true);
+    try {
+      final confirmingDevices = coord.restorationConfirmingDevices(
+        restorationId: widget.restorationId,
+      );
+      if (confirmingDevices.isNotEmpty) {
+        final accessStructureRef = await ConfirmRestoreDialog.show(
+          context,
+          restorationId: widget.restorationId,
+          devices: confirmingDevices,
+        );
+        if (accessStructureRef != null) {
+          widget.onWalletRecovered(accessStructureRef);
+        }
+        return;
+      }
+      try {
+        final encryptionKey = await SecureKeyProvider.getEncryptionKey();
+        final accessStructureRef = await coord.finishRestoring(
+          restorationId: widget.restorationId,
+          encryptionKey: encryptionKey,
+        );
+        widget.onWalletRecovered(accessStructureRef);
+      } catch (e) {
+        if (mounted) {
+          showErrorSnackbar(
+            context,
+            "Failed to recover wallet: ${displayExceptionMessage(e)}",
+          );
+        }
+      }
+    } finally {
+      if (mounted) setState(() => _restoring = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FilledButton.icon(
+      icon: _restoring
+          ? const SizedBox.square(
+              dimension: 18,
+              child: CircularProgressIndicator(strokeWidth: 2),
+            )
+          : const Icon(Icons.check_rounded),
+      label: const Text('Restore'),
+      onPressed: _restoring ? null : _restore,
     );
   }
 }

@@ -22,6 +22,22 @@ impl RestorationState {
         self.access_structure.needs_to_consolidate()
     }
 
+    /// The devices with a backup entered that can confirm the recovered key before it's saved.
+    /// Empty when there's no key yet, or when a device that already held its share holds it for
+    /// this key, because that device vouches for the key.
+    pub fn devices_to_confirm(&self) -> Vec<DeviceId> {
+        let Some(recovered_ref) = self.access_structure.access_structure_ref() else {
+            return vec![];
+        };
+        if self.access_structure.held_shares.iter().any(|share| {
+            !share.held_share.needs_consolidation
+                && share.held_share.access_structure_ref == Some(recovered_ref)
+        }) {
+            return vec![];
+        }
+        self.needs_to_consolidate().collect()
+    }
+
     /// Prepare for saving a physical backup - returns the HeldShare2 to store
     fn prepare_save_physical_backup(
         &self,
@@ -203,6 +219,9 @@ pub struct State {
     /// For when we ask a device to enter a backup and we plan to immediately consolidate it because
     /// we already know the access structure.
     tmp_waiting_consolidate: BTreeSet<PendingConsolidation>,
+    /// For when we ask a device to check a recovered key against its backup before the key is
+    /// saved.
+    tmp_waiting_confirm: BTreeSet<PendingConsolidation>,
 
     pub(super) tmp_waiting_save: BTreeMap<(DeviceId, ShareImage), (RestorationId, HeldShare2)>,
 }
@@ -363,6 +382,7 @@ impl State {
 
     pub fn clear_tmp_data(&mut self) {
         self.tmp_waiting_consolidate.clear();
+        self.tmp_waiting_confirm.clear();
         self.tmp_waiting_save.clear();
     }
 }
@@ -515,6 +535,52 @@ impl FrostCoordinator {
         })
     }
 
+    /// Asks a device that had a backup entered in the restoration to consolidate it before the
+    /// recovered key is saved. The device consolidates only if the backup's checksum fits the whole
+    /// key, so its `FinishedConsolidation` shows the key is the one the backup was made for.
+    /// Returns `None` if there's no key yet or the device has no backup in the restoration.
+    pub fn tell_device_to_confirm_recovery(
+        &mut self,
+        restoration_id: RestorationId,
+        device_id: DeviceId,
+    ) -> Option<CoordinatorSend> {
+        let state = self.restoration.restorations.get(&restoration_id)?;
+        let recovering = &state.access_structure;
+        let root_shared_key = recovering.shared_key.clone()?;
+        let share_index = recovering
+            .held_shares
+            .iter()
+            .find(|share| {
+                share.held_by == device_id
+                    && share.held_share.needs_consolidation
+                    && recovering.compatibility(share.held_share.share_image)
+                        == ShareCompatibility::Compatible
+            })?
+            .held_share
+            .share_image
+            .index;
+
+        let consolidation = PendingConsolidation {
+            device_id,
+            access_structure_ref: AccessStructureRef::from_root_shared_key(&root_shared_key),
+            share_index,
+        };
+        let message = CoordinatorToDeviceMessage::Restoration(CoordinatorRestoration::Consolidate(
+            Box::new(ConsolidateBackup {
+                share_index,
+                root_shared_key,
+                key_name: state.key_name.clone(),
+                purpose: state.key_purpose,
+            }),
+        ));
+        self.restoration.tmp_waiting_confirm.insert(consolidation);
+
+        Some(CoordinatorSend::ToDevice {
+            message,
+            destinations: [device_id].into(),
+        })
+    }
+
     pub fn add_recovery_share_to_restoration(
         &mut self,
         restoration_id: RestorationId,
@@ -654,6 +720,24 @@ impl FrostCoordinator {
         let access_structure_ref = AccessStructureRef::from_root_shared_key(&root_shared_key);
         if let Some(key_name) = self.restored_wallet_already_exists(restoration_id) {
             return Err(RestorationError::AlreadyExists { key_name });
+        }
+
+        // A device that already held its share knows which wallet the share is in. A key can fit
+        // the share image and still be another wallet (a wrong threshold makes one), so check it.
+        if let Some(held_elsewhere) = state.access_structure.held_shares.iter().find(|share| {
+            !share.held_share.needs_consolidation
+                && state
+                    .access_structure
+                    .compatibility(share.held_share.share_image)
+                    == ShareCompatibility::Compatible
+                && share
+                    .held_share
+                    .access_structure_ref
+                    .is_some_and(|held_ref| held_ref != access_structure_ref)
+        }) {
+            return Err(RestorationError::HeldForAnotherWallet {
+                device_id: held_elsewhere.held_by,
+            });
         }
 
         let device_to_share_index = state
@@ -936,6 +1020,9 @@ impl FrostCoordinator {
                     self.mutate(Mutation::Restoration(
                         RestorationMutation::DeviceFinishedConsolidation(consolidation),
                     ));
+                } else if self.restoration.tmp_waiting_confirm.remove(&consolidation) {
+                    // The key isn't saved yet, so there's nothing to record: the caller saves it
+                    // on seeing this.
                 } else {
                     return Err(Error::coordinator_invalid_message(
                         message.kind(),
@@ -1378,6 +1465,8 @@ pub enum RestorationError {
     NotEnoughShares,
     /// The restored wallet is already in the app
     AlreadyExists { key_name: String },
+    /// A device in the restoration already holds its share for a different wallet
+    HeldForAnotherWallet { device_id: DeviceId },
 }
 
 impl fmt::Display for RestorationError {
@@ -1390,6 +1479,10 @@ impl fmt::Display for RestorationError {
             RestorationError::AlreadyExists { key_name } => {
                 write!(f, "This wallet is already in the app as '{key_name}'")
             }
+            RestorationError::HeldForAnotherWallet { .. } => write!(
+                f,
+                "A device already holds its share for a different wallet than the one restored"
+            ),
         }
     }
 }

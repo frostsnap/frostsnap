@@ -1,11 +1,12 @@
 use common::TEST_ENCRYPTION_KEY;
 use frostsnap_core::coordinator::restoration::{
-    ConsolidateError, PendingConsolidation, RestorationMutation,
+    ConsolidateError, PendingConsolidation, RecoverShare, RestorationError, RestorationMutation,
 };
 use frostsnap_core::coordinator::{BeginKeygen, Mutation};
 use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::{
-    AccessStructureId, AccessStructureRef, EnterPhysicalId, KeyId, SymmetricKey, WireSignTask,
+    AccessStructureId, AccessStructureRef, DeviceId, EnterPhysicalId, KeyId, SymmetricKey,
+    WireSignTask,
 };
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -696,4 +697,196 @@ fn per_ref_consolidation_uses_each_wallets_own_key() {
         .coordinator
         .consolidate_pending_physical_backups(device_id, ref_b, key_b)
         .is_ok());
+}
+
+/// Makes a 2-of-3 wallet, then starts restoring it on a fresh coordinator from the first `entered`
+/// of its paper backups typed into fresh devices.
+fn restore_from_paper(
+    entered: usize,
+    env: &mut TestEnv,
+    rng: &mut ChaCha20Rng,
+) -> (
+    Run,
+    AccessStructureRef,
+    frostsnap_core::RestorationId,
+    Vec<DeviceId>,
+) {
+    let mut run = Run::start_after_keygen_and_nonces(3, 2, env, rng, 2, KeyPurpose::Test);
+    let access_structure_ref = run
+        .coordinator
+        .iter_keys()
+        .next()
+        .unwrap()
+        .access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    for device_id in run.device_set() {
+        let display_backup = run
+            .coordinator
+            .request_device_display_backup(device_id, access_structure_ref, TEST_ENCRYPTION_KEY)
+            .unwrap();
+        run.extend(display_backup);
+    }
+    run.run_until_finished(env, rng).unwrap();
+    let backups: Vec<_> = env.backups.values().map(|(_, b)| b.clone()).collect();
+
+    run.clear_coordinator();
+    let restoration_id = frostsnap_core::RestorationId::new(rng);
+    run.coordinator.start_restoring_key(
+        "Restored".to_string(),
+        None,
+        KeyPurpose::Test,
+        restoration_id,
+    );
+    let mut devices = vec![];
+    for backup in backups.into_iter().take(entered) {
+        let device_id = run.new_device(rng);
+        env.backup_to_enter.insert(device_id, backup);
+        let enter = run
+            .coordinator
+            .tell_device_to_load_physical_backup(EnterPhysicalId::new(rng), device_id);
+        run.extend(enter);
+        run.run_until_finished(env, rng).unwrap();
+        let phase = *env.physical_backups_entered.last().unwrap();
+        let save = run
+            .coordinator
+            .tell_device_to_save_physical_backup(phase, restoration_id);
+        run.extend(save);
+        run.run_until_finished(env, rng).unwrap();
+        devices.push(device_id);
+    }
+    (run, access_structure_ref, restoration_id, devices)
+}
+
+#[test]
+fn a_paper_device_confirms_a_restore_before_it_is_saved() {
+    let mut rng = ChaCha20Rng::from_seed([44u8; 32]);
+    let mut env = TestEnv::default();
+    let (mut run, access_structure_ref, restoration_id, devices) =
+        restore_from_paper(2, &mut env, &mut rng);
+
+    let state = run
+        .coordinator
+        .get_restoration_state(restoration_id)
+        .unwrap();
+    assert_eq!(state.devices_to_confirm(), devices);
+    let confirm = run
+        .coordinator
+        .tell_device_to_confirm_recovery(restoration_id, devices[0]);
+    run.extend(confirm);
+    run.run_until_finished(&mut env, &mut rng).unwrap();
+
+    let share_index = state.access_structure.held_shares[0]
+        .held_share
+        .share_image
+        .index;
+    assert!(run
+        .device(devices[0])
+        .get_encrypted_share(access_structure_ref, share_index)
+        .is_some());
+
+    let restored = run
+        .coordinator
+        .finish_restoring(restoration_id, TEST_ENCRYPTION_KEY, &mut rng)
+        .unwrap();
+    assert_eq!(restored, access_structure_ref);
+
+    // The save still queues the confirmed device, and it answers that it's already done.
+    for &device_id in &devices {
+        let consolidate = run
+            .coordinator
+            .consolidate_pending_physical_backups(device_id, restored, TEST_ENCRYPTION_KEY)
+            .unwrap();
+        run.extend(consolidate);
+    }
+    run.run_until_finished(&mut env, &mut rng).unwrap();
+    for &device_id in &devices {
+        assert!(run
+            .coordinator
+            .pending_physical_consolidations(device_id)
+            .is_empty());
+    }
+}
+
+#[test]
+fn a_device_that_held_its_share_vouches_for_a_restore() {
+    let mut rng = ChaCha20Rng::from_seed([45u8; 32]);
+    let mut env = TestEnv::default();
+    let (mut run, _, restoration_id, devices) = restore_from_paper(1, &mut env, &mut rng);
+    let typed_index = run
+        .coordinator
+        .get_restoration_state(restoration_id)
+        .unwrap()
+        .access_structure
+        .held_shares[0]
+        .held_share
+        .share_image
+        .index;
+    let (holder, held_share) = run
+        .device_set()
+        .into_iter()
+        .filter(|device_id| !devices.contains(device_id))
+        .find_map(|device_id| {
+            let held_share = run.device(device_id).held_shares().next()?;
+            (held_share.share_image.index != typed_index).then_some((device_id, held_share))
+        })
+        .unwrap();
+    run.coordinator
+        .add_recovery_share_to_restoration(
+            restoration_id,
+            &RecoverShare {
+                held_by: holder,
+                held_share,
+            },
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+
+    let state = run
+        .coordinator
+        .get_restoration_state(restoration_id)
+        .unwrap();
+    assert!(state.is_restorable());
+    assert!(state.devices_to_confirm().is_empty());
+}
+
+#[test]
+fn finishing_refuses_a_key_a_held_share_says_is_another_wallet() {
+    let mut rng = ChaCha20Rng::from_seed([46u8; 32]);
+    let mut env = TestEnv::default();
+    let mut run = Run::start_after_keygen_and_nonces(3, 2, &mut env, &mut rng, 2, KeyPurpose::Test);
+    let device_id = *run.device_set().iter().next().unwrap();
+    let held_share = run.device(device_id).held_shares().next().unwrap();
+
+    run.clear_coordinator();
+    let restoration_id = frostsnap_core::RestorationId::new(&mut rng);
+    // With a threshold of 1 the device's share alone makes a key, but not the wallet it's in.
+    run.coordinator.start_restoring_key(
+        "Restored".to_string(),
+        Some(1),
+        KeyPurpose::Test,
+        restoration_id,
+    );
+    run.coordinator
+        .add_recovery_share_to_restoration(
+            restoration_id,
+            &RecoverShare {
+                held_by: device_id,
+                held_share,
+            },
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+    assert!(run
+        .coordinator
+        .get_restoration_state(restoration_id)
+        .unwrap()
+        .is_restorable());
+
+    assert!(matches!(
+        run.coordinator
+            .finish_restoring(restoration_id, TEST_ENCRYPTION_KEY, &mut rng),
+        Err(RestorationError::HeldForAnotherWallet { device_id: refused }) if refused == device_id
+    ));
 }
