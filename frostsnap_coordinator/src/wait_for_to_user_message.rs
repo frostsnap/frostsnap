@@ -7,6 +7,7 @@ use crate::UiProtocol;
 pub struct WaitForToUserMessage<F> {
     callback: F,
     cancel_on_disconnected: BTreeSet<DeviceId>,
+    cancellable: bool,
     finished: Option<bool>,
     sender: Option<sync::mpsc::SyncSender<bool>>,
 }
@@ -20,11 +21,26 @@ impl<F> WaitForToUserMessage<F> {
             Self {
                 callback,
                 cancel_on_disconnected: devices.into_iter().collect(),
+                cancellable: false,
                 finished: None,
                 sender: Some(sender),
             },
             recv,
         )
+    }
+
+    /// Lets the user's cancel end the wait. It's off by default because a cancel reaches every
+    /// protocol, including waits that run in the background.
+    pub fn cancellable(mut self) -> Self {
+        self.cancellable = true;
+        self
+    }
+
+    fn finish(&mut self, success: bool) {
+        self.finished.get_or_insert(success);
+        if let Some(sender) = self.sender.take() {
+            sender.send(success).unwrap();
+        }
     }
 }
 
@@ -42,22 +58,22 @@ where
         }
     }
 
+    fn cancel(&mut self) {
+        if self.cancellable {
+            self.finish(false);
+        }
+    }
+
     fn disconnected(&mut self, id: frostsnap_core::DeviceId) {
         if self.cancel_on_disconnected.contains(&id) {
-            self.finished.get_or_insert(false);
-            if let Some(sender) = self.sender.take() {
-                sender.send(false).unwrap();
-            }
+            self.finish(false);
         }
     }
 
     fn process_to_user_message(&mut self, message: CoordinatorToUserMessage) -> bool {
         let res = (self.callback)(message);
         if res {
-            self.finished.get_or_insert(true);
-            if let Some(sender) = self.sender.take() {
-                sender.send(true).unwrap();
-            }
+            self.finish(true);
         }
         res
     }
