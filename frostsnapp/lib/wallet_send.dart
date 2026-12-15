@@ -679,11 +679,14 @@ class _WalletSendPageState extends State<WalletSendPage> {
 
   void recipientDone(BuildContext context) async {
     // Hardcoded recipient index for now - since only 1 recipient is supported.
-    final submitOkay = addrController.submit(0);
-    if (!submitOkay) {
-      // So that we see the address input error.
-      setState(() {});
-      return;
+    switch (addrController.submit(0)) {
+      case RecipientInvalid():
+        // So that we see the address input error.
+        setState(() {});
+        return;
+      case RecipientApplied(:final uriAmount?):
+        amountController.amount = uriAmount;
+      case RecipientApplied() || RecipientUnchanged():
     }
     if (state.feerate() == null) {
       final feerate = await showFeeRateDialog(context);
