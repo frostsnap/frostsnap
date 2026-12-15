@@ -29,6 +29,8 @@ pub struct SigningDispatcher {
     pub sink: Box<dyn crate::Sink<SigningState>>,
     pub aborted: Option<String>,
     pub connected_but_need_request: BTreeSet<DeviceId>,
+    /// Devices it waits to ask that haven't answered a nonce top-up in time
+    not_responding: BTreeSet<DeviceId>,
     pub outbox_to_devices: Vec<CoordinatorSendMessage>,
     commands: Receiver<DispatcherCommand>,
 }
@@ -73,6 +75,7 @@ impl SigningDispatcher {
             sink,
             aborted: None,
             connected_but_need_request: Default::default(),
+            not_responding: Default::default(),
             outbox_to_devices: Default::default(),
             commands,
         };
@@ -84,22 +87,38 @@ impl SigningDispatcher {
     }
 
     pub fn emit_state(&mut self) {
+        let waiting = |devices: &BTreeSet<DeviceId>| match self.is_complete() {
+            Some(_) => vec![],
+            None => devices.iter().cloned().collect(),
+        };
         let state = SigningState {
             session_id: self.session_id,
             got_shares: self.got_signatures.iter().cloned().collect(),
             needed_from: self.targets.iter().cloned().collect(),
             finished_signatures: self.finished_signatures.clone(),
             aborted: self.aborted.clone(),
-            connected_but_need_request: match self.is_complete() {
-                Some(_) => vec![],
-                None => self.connected_but_need_request.iter().cloned().collect(),
-            },
+            connected_but_need_request: waiting(&self.connected_but_need_request),
+            not_responding: waiting(&self.not_responding),
         };
         self.sink.send(state);
     }
 
+    /// Takes in the devices that haven't answered a nonce top-up in time. It can't ask them to
+    /// sign until they answer or are plugged back in. Returns whether that changed which of the
+    /// devices it waits to ask are stuck, so the state needs sending again.
+    pub fn set_not_responding(&mut self, devices: BTreeSet<DeviceId>) -> bool {
+        let stuck: BTreeSet<_> = devices
+            .intersection(&self.connected_but_need_request)
+            .copied()
+            .collect();
+        let changed = stuck != self.not_responding;
+        self.not_responding = stuck;
+        changed
+    }
+
     fn send_sign_request(&mut self, sign_req: RequestDeviceSign) {
         if self.connected_but_need_request.remove(&sign_req.device_id) {
+            self.not_responding.remove(&sign_req.device_id);
             self.outbox_to_devices.push(
                 CoordinatorSend::from(sign_req)
                     .try_into()
@@ -129,6 +148,10 @@ impl UiProtocol for SigningDispatcher {
                         return false;
                     }
                     if self.got_signatures.insert(from) {
+                        // A share can come from a device that was waiting to be asked, such as
+                        // one that signed before its session was reopened.
+                        self.connected_but_need_request.remove(&from);
+                        self.not_responding.remove(&from);
                         self.emit_state()
                     }
                 }
@@ -152,6 +175,7 @@ impl UiProtocol for SigningDispatcher {
 
     fn disconnected(&mut self, device_id: DeviceId) {
         self.connected_but_need_request.remove(&device_id);
+        self.not_responding.remove(&device_id);
         self.emit_state();
     }
 
@@ -227,6 +251,9 @@ pub struct SigningState {
     pub finished_signatures: Option<Vec<EncodedSignature>>,
     pub aborted: Option<String>,
     pub connected_but_need_request: Vec<DeviceId>,
+    /// Devices it waits to ask that haven't answered a nonce top-up in time. Unplugging one and
+    /// plugging it back in lets it be asked.
+    pub not_responding: Vec<DeviceId>,
 }
 
 #[cfg(test)]
@@ -271,6 +298,25 @@ mod tests {
             Box::new(recorded.clone()),
         );
         (dispatcher, commands, recorded)
+    }
+
+    #[test]
+    fn a_device_that_signed_is_no_longer_waited_on() {
+        let (mut dispatcher, _commands, states) = dispatcher();
+        dispatcher.connected(DEVICE, DeviceMode::Ready);
+        assert!(dispatcher.set_not_responding([DEVICE].into()));
+
+        dispatcher.process_to_user_message(CoordinatorToUserMessage::Signing(
+            CoordinatorToUserSigningMessage::GotShare {
+                from: DEVICE,
+                session_id: SESSION,
+            },
+        ));
+
+        let state = states.last();
+        assert_eq!(state.got_shares, [DEVICE]);
+        assert!(state.connected_but_need_request.is_empty());
+        assert!(state.not_responding.is_empty());
     }
 
     #[test]

@@ -789,9 +789,10 @@ fn nonces_available_should_heal_itself_when_outcome_of_sign_request_is_ambigious
         "canceling should not reclaim ambiguous nonces"
     );
 
-    // now we simulate reconnecting the device. The coordinator should recognise once of its nonce
-    // streams has less nonces than usual and reset that stream. Since the device never signed the
-    // request it should happily reset the stream to what it was before.
+    // now we simulate reconnecting the device. The coordinator should recognise one of its nonce
+    // streams has less nonces than usual and the device should top it back up. It tops it up past
+    // the ambiguous nonces rather than handing them out again: it can't tell a request it never got
+    // from one it signed before its state was rolled back.
     run.extend(run.coordinator.maybe_request_nonce_replenishment(
         &BTreeSet::from([device_id]),
         1,

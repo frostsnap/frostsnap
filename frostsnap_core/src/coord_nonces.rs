@@ -12,6 +12,14 @@ impl NonceCache {
         device_id: DeviceId,
         new_segment: NonceStreamSegment,
     ) -> Result<bool, NonceSegmentIncompatible> {
+        // An empty segment adds nothing, and an overflowing one can't be added. Neither may leave
+        // an empty entry behind, since the mutation log records only a change.
+        new_segment
+            .index_after_last()
+            .ok_or(NonceSegmentIncompatible::Overflows)?;
+        if new_segment.nonces.is_empty() {
+            return Ok(false);
+        }
         let nonce_segments = self.by_device.entry(device_id).or_default();
 
         let segment = nonce_segments
@@ -30,12 +38,17 @@ impl NonceCache {
         device_id: DeviceId,
         new_segment: &NonceStreamSegment,
     ) -> Result<(), NonceSegmentIncompatible> {
-        match self.by_device.get(&device_id) {
-            Some(device_segments) => match device_segments.get(&new_segment.stream_id) {
-                Some(segment) => segment.check_can_extend(new_segment),
-                None => Ok(()),
-            },
-            None => Ok(()),
+        let segment = self
+            .by_device
+            .get(&device_id)
+            .and_then(|device_segments| device_segments.get(&new_segment.stream_id));
+        match segment {
+            Some(segment) => segment.check_can_extend(new_segment),
+            // A new stream takes any segment that doesn't overflow.
+            None => new_segment
+                .index_after_last()
+                .map(|_| ())
+                .ok_or(NonceSegmentIncompatible::Overflows),
         }
     }
 

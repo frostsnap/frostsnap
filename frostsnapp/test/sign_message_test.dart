@@ -8,6 +8,7 @@ import 'package:frostsnap/sign_message.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/broadcast.dart';
 import 'package:frostsnap/src/rust/api/coordinator.dart';
+import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/device_colors.dart';
 import 'package:frostsnap/src/rust/api/signer_selection.dart';
@@ -23,12 +24,19 @@ final _accessStructureRef = AccessStructureRef(
   accessStructureId: AccessStructureId(field0: _bytes(3)),
 );
 
-SigningState _state({String? aborted}) => SigningState(
+final _device = DeviceId(field0: U8Array33(Uint8List(33)..[0] = 1));
+
+SigningState _state({
+  String? aborted,
+  List<DeviceId> neededFrom = const [],
+  List<DeviceId> notResponding = const [],
+}) => SigningState(
   sessionId: _session,
   gotShares: const [],
-  neededFrom: const [],
+  neededFrom: neededFrom,
   aborted: aborted,
   connectedButNeedRequest: const [],
+  notResponding: notResponding,
 );
 
 class _FakeBroadcast implements BehaviorBroadcastSigningState {
@@ -90,8 +98,11 @@ class _FakeSelection implements SignerSelection {
   @override
   List<SignerRow> rows() => const [];
 
+  /// The signers chosen. A tap on a signer's row changes it.
+  var chosen = <DeviceId>[];
+
   @override
-  List<DeviceId> selected() => const [];
+  List<DeviceId> selected() => chosen;
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -119,7 +130,7 @@ class _FakeCoordinator implements Coordinator {
 
   @override
   SignerSelection signerSelection({required AccessStructure accessStructure}) =>
-      _FakeSelection();
+      _selection;
 
   @override
   Future<SigningSessionHandle> startSigning({
@@ -131,6 +142,13 @@ class _FakeCoordinator implements Coordinator {
     starts.add(start);
     return start.future;
   }
+
+  // Every device already has the nonces, so nothing is prepared before signing.
+  @override
+  Future<Preparing?> prepareDevices({
+    required List<DeviceId> devices,
+    required int nonces,
+  }) async => null;
 
   @override
   Stream<DeviceListUpdate> subDeviceEvents() => Stream.value(
@@ -145,6 +163,9 @@ class _FakeCoordinator implements Coordinator {
       null;
 
   @override
+  String? getDeviceName({required DeviceId id}) => 'Alpha';
+
+  @override
   Future<void> cancelSignSession({required SignSessionId ssid}) async =>
       forgotten.add(ssid);
 
@@ -152,6 +173,7 @@ class _FakeCoordinator implements Coordinator {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+final _selection = _FakeSelection();
 final _coordinator = _FakeCoordinator();
 
 // A record, so awaiting the dialog's opening doesn't also await its result.
@@ -222,6 +244,7 @@ void main() {
   setUp(() {
     _coordinator.forgotten.clear();
     _coordinator.starts.clear();
+    _selection.chosen = [];
   });
 
   testWidgets('a second press before the next frame starts no second session', (
@@ -233,6 +256,41 @@ void main() {
     await tester.tap(find.text('Submit'));
 
     expect(_coordinator.starts, hasLength(1));
+  });
+
+  testWidgets(
+    'a signer changed in the same batch of pointer events as Submit signs nothing',
+    (tester) async {
+      await _openForm(tester);
+
+      final submit = tester.getCenter(find.text('Submit'));
+      tester.binding.handlePointerEvent(PointerDownEvent(position: submit));
+      tester.binding.handlePointerEvent(PointerUpEvent(position: submit));
+      // What a tap on a signer's row does, before anything Submit awaited has run.
+      _selection.chosen = [_device];
+      await _settle(tester);
+
+      expect(_coordinator.starts, isEmpty);
+    },
+  );
+
+  testWidgets('Back while the session starts leaves the form alone', (
+    tester,
+  ) async {
+    await _openForm(tester);
+    await tester.tap(find.text('Submit'));
+    await tester.pump();
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(SignMessageForm), findsOneWidget);
+
+    final handle = _FakeHandle();
+    _coordinator.starts.single.complete(handle);
+    handle.states.add(_state());
+    await _settle(tester);
+    expect(handle.cancelled, 0);
+    expect(find.text('plug in each device'), findsOneWidget);
   });
 
   testWidgets(
@@ -268,6 +326,21 @@ void main() {
       expect(_coordinator.forgotten, isEmpty);
     },
   );
+
+  testWidgets('says when a device hasn\'t answered its nonce top-up', (
+    tester,
+  ) async {
+    final handle = _FakeHandle();
+    await _show(tester, handle);
+
+    handle.states.add(_state(neededFrom: [_device], notResponding: [_device]));
+    await _settle(tester);
+
+    expect(
+      find.text("Alpha isn't responding. Unplug it and plug it back in."),
+      findsOneWidget,
+    );
+  });
 
   testWidgets('dismissing the dialog discards its session', (tester) async {
     final handle = _FakeHandle();

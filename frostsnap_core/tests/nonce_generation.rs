@@ -29,7 +29,7 @@ fn test_nonce_generation_deterministic() {
 
     // Generate 3 nonces using a NonceJobBatch with a single job
     let task = slot_value.nonce_task(None, 3);
-    let mut batch = NonceJobBatch::new(vec![task]);
+    let mut batch = NonceJobBatch::new(vec![task], None);
     batch.run_until_finished(&mut device_hmac);
     let segments = batch.into_segments();
     assert_eq!(segments.len(), 1, "Should have exactly one segment");

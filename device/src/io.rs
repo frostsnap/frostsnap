@@ -93,6 +93,8 @@ where
         Ok(())
     }
 
+    /// Never inlined: it keeps each serial message's decode out of `DeviceLoop::poll`'s frame.
+    #[inline(never)]
     pub fn receive(&mut self) -> Option<Result<ReceiveSerial<D>, bincode::error::DecodeError>>
     where
         ReceiveSerial<D>: bincode::Decode<()>,

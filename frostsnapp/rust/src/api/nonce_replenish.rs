@@ -1,16 +1,20 @@
-use std::collections::HashSet;
-
-use crate::{frb_generated::StreamSink, sink_wrap::SinkWrap};
-use anyhow::Result;
+use super::broadcast::BehaviorBroadcast;
 use flutter_rust_bridge::frb;
 pub use frostsnap_coordinator::nonce_replenish::NonceReplenishState;
-use frostsnap_core::{coordinator::NonceReplenishRequest, DeviceId};
+use frostsnap_coordinator::nonce_replenish::StopPreparing;
+use frostsnap_core::DeviceId;
+use frostsnapp_macros::broadcast_handle;
 
 #[frb(mirror(NonceReplenishState), unignore)]
 pub struct _NonceReplenishState {
-    pub devices: HashSet<DeviceId>,
-    pub completed_streams: u32,
-    pub total_streams: u32,
+    pub devices: Vec<DeviceId>,
+    pub ready: Vec<DeviceId>,
+    pub working: Vec<DeviceId>,
+    pub unplugged: Vec<DeviceId>,
+    pub short: Vec<DeviceId>,
+    pub held: Vec<DeviceId>,
+    pub not_responding: Vec<DeviceId>,
+    pub unnamed: Vec<DeviceId>,
     pub abort: bool,
 }
 
@@ -21,36 +25,36 @@ impl NonceReplenishState {
 }
 
 impl super::coordinator::Coordinator {
+    /// Tops up whichever of `devices` can't yet sign something that takes `nonces`, behind
+    /// "Preparing signature…". `None` when every device can sign it now. Preparing is under way
+    /// when this returns, so stopping it through what it returns always reaches it.
+    pub fn prepare_devices(&self, devices: Vec<DeviceId>, nonces: u32) -> Option<Preparing> {
+        let state = BehaviorBroadcast::empty();
+        let stop = self
+            .0
+            .prepare_devices(devices.into_iter().collect(), nonces, state.clone())?;
+        Some(Preparing { state, stop })
+    }
+}
+
+/// "Preparing signature…" under way. Dropping it stops that preparation, and nothing else, if it
+/// is still running.
+pub struct Preparing {
+    state: BehaviorBroadcast<NonceReplenishState>,
+    stop: StopPreparing,
+}
+
+impl Preparing {
     #[frb(sync)]
-    pub fn create_nonce_request(&self, devices: Vec<DeviceId>) -> NonceRequest {
-        NonceRequest {
-            inner: self
-                .0
-                .nonce_replenish_request(devices.into_iter().collect()),
-        }
-    }
-
-    pub fn replenish_nonces(
-        &self,
-        nonce_request: NonceRequest,
-        devices: Vec<DeviceId>,
-        event_stream: StreamSink<NonceReplenishState>,
-    ) -> Result<()> {
-        self.0.replenish_nonces(
-            nonce_request.inner,
-            devices.into_iter().collect(),
-            SinkWrap(event_stream),
-        )
+    pub fn sub_state(&self) -> NonceReplenishStateBcast {
+        NonceReplenishStateBcast::new(self.state.clone())
     }
 }
 
-pub struct NonceRequest {
-    inner: NonceReplenishRequest,
-}
-
-impl NonceRequest {
-    #[frb(sync)]
-    pub fn some_nonces_requested(&self) -> bool {
-        self.inner.some_nonces_requested()
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        self.stop.stop();
     }
 }
+
+broadcast_handle! { pub struct NonceReplenishStateBcast(pub BehaviorBroadcast<NonceReplenishState>); }

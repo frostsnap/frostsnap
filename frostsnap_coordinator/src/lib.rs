@@ -8,6 +8,7 @@ pub mod firmware_upgrade;
 pub mod genuine_check;
 pub mod keygen;
 pub mod nonce_replenish;
+pub mod nonce_topup;
 mod serial_port;
 pub mod signing;
 mod ui_protocol;

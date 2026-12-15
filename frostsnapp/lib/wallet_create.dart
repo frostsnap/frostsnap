@@ -17,11 +17,8 @@ import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/src/rust/api/bitcoin.dart';
 import 'package:frostsnap/src/rust/api/keygen.dart';
 import 'package:frostsnap/src/rust/api/name.dart';
-import 'package:frostsnap/src/rust/api/nonce_replenish.dart';
-import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/stream_ext.dart';
 import 'package:frostsnap/theme.dart';
-import 'package:rxdart/rxdart.dart';
 import 'global.dart';
 import 'fullscreen_dialog_scaffold.dart';
 import 'device_setup_step.dart';
@@ -60,9 +57,6 @@ class WalletCreateController extends ChangeNotifier {
   final _nameController = TextEditingController();
   String? _nameError;
   final DeviceSetupController _deviceSetup = DeviceSetupController();
-
-  bool _hasAutoAdvanced = false;
-  ValueStream<NonceReplenishState>? _nonceStream;
 
   KeyGenState? _keygenState;
   FullscreenActionDialogController? _keygenController;
@@ -374,7 +368,6 @@ class WalletCreateController extends ChangeNotifier {
     WalletCreateStep.name =>
       _nameError == null && _nameController.value.text.isNotEmpty,
     WalletCreateStep.devices => _deviceSetup.ready,
-    WalletCreateStep.nonceReplenish => false, // Auto-advances, no manual next
     WalletCreateStep.threshold =>
       allWalletDevicesConnected &&
           _form.threshold != null &&
@@ -396,23 +389,13 @@ class WalletCreateController extends ChangeNotifier {
   /// Does additional checks (maybe) and tries to populate the _form.
   Future<bool> _handleNext(BuildContext context) async {
     _isAnimationForward = true;
-    // Skip canGoNext check for nonceReplenish since it auto-advances
-    if (_step != WalletCreateStep.nonceReplenish && !canGoNext) return false;
+    if (!canGoNext) return false;
     switch (_step) {
       case WalletCreateStep.name:
         _form.name = _nameController.text.trim();
         return true;
       case WalletCreateStep.devices:
-        final devices = _deviceSetup.confirm().toList();
-        final nonceRequest = await coord.createNonceRequest(devices: devices);
-        if (nonceRequest.someNoncesRequested()) {
-          _nonceStream = coord
-              .replenishNonces(nonceRequest: nonceRequest, devices: devices)
-              .toBehaviorSubject();
-          _hasAutoAdvanced = false;
-        }
-        return true;
-      case WalletCreateStep.nonceReplenish:
+        _deviceSetup.confirm();
         return true;
       case WalletCreateStep.threshold:
         // Keygen is driven by `_WalletCreatePageState._beginThresholdKeygen`
@@ -457,18 +440,7 @@ class WalletCreateController extends ChangeNotifier {
       return;
     }
 
-    WalletCreateStep? nextStep;
-    if (_step == WalletCreateStep.devices) {
-      if (_nonceStream == null) {
-        nextStep = WalletCreateStep.threshold;
-      } else {
-        nextStep = WalletCreateStep.nonceReplenish;
-      }
-    } else if (_step == WalletCreateStep.nonceReplenish) {
-      nextStep = WalletCreateStep.threshold;
-    } else {
-      nextStep = WalletCreateStep.values.elementAtOrNull(_step.index + 1);
-    }
+    final nextStep = WalletCreateStep.values.elementAtOrNull(_step.index + 1);
 
     if (nextStep != null) {
       if (nextStep == WalletCreateStep.threshold) {
@@ -492,21 +464,7 @@ class WalletCreateController extends ChangeNotifier {
   void back(context) {
     if (!_handleBack(context)) return;
 
-    WalletCreateStep? prevStep;
-    if (_step == WalletCreateStep.threshold ||
-        _step == WalletCreateStep.nonceReplenish) {
-      // Skip nonce step on the way back since nonce generation is automatic
-      // and shouldn't be re-shown. Clear the stream so it can be re-generated.
-      prevStep = WalletCreateStep.devices;
-      if (_step == WalletCreateStep.nonceReplenish && _nonceStream != null) {
-        coord.cancelProtocol();
-      }
-      _nonceStream = null;
-      _hasAutoAdvanced = false;
-    } else {
-      final prevIndex = _step.index - 1;
-      prevStep = WalletCreateStep.values.elementAtOrNull(prevIndex);
-    }
+    final prevStep = WalletCreateStep.values.elementAtOrNull(_step.index - 1);
 
     if (prevStep != null) {
       _step = prevStep;
@@ -525,14 +483,12 @@ class WalletCreateController extends ChangeNotifier {
       1 => 'Continue with 1 device',
       final n => 'Continue with $n devices',
     },
-    WalletCreateStep.nonceReplenish => null,
     WalletCreateStep.threshold => 'Generate keys',
   };
 
   String get title => switch (_step) {
     WalletCreateStep.name => 'Name wallet',
     WalletCreateStep.devices => 'Add devices',
-    WalletCreateStep.nonceReplenish => "Preparing devices",
     WalletCreateStep.threshold => 'Choose threshold',
   };
 
@@ -540,12 +496,11 @@ class WalletCreateController extends ChangeNotifier {
     WalletCreateStep.name => 'Choose a name for this wallet',
     WalletCreateStep.devices =>
       'Connect all devices you want to hold a key in "${form.name ?? ''}".\nGive each a name you will recognise later.',
-    WalletCreateStep.nonceReplenish => '',
     WalletCreateStep.threshold => '',
   };
 }
 
-enum WalletCreateStep { name, devices, nonceReplenish, threshold }
+enum WalletCreateStep { name, devices, threshold }
 
 /// Shows a fullscreen dialog instructing the user to unplug all currently
 /// connected devices. Returns when every device that was connected at call
@@ -938,74 +893,12 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
     ),
   );
 
-  void _resetNonceReplenishStep() {
-    coord.cancelProtocol();
-    _controller._nonceStream = null;
-    _controller._step = WalletCreateStep.devices;
-    _controller.notifyListeners();
-  }
-
-  Widget buildNonceReplenish(BuildContext context) {
-    final theme = Theme.of(context);
-
-    // Use the pre-initialized stream
-    final stream = _controller._nonceStream;
-    if (stream == null) {
-      // This shouldn't happen as we skip the step when no nonces are needed
-      // But if it does, auto-advance immediately
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_controller._hasAutoAdvanced) {
-          _controller._hasAutoAdvanced = true;
-          _controller.next(context);
-        }
-      });
-      return SliverToBoxAdapter(
-        child: Padding(
-          padding: EdgeInsets.symmetric(vertical: 32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              CircularProgressIndicator(),
-              SizedBox(height: 24),
-              Text('Initializing...', style: theme.textTheme.bodyLarge),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return SliverToBoxAdapter(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 32),
-        child: NonceReplenishIndicator(
-          stream: stream,
-          onTerminal: (terminal) {
-            switch (terminal) {
-              case NonceReplenishCompleted():
-                if (mounted && !_controller._hasAutoAdvanced) {
-                  _controller._hasAutoAdvanced = true;
-                  _controller.next(context);
-                }
-                break;
-              case NonceReplenishAborted():
-              case NonceReplenishFailed():
-                if (mounted) _resetNonceReplenishStep();
-                break;
-            }
-          },
-        ),
-      ),
-    );
-  }
-
   Widget buildBody(BuildContext context) {
     switch (_controller.step) {
       case WalletCreateStep.name:
         return buildWalletNameBody(context);
       case WalletCreateStep.devices:
         return buildDevicesBody(context);
-      case WalletCreateStep.nonceReplenish:
-        return buildNonceReplenish(context);
       case WalletCreateStep.threshold:
         return buildThresholdBody(context);
     }
@@ -1032,43 +925,40 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
       duration: Durations.medium4,
       reverseDuration: Duration.zero,
       body: buildBody(context),
-      footer: _controller.step == WalletCreateStep.nonceReplenish
-          ? null
-          : Column(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 16,
-              children: [
-                if (SettingsContext.of(context)?.settings.isInDeveloperMode() ??
-                    false)
-                  NetworkAdvancedOptions(
-                    selected: _controller.form.network,
-                    onChanged: _controller.setNetwork,
-                  ),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: FilledButton(
-                    onPressed:
-                        !_controller.canGoNext ||
-                            (_controller.step == WalletCreateStep.threshold &&
-                                _keygenInFlight)
-                        ? null
-                        : () {
-                            if (_controller.step ==
-                                WalletCreateStep.threshold) {
-                              _beginThresholdKeygen(context);
-                            } else {
-                              _controller.next(context);
-                            }
-                          },
-                    child: Text(
-                      _controller.nextText ?? 'Next',
-                      softWrap: false,
-                      overflow: TextOverflow.fade,
-                    ),
-                  ),
-                ),
-              ],
+      footer: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 16,
+        children: [
+          if (SettingsContext.of(context)?.settings.isInDeveloperMode() ??
+              false)
+            NetworkAdvancedOptions(
+              selected: _controller.form.network,
+              onChanged: _controller.setNetwork,
             ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: FilledButton(
+              onPressed:
+                  !_controller.canGoNext ||
+                      (_controller.step == WalletCreateStep.threshold &&
+                          _keygenInFlight)
+                  ? null
+                  : () {
+                      if (_controller.step == WalletCreateStep.threshold) {
+                        _beginThresholdKeygen(context);
+                      } else {
+                        _controller.next(context);
+                      }
+                    },
+              child: Text(
+                _controller.nextText ?? 'Next',
+                softWrap: false,
+                overflow: TextOverflow.fade,
+              ),
+            ),
+          ),
+        ],
+      ),
     );
 
     return PopScope(

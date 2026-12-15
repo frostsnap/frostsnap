@@ -127,7 +127,7 @@ impl DeviceList {
             DeviceChange::NeedsName { id } => {
                 self.append(id);
             }
-            DeviceChange::Registered { id, name } => {
+            DeviceChange::Registered { id, name, .. } => {
                 let index = self.index_of(id);
                 let connected = self
                     .connected
@@ -264,6 +264,7 @@ mod test {
         list.consume_manager_event(DeviceChange::Registered {
             id: A,
             name: name.to_string(),
+            port: "usb0".into(),
         });
     }
 

@@ -5,7 +5,6 @@ import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/device_action_upgrade.dart'
     show DeviceActionUpgradeController;
 import 'package:frostsnap/fullscreen_dialog_scaffold.dart';
-import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/restoration/candidate_ready_view.dart';
 import 'package:frostsnap/restoration/enter_backup_view.dart';
 import 'package:frostsnap/restoration/enter_device_name_view.dart';
@@ -259,7 +258,6 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
       EnterRestorationDetailsStage() => _walletNameStep(),
       EnterThresholdStage() => _thresholdStep(),
       EnterDeviceNameStage() => _deviceNameStep(),
-      GeneratingNoncesStage() => _generatingNoncesStep(),
       CompletingDeviceShareEnrollmentStage() => _step(
         stepKey: 'completingDeviceShareEnrollment',
         title: 'Completing enrollment...',
@@ -451,27 +449,6 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
         _canSubmitDeviceName
             ? () => _deviceNameKey.currentState?.submit()
             : null,
-      ),
-    );
-  }
-
-  MultiStepDialogScaffold _generatingNoncesStep() {
-    final stream = _ctrl.nonceStream;
-    return _step(
-      stepKey: 'generatingNonces',
-      title: 'Preparing Device',
-      body: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 32),
-        child: stream == null
-            ? const Center(child: CircularProgressIndicator())
-            : NonceReplenishIndicator(
-                stream: stream,
-                onTerminal: _ctrl.onNonceTerminal,
-              ),
-      ),
-      footer: Align(
-        alignment: Alignment.centerRight,
-        child: TextButton(onPressed: _ctrl.back, child: const Text('Cancel')),
       ),
     );
   }

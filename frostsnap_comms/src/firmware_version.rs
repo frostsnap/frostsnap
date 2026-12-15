@@ -61,6 +61,7 @@ impl VersionNumber {
             upgrade_digest_no_sig: *self > V0_0_1,
             check_backup: *self >= V0_3_0,
             genuine_check: *self > V0_4_0,
+            nonce_request_ids: *self > V0_4_0,
         }
     }
 }
@@ -73,6 +74,11 @@ pub struct FirmwareFeatures {
     pub check_backup: bool,
     /// Device answers `CoordinatorSendBody::GenuineCheck`
     pub genuine_check: bool,
+    /// Device answers `OpenNonceStreams2` with a `NonceResponse2` that echoes its request id.
+    /// A development build from before the flag has a digest the app doesn't know, so it counts
+    /// as having the flag. It ignores `OpenNonceStreams2`, which it can't decode, so the app sees
+    /// it as not responding until it's flashed with current firmware.
+    pub nonce_request_ids: bool,
 }
 
 impl FirmwareFeatures {
@@ -81,6 +87,7 @@ impl FirmwareFeatures {
             upgrade_digest_no_sig: true,
             check_backup: true,
             genuine_check: true,
+            nonce_request_ids: true,
         }
     }
 }
@@ -147,6 +154,12 @@ mod test {
         let registered = KNOWN_FIRMWARE_VERSIONS.len();
         let superseded = EARLIEST_ACCEPTABLE.versions_before().count();
         assert!(registered <= superseded + 1);
+    }
+
+    #[test]
+    fn firmware_up_to_v0_4_0_gets_nonce_requests_without_an_id() {
+        assert!(!VersionNumber::new(0, 4, 0).features().nonce_request_ids);
+        assert!(VersionNumber::new(0, 4, 1).features().nonce_request_ids);
     }
 
     #[test]

@@ -8,10 +8,11 @@ use super::broadcast::Broadcast;
 use super::transaction::UnitBcast;
 use crate::coordinator::{SignerDevice, Signers};
 
-/// A device's nonces change only through what this app does: starting a signing session reserves
-/// them, and keygen, recovery and a device's signing replies replenish them. Each of those runs on
-/// a screen that can't be open over the one that made the selection, and names and share indices
-/// don't change for that screen's lifetime either, so the signers are read once, when the
+/// A device short of nonces tops up before it signs, so a signer's limit, and the cap on inputs
+/// it sets, is what it will have then: a full stream, unless unfinished signing holds every
+/// stream it has. Only starting a signing session takes nonces, and none can start over a screen
+/// holding a selection. Top-ups in the background only add them, and names and share indices
+/// don't change for the lifetime of such a screen either, so the signers are read once, when the
 /// selection is made.
 pub struct SignerSelection {
     signers: Signers,

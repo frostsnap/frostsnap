@@ -35,9 +35,11 @@ class NonceLimitWarning extends StatelessWidget {
           maxInputs: maxInputs,
           spendable: spendable,
           total: total,
-          hasPendingSessions: coord
-              .activeSigningSessions(keyId: keyId)
-              .isNotEmpty,
+          // A device tops up a full stream before it signs, so unfinished signing lowers the
+          // cap only by holding every stream the devices have, which leaves them none.
+          hasPendingSessions:
+              maxInputs == 0 &&
+              coord.activeSigningSessions(keyId: keyId).isNotEmpty,
         ),
       ),
     );

@@ -532,6 +532,7 @@ impl<'a> DeviceLoop<'a> {
                         core_message,
                         message::CoordinatorToDeviceMessage::Signing(
                             message::signing::CoordinatorSigning::OpenNonceStreams { .. }
+                                | message::signing::CoordinatorSigning::OpenNonceStreams2 { .. }
                         )
                     ) {
                         self.ui.set_busy_task(ui::BusyTask::GeneratingNonces);
@@ -602,12 +603,9 @@ impl<'a> DeviceLoop<'a> {
             if batch.do_work(&mut crypto.share_encryption()) {
                 log_and_redraw!(self.ui, "nonce batch finish");
                 let completed_batch = self.nonce_task_batch.take().unwrap();
-                let segments = completed_batch.into_segments();
-                self.outbox.push_back(DeviceSend::ToCoordinator(Box::new(
-                    message::DeviceToCoordinatorMessage::Signing(
-                        message::signing::DeviceSigning::NonceResponse { segments },
-                    ),
-                )));
+                let response = completed_batch.into_response();
+                self.outbox
+                    .push_back(DeviceSend::ToCoordinator(Box::new(response.into())));
             }
             log_and_redraw!(self.ui, "nonce batch done");
         }

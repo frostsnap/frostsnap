@@ -23,6 +23,19 @@ impl FirmwareVersion {
         }
     }
 
+    /// Whether a device with this firmware runs the app's `bundled` firmware or newer. A release
+    /// the app doesn't know is newer than the app.
+    pub fn is_current_against(&self, bundled: &FirmwareVersion) -> bool {
+        if self.digest == bundled.digest {
+            return true;
+        }
+        match (self.version, bundled.version) {
+            (Some(device), Some(app)) => device > app,
+            (None, Some(_)) => true,
+            _ => false,
+        }
+    }
+
     pub fn version_name(&self) -> String {
         match self.version {
             Some(version) => format!("v{}", version),
@@ -270,5 +283,31 @@ impl ValidatedFirmwareBin {
 
     pub fn version(&self) -> Option<VersionNumber> {
         self.firmware_version.version
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn firmware(seed: u8, version: Option<VersionNumber>) -> FirmwareVersion {
+        FirmwareVersion {
+            digest: Sha256Digest([seed; 32]),
+            version,
+        }
+    }
+
+    #[test]
+    fn firmware_the_app_has_or_newer_counts_as_current() {
+        let bundled = firmware(1, Some(VersionNumber::new(0, 4, 0)));
+        let current = |device: FirmwareVersion| device.is_current_against(&bundled);
+        assert!(current(bundled));
+        assert!(current(firmware(2, Some(VersionNumber::new(0, 5, 0)))));
+        assert!(current(firmware(2, None)), "a release the app doesn't know");
+        assert!(!current(firmware(2, Some(VersionNumber::new(0, 3, 0)))));
+
+        let development = firmware(1, None);
+        let release = firmware(2, Some(VersionNumber::new(0, 4, 0)));
+        assert!(!release.is_current_against(&development));
     }
 }

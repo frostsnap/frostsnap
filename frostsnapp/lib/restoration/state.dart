@@ -53,13 +53,7 @@ sealed class RecoveryFlowStage with _$RecoveryFlowStage {
 
   // ============ Shared Flow Stages ============
 
-  /// Generating nonces on the device
-  const factory RecoveryFlowStage.generatingNonces({
-    /// The stage to transition to after nonce generation completes
-    required RecoveryFlowStage nextStage,
-  }) = GeneratingNoncesStage;
-
-  /// Completing device share enrollment (called after nonce generation for share flow)
+  /// Completing device share enrollment (after the user confirms the candidate share)
   const factory RecoveryFlowStage.completingDeviceShareEnrollment({
     required RecoverShare candidate,
   }) = CompletingDeviceShareEnrollmentStage;

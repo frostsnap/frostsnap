@@ -3,11 +3,14 @@ import 'dart:async';
 import 'package:frostsnap/device_selector.dart';
 import 'package:frostsnap/camera/camera.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/device_action.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/global.dart';
+import 'package:frostsnap/nonce_replenish.dart';
 import 'package:frostsnap/maybe_fullscreen_dialog.dart';
 import 'package:frostsnap/nonce_limit_warning.dart';
+import 'package:frostsnap/signing_start.dart';
 import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/send.dart';
@@ -47,7 +50,8 @@ class WalletSendPage extends StatefulWidget {
   State<WalletSendPage> createState() => _WalletSendPageState();
 }
 
-class _WalletSendPageState extends State<WalletSendPage> {
+class _WalletSendPageState extends State<WalletSendPage>
+    with SigningStart<WalletSendPage> {
   static const sectionPadding = EdgeInsets.fromLTRB(16.0, 0.0, 16.0, 8.0);
 
   late final StreamSubscription<void> _changesSub;
@@ -530,7 +534,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
             child: SignerSelectionBuilder(
               selection: selection,
               builder: (context) => FilledButton(
-                onPressed: selection.remaining() == 0
+                onPressed: selection.remaining() == 0 && !starting
                     ? () => signersDone(context)
                     : null,
                 child: Text(
@@ -585,10 +589,10 @@ class _WalletSendPageState extends State<WalletSendPage> {
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
-        if (didPop) return;
+        if (didPop || starting) return;
         prevPageOrPop(result);
       },
-      child: scrollView,
+      child: holdStill(scrollView),
     );
   }
 
@@ -614,16 +618,35 @@ class _WalletSendPageState extends State<WalletSendPage> {
     return target;
   }
 
-  signersDone(BuildContext context) async {
-    final currentPlan = plan;
-    if (currentPlan == null) return;
+  Future<void> signersDone(BuildContext context) async {
+    final plan = this.plan;
+    // A tap earlier in the same batch of pointer events can have moved the page on already.
+    final onSigners = pageIndex == SendPageIndex.signers;
+    if (!onSigners || plan == null || selection.remaining() > 0) return;
+    final devices = selection.selected();
+    await startSigning(
+      context,
+      shows: () => [pageIndex, this.plan, selection.selected().toSet()],
+      start: (unchanged) => _sign(context, plan, devices, unchanged),
+    );
+  }
+
+  Future<void> _sign(
+    BuildContext context,
+    SendPlan plan,
+    List<DeviceId> devices,
+    bool Function() unchanged,
+  ) async {
+    final ready = await prepareSignature(
+      context,
+      devices: devices,
+      nonces: plan.inputCount(),
+    );
+    if (!ready || !unchanged()) return;
 
     final UnsignedTx unsignedTx;
     try {
-      unsignedTx = widget.superWallet.commitSend(
-        coord: coord,
-        plan: currentPlan,
-      );
+      unsignedTx = widget.superWallet.commitSend(coord: coord, plan: plan);
     } catch (e) {
       // The one real failure: a planned input was spent while this page was open. The plan is
       // dead; send the user back to re-confirm the amount, which builds a fresh one.
@@ -638,7 +661,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
     final now = DateTime.now();
 
     final txDetails = TxDetailsModel(tx: unsignedTx.details(), now: now);
-    nextPageOrPop(null);
+    closeOwnRoute(context);
     await showBottomSheetOrDialog(
       context,
       title: Text('Transaction Details'),
@@ -650,7 +673,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
           signingParams: StartSigning(
             accessStructureRef: access.accessStructureRef(),
             unsignedTx: unsignedTx,
-            devices: selection.selected(),
+            devices: devices,
           ),
         ),
       ),

@@ -150,7 +150,7 @@ class SignerRows extends StatelessWidget {
   /// Reaching the threshold greys a row without a reason: the user has simply picked enough.
   static String? _explain(SignerRefusal? refusal) => switch (refusal) {
     SignerRefusal_TooFewNonces(:final available, :final needed) =>
-      'has nonces for $available, this needs $needed',
+      'can sign $available inputs at once, this needs $needed',
     SignerRefusal_ShareAlreadySelected(:final shareIndex) =>
       '#$shareIndex is already selected',
     _ => null,
