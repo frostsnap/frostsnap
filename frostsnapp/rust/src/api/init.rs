@@ -124,9 +124,19 @@ fn load_internal(
     let db = Arc::new(Mutex::new(db));
 
     let coordinator = FfiCoordinator::new(db.clone(), usb_serial_manager, load_genuine_cert_key())?;
+    let wallet_keys = coordinator
+        .frost_keys()
+        .into_iter()
+        .filter_map(|key| {
+            Some((
+                key.purpose.bitcoin_network()?,
+                key.complete_key.master_appkey,
+            ))
+        })
+        .collect::<Vec<_>>();
     let coordinator = Coordinator(coordinator);
     let app_state = AppCtx {
-        settings: RustAutoOpaque::new(Settings::new(db.clone(), app_dir)?),
+        settings: RustAutoOpaque::new(Settings::new(db.clone(), app_dir, &wallet_keys)?),
         psbt_manager: RustAutoOpaque::new(PsbtManager::new(db.clone())),
     };
     println!("loaded db");
