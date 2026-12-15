@@ -19,9 +19,11 @@ const dialogConstraints = BoxConstraints(minWidth: 280, maxWidth: 560);
 /// Converts bridge exceptions into text suitable for showing to a user.
 ///
 /// Flutter Rust Bridge's [AnyhowException.toString] includes the Dart wrapper
-/// name. The underlying Rust error message is the useful part.
-String displayExceptionMessage(Object exception) =>
-    exception is AnyhowException ? exception.message : exception.toString();
+/// name. The underlying Rust error message is the useful part. Its backtrace is
+/// dropped, since the bridge turns backtraces on in every build.
+String displayExceptionMessage(Object exception) => exception is AnyhowException
+    ? exception.message.split('\n\nStack backtrace:').first
+    : exception.toString();
 
 RoundedRectangleBorder cardShape(BuildContext context) =>
     RoundedRectangleBorder(

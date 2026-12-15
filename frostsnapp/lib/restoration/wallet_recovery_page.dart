@@ -481,7 +481,10 @@ class _RestoreButtonState extends State<_RestoreButton> {
         widget.onWalletRecovered(accessStructureRef);
       } catch (e) {
         if (mounted) {
-          showErrorSnackbar(context, "Failed to recover wallet: $e");
+          showErrorSnackbar(
+            context,
+            "Failed to recover wallet: ${displayExceptionMessage(e)}",
+          );
         }
       }
     } finally {
