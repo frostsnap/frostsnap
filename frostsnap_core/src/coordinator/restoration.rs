@@ -656,6 +656,24 @@ impl FrostCoordinator {
             return Err(RestorationError::AlreadyExists { key_name });
         }
 
+        // A device that already held its share knows which wallet the share is in. A key can fit
+        // the share image and still be another wallet (a wrong threshold makes one), so check it.
+        if let Some(held_elsewhere) = state.access_structure.held_shares.iter().find(|share| {
+            !share.held_share.needs_consolidation
+                && state
+                    .access_structure
+                    .compatibility(share.held_share.share_image)
+                    == ShareCompatibility::Compatible
+                && share
+                    .held_share
+                    .access_structure_ref
+                    .is_some_and(|held_ref| held_ref != access_structure_ref)
+        }) {
+            return Err(RestorationError::HeldForAnotherWallet {
+                device_id: held_elsewhere.held_by,
+            });
+        }
+
         let device_to_share_index = state
             .access_structure
             .compatible_device_to_share_index()
@@ -1378,6 +1396,8 @@ pub enum RestorationError {
     NotEnoughShares,
     /// The restored wallet is already in the app
     AlreadyExists { key_name: String },
+    /// A device in the restoration already holds its share for a different wallet
+    HeldForAnotherWallet { device_id: DeviceId },
 }
 
 impl fmt::Display for RestorationError {
@@ -1390,6 +1410,10 @@ impl fmt::Display for RestorationError {
             RestorationError::AlreadyExists { key_name } => {
                 write!(f, "This wallet is already in the app as '{key_name}'")
             }
+            RestorationError::HeldForAnotherWallet { .. } => write!(
+                f,
+                "A device already holds its share for a different wallet than the one restored"
+            ),
         }
     }
 }

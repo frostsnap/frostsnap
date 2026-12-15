@@ -1,6 +1,6 @@
 use common::TEST_ENCRYPTION_KEY;
 use frostsnap_core::coordinator::restoration::{
-    ConsolidateError, PendingConsolidation, RestorationMutation,
+    ConsolidateError, PendingConsolidation, RecoverShare, RestorationError, RestorationMutation,
 };
 use frostsnap_core::coordinator::{BeginKeygen, Mutation};
 use frostsnap_core::device::KeyPurpose;
@@ -696,4 +696,44 @@ fn per_ref_consolidation_uses_each_wallets_own_key() {
         .coordinator
         .consolidate_pending_physical_backups(device_id, ref_b, key_b)
         .is_ok());
+}
+
+#[test]
+fn finishing_refuses_a_key_a_held_share_says_is_another_wallet() {
+    let mut rng = ChaCha20Rng::from_seed([46u8; 32]);
+    let mut env = TestEnv::default();
+    let mut run = Run::start_after_keygen_and_nonces(3, 2, &mut env, &mut rng, 2, KeyPurpose::Test);
+    let device_id = *run.device_set().iter().next().unwrap();
+    let held_share = run.device(device_id).held_shares().next().unwrap();
+
+    run.clear_coordinator();
+    let restoration_id = frostsnap_core::RestorationId::new(&mut rng);
+    // With a threshold of 1 the device's share alone makes a key, but not the wallet it's in.
+    run.coordinator.start_restoring_key(
+        "Restored".to_string(),
+        Some(1),
+        KeyPurpose::Test,
+        restoration_id,
+    );
+    run.coordinator
+        .add_recovery_share_to_restoration(
+            restoration_id,
+            &RecoverShare {
+                held_by: device_id,
+                held_share,
+            },
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+    assert!(run
+        .coordinator
+        .get_restoration_state(restoration_id)
+        .unwrap()
+        .is_restorable());
+
+    assert!(matches!(
+        run.coordinator
+            .finish_restoring(restoration_id, TEST_ENCRYPTION_KEY, &mut rng),
+        Err(RestorationError::HeldForAnotherWallet { device_id: refused }) if refused == device_id
+    ));
 }
