@@ -8,8 +8,8 @@ pub use frostsnap_coordinator::bitcoin::chain_sync::{
 };
 pub use frostsnap_coordinator::bitcoin::tofu::verifier::UntrustedCertificate;
 use frostsnap_coordinator::persist::Persisted;
-pub use frostsnap_coordinator::settings::ElectrumEnabled;
 use frostsnap_coordinator::settings::Settings as RSettings;
+pub use frostsnap_coordinator::settings::{Appearance, ElectrumEnabled};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -189,6 +189,24 @@ impl Settings {
         self.settings.hide_balance
     }
 
+    pub fn set_appearance(&mut self, value: Appearance) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        self.settings.mutate2(&mut *db, |settings, update| {
+            settings.set_appearance(value, update);
+            Ok(())
+        })?;
+
+        self.emit_display_settings();
+
+        Ok(())
+    }
+
+    /// `None` until the user picks one; the app supplies a per-platform default.
+    #[frb(sync)]
+    pub fn appearance(&self) -> Option<Appearance> {
+        self.settings.appearance
+    }
+
     /// Check that `url` is an electrum server on `network`, without saving it or touching the
     /// live connection.
     pub fn probe_electrum_server(
@@ -324,12 +342,14 @@ impl DeveloperSettings {
 
 pub struct DisplaySettings {
     pub hide_balance: bool,
+    pub appearance: Option<Appearance>,
 }
 
 impl DisplaySettings {
     fn from_settings(settings: &RSettings) -> Self {
         DisplaySettings {
             hide_balance: settings.hide_balance,
+            appearance: settings.appearance,
         }
     }
 }
@@ -396,6 +416,13 @@ pub struct _UntrustedCertificate {
     pub old_fingerprint: Option<String>,
     pub certificate_der: Vec<u8>,
     pub valid_for_names: Option<Vec<String>>,
+}
+
+#[frb(mirror(Appearance))]
+pub enum _Appearance {
+    System,
+    Light,
+    Dark,
 }
 
 #[frb(mirror(ElectrumEnabled))]
