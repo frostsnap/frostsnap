@@ -349,6 +349,13 @@ impl Transaction {
         self.is_mine.contains_key(spk)
     }
 
+    /// Whether this is outside [`TxState::balance`]: unconfirmed and spending none of our
+    /// coins, so nothing vouches for it yet. It counts in `untrusted_pending_balance` instead.
+    #[frb(sync)]
+    pub fn is_untrusted_pending(&self) -> bool {
+        self.confirmation_time.is_none() && self.sum_inputs(|s| self.is_mine(s)).unwrap_or(0) == 0
+    }
+
     #[frb(sync)]
     pub fn recipients(&self) -> Vec<TxOutInfo> {
         self.inner
@@ -423,7 +430,7 @@ impl From<Vec<WalletTransaction>> for TxState {
                 .sum_outputs(|s| tx.is_mine(s))
                 .try_into()
                 .expect("created value must fit into i64");
-            if net_spent == 0 && tx.confirmation_time.is_none() {
+            if tx.is_untrusted_pending() {
                 untrusted_pending_balance += net_created;
             } else {
                 balance += net_created;
@@ -1162,5 +1169,47 @@ mod test {
         assert!(BitcoinNetwork::Signet
             .validate_destination_address("bitcoin\u{2236}x")
             .is_err());
+    }
+
+    /// A transaction paying 1000 sats to `ours`, spending `prevout`.
+    fn tx_spending(prevout: TxOut, ours: &ScriptBuf, confirmed: bool) -> Transaction {
+        let outpoint = OutPoint::new(Txid::all_zeros(), 0);
+        let inner = RTransaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(1_000),
+                script_pubkey: ours.clone(),
+            }],
+        };
+        Transaction {
+            txid: inner.compute_txid().to_string(),
+            inner,
+            confirmation_time: confirmed.then_some(ConfirmationTime { height: 1, time: 1 }),
+            confirmations: confirmed as u32,
+            first_seen: Some(1),
+            last_seen: Some(1),
+            prevouts: [(outpoint, prevout)].into(),
+            is_mine: [(ours.clone(), BitcoinBip32Path::external(idx(0)))].into(),
+            feerate: None,
+        }
+    }
+
+    #[test]
+    fn only_unconfirmed_transactions_spending_none_of_ours_are_untrusted() {
+        let ours = ScriptBuf::from_bytes(vec![0x51]);
+        let theirs = ScriptBuf::from_bytes(vec![0x52]);
+        let coin = |spk: &ScriptBuf| TxOut {
+            value: Amount::from_sat(2_000),
+            script_pubkey: spk.clone(),
+        };
+
+        assert!(tx_spending(coin(&theirs), &ours, false).is_untrusted_pending());
+        assert!(!tx_spending(coin(&ours), &ours, false).is_untrusted_pending());
+        assert!(!tx_spending(coin(&theirs), &ours, true).is_untrusted_pending());
     }
 }

@@ -51,11 +51,16 @@ class NonceLimitWarning extends StatelessWidget {
     style: IconButton.styleFrom(
       backgroundColor: tintSurfaceContainer(context, tint: cautionColor),
     ),
-    icon: _warningIcon,
+    icon: _warningIcon(context),
   );
 }
 
-const _warningIcon = Icon(Icons.warning_amber_rounded, color: cautionColor);
+/// Amber as the dark theme shows it, and a darker amber that reads on the
+/// light theme's surfaces.
+Widget _warningIcon(BuildContext context) => Icon(
+  Icons.warning_amber_rounded,
+  color: legibleAccent(Theme.of(context), cautionColor),
+);
 
 class _NonceLimitExplanation extends StatelessWidget {
   final NonceLimitedAction action;
@@ -116,7 +121,7 @@ class _NonceLimitExplanation extends StatelessWidget {
       scrollable: true,
       icon: CircleAvatar(
         backgroundColor: tintSurfaceContainer(context, tint: cautionColor),
-        child: _warningIcon,
+        child: _warningIcon(context),
       ),
       title: Text(title),
       content: Column(

@@ -275,7 +275,24 @@ class _WalletMoreState extends State<WalletMore> {
   }
 }
 
+/// Opens the wallet's less frequent actions: signing, backups, keys and more.
+Future<void> showWalletMore(BuildContext context, WalletContext walletCtx) =>
+    showBottomSheetOrDialog(
+      context,
+      title: Text('More Actions'),
+      builder: (context, scrollController) =>
+          walletCtx.wrap(WalletMore(scrollController: scrollController)),
+    );
+
+/// Opens PSBT signing for the wallet.
+Future<void> showLoadPsbt(BuildContext context, WalletContext walletCtx) =>
+    MaybeFullscreenDialog.show(
+      context: context,
+      child: walletCtx.wrap(LoadPsbtPage(wallet: walletCtx.wallet)),
+    );
+
 void showExportWalletDialog(BuildContext context, String descriptor) async {
+  // Light in either appearance: QR codes scan most reliably dark-on-light.
   final theme = Theme.of(context).copyWith(
     colorScheme: ColorScheme.fromSeed(
       brightness: Brightness.light,

@@ -1,7 +1,8 @@
 import 'dart:async';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:frostsnap/snackbar.dart';
+import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/src/rust/api/camera.dart' as camera;
 import 'camera.dart';
 
@@ -177,138 +178,142 @@ class _NativeCameraWidgetState<T> extends State<NativeCameraWidget<T>> {
 
     final devices = _devices;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          cameraPreview,
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 16,
-            left: 16,
-            child: FilledButton.tonal(
-              onPressed: () => Navigator.pop(context),
-              style: FilledButton.styleFrom(
-                shape: const CircleBorder(),
-                padding: const EdgeInsets.all(12),
-                backgroundColor: colorScheme.surface.withValues(alpha: 0.8),
-                foregroundColor: colorScheme.onSurface,
-              ),
-              child: const Icon(Icons.close),
-            ),
-          ),
-          if (devices != null && devices.isNotEmpty)
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: blackSurfaceOverlayStyle,
+      child: Scaffold(
+        // A viewfinder letterboxes in black; controls sit on themed surfaces.
+        backgroundColor: Colors.black,
+        body: Stack(
+          children: [
+            cameraPreview,
             Positioned(
               top: MediaQuery.of(context).padding.top + 16,
-              left: 80,
-              right: 20,
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 400),
-                  child: Card(
-                    color: colorScheme.surface.withValues(alpha: 0.9),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 8,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(Icons.videocam, color: colorScheme.onSurface),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: DropdownButton<int>(
-                              value: _selectedDevice?.index.toInt(),
-                              isExpanded: true,
-                              underline: const SizedBox(),
-                              dropdownColor: colorScheme.surface,
-                              autofocus: false,
-                              focusColor: Colors.transparent,
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                color: colorScheme.onSurface,
-                              ),
-                              items: devices.map((device) {
-                                return DropdownMenuItem(
-                                  value: device.index.toInt(),
-                                  child: Text(
-                                    '${device.name} (${device.width}x${device.height})',
-                                  ),
-                                );
-                              }).toList(),
-                              onChanged: (index) {
-                                if (index != null) {
-                                  final device = devices.firstWhere(
-                                    (d) => d.index.toInt() == index,
+              left: 16,
+              child: FilledButton.tonal(
+                onPressed: () => Navigator.pop(context),
+                style: FilledButton.styleFrom(
+                  shape: const CircleBorder(),
+                  padding: const EdgeInsets.all(12),
+                  backgroundColor: colorScheme.surface.withValues(alpha: 0.8),
+                  foregroundColor: colorScheme.onSurface,
+                ),
+                child: const Icon(Icons.close),
+              ),
+            ),
+            if (devices != null && devices.isNotEmpty)
+              Positioned(
+                top: MediaQuery.of(context).padding.top + 16,
+                left: 80,
+                right: 20,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 400),
+                    child: Card(
+                      color: colorScheme.surface.withValues(alpha: 0.9),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(Icons.videocam, color: colorScheme.onSurface),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: DropdownButton<int>(
+                                value: _selectedDevice?.index.toInt(),
+                                isExpanded: true,
+                                underline: const SizedBox(),
+                                dropdownColor: colorScheme.surface,
+                                autofocus: false,
+                                focusColor: Colors.transparent,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  color: colorScheme.onSurface,
+                                ),
+                                items: devices.map((device) {
+                                  return DropdownMenuItem(
+                                    value: device.index.toInt(),
+                                    child: Text(
+                                      '${device.name} (${device.width}x${device.height})',
+                                    ),
                                   );
-                                  _switchCamera(device);
-                                }
-                              },
+                                }).toList(),
+                                onChanged: (index) {
+                                  if (index != null) {
+                                    final device = devices.firstWhere(
+                                      (d) => d.index.toInt() == index,
+                                    );
+                                    _switchCamera(device);
+                                  }
+                                },
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
-          Positioned(
-            bottom: 50,
-            left: 24,
-            right: 24,
-            child: Card(
-              elevation: 8,
-              color: colorScheme.surface.withValues(alpha: 0.8),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          Icons.qr_code_scanner,
-                          color: colorScheme.onSurface,
-                          size: 20,
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          widget.title,
-                          style: theme.textTheme.titleMedium?.copyWith(
+            Positioned(
+              bottom: 50,
+              left: 24,
+              right: 24,
+              child: Card(
+                elevation: 8,
+                color: colorScheme.surface.withValues(alpha: 0.8),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.qr_code_scanner,
                             color: colorScheme.onSurface,
-                            fontWeight: FontWeight.w600,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            widget.title,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              color: colorScheme.onSurface,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (progress != null) ...[
+                        const SizedBox(height: 16),
+                        LinearProgressIndicator(
+                          value: progress,
+                          backgroundColor: colorScheme.surfaceContainerHighest,
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            colorScheme.primary,
+                          ),
+                          minHeight: 6,
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          "${(progress! * 100).round()}% complete",
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colorScheme.onSurfaceVariant,
                           ),
                         ),
                       ],
-                    ),
-                    if (progress != null) ...[
-                      const SizedBox(height: 16),
-                      LinearProgressIndicator(
-                        value: progress,
-                        backgroundColor: colorScheme.surfaceContainerHighest,
-                        valueColor: AlwaysStoppedAnimation<Color>(
-                          colorScheme.primary,
-                        ),
-                        minHeight: 6,
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        "${(progress! * 100).round()}% complete",
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
-                      ),
                     ],
-                  ],
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

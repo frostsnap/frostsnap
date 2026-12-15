@@ -10,6 +10,7 @@ import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/firmware.dart';
 import 'package:frostsnap/src/rust/api/name.dart';
+import 'package:frostsnap/theme.dart';
 import 'package:frostsnap/wallet_device_list.dart';
 import 'package:rxdart/rxdart.dart';
 import 'package:sliver_tools/sliver_tools.dart';
@@ -248,7 +249,7 @@ class _DeviceSetupBodyState extends State<_DeviceSetupBody> {
                       ),
                       leading: Icon(
                         Icons.system_update_alt_rounded,
-                        color: Colors.orange,
+                        color: legibleAccent(theme, Colors.orange),
                       ),
                       trailing: TextButton(
                         onPressed: () async => await _upgrade(context),
@@ -317,7 +318,8 @@ class AddDeviceRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
     final art = DeviceIdentityArt.forDevice(device, focusable: false);
 
     if (device.name case final name?) {
@@ -357,11 +359,11 @@ class AddDeviceRow extends StatelessWidget {
         focusable: false,
         art: art,
         main: const DevicePlaceholderText('Name it after upgrading'),
-        notice: const DeviceNotice(
+        notice: DeviceNotice(
           icon: Icons.system_update_alt_rounded,
           title: 'Old firmware',
           detail: 'Tap to upgrade',
-          color: Colors.orange,
+          color: legibleAccent(theme, Colors.orange),
         ),
         onTap: onUpgrade,
       ),

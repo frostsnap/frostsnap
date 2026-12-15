@@ -677,6 +677,7 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   void showAddressQr(BuildContext context, AddressInfo address) async {
     if (mounted) focus = ReceivePageFocus.share;
+    // Light in either appearance: QR codes scan most reliably dark-on-light.
     final theme = Theme.of(context).copyWith(
       colorScheme: ColorScheme.fromSeed(
         brightness: Brightness.light,
@@ -881,12 +882,16 @@ class _BlurredAddressState extends State<_BlurredAddress>
             crossAxisAlignment: CrossAxisAlignment.start,
             spacing: 8,
             children: [
-              Icon(Icons.warning_amber_rounded, color: cautionColor, size: 20),
+              Icon(
+                Icons.warning_amber_rounded,
+                color: legibleAccent(theme, cautionColor),
+                size: 20,
+              ),
               Expanded(
                 child: Text(
                   "Don't trust this screen — check where you have scanned or pasted the address against the address shown on your device.",
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: cautionColor,
+                    color: legibleAccent(theme, cautionColor),
                   ),
                 ),
               ),
