@@ -1060,7 +1060,7 @@ macro_rules! demo_widget {
                 $run_macro!(widget);
             }
             "logo_colors" => {
-                use $crate::{FadeSwitcher, GrayToAlpha, Image, LOGO_DATA, tinybmp};
+                use $crate::{FadeSwitcher, GrayToAlpha, Image, tinybmp};
                 use embedded_graphics::pixelcolor::{Gray8, RgbColor};
 
                 type LogoWidget = Center<Image<GrayToAlpha<tinybmp::Bmp<'static, Gray8>, Rgb565>>>;
@@ -1082,7 +1082,7 @@ macro_rules! demo_widget {
                             Rgb565::new(31, 0, 31),   // Magenta
                         ];
 
-                        let bmp = tinybmp::Bmp::<Gray8>::from_slice(LOGO_DATA).expect("Failed to load BMP");
+                        let bmp = tinybmp::Bmp::<Gray8>::from_slice($crate::icons::FROSTSNAP_LOGO).expect("Failed to load BMP");
                         let logo = Image::new(GrayToAlpha::new(bmp, colors[0]));
                         let centered = Center::new(logo);
 
@@ -1138,7 +1138,7 @@ macro_rules! demo_widget {
                                 Rgb565::new(31, 0, 31),   // Magenta
                             ];
 
-                            let bmp = tinybmp::Bmp::<Gray8>::from_slice(LOGO_DATA).expect("Failed to load BMP");
+                            let bmp = tinybmp::Bmp::<Gray8>::from_slice($crate::icons::FROSTSNAP_LOGO).expect("Failed to load BMP");
                             let logo = Image::new(GrayToAlpha::new(bmp, colors[self.color_index]));
                             let centered = Center::new(logo);
 

@@ -8,6 +8,10 @@ use embedded_iconoir::{
     size32px::navigation::NavArrowLeft,
 };
 
+pub static WARNING_ICON: &[u8] = include_bytes!("../assets/warning-icon-24x24.bmp");
+pub static FROSTSNAP_LOGO: &[u8] = include_bytes!("../assets/frostsnap-icon-80x96.bmp");
+pub static TOUCH_ICON: &[u8] = include_bytes!("../assets/touch-icon-100x100.bmp");
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Icon<I> {
     icon: PhantomData<I>,

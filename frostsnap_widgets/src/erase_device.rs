@@ -12,8 +12,6 @@ use tinybmp::Bmp;
 
 type WarningIcon = Image<GrayToAlpha<Bmp<'static, Gray8>, Rgb565>>;
 
-const WARNING_ICON_DATA: &[u8] = include_bytes!("../assets/warning-icon-24x24.bmp");
-
 const ERASE_BUTTON_FILL_COLOR: Rgb565 = Rgb565::new(25, 8, 4);
 const ERASE_BUTTON_BORDER_COLOR: Rgb565 = Rgb565::new(31, 14, 8);
 
@@ -32,7 +30,8 @@ pub struct EraseWarningPage {
 impl EraseWarningPage {
     fn new() -> Self {
         let warning_icon = Image::new(GrayToAlpha::new(
-            Bmp::<Gray8>::from_slice(WARNING_ICON_DATA).expect("Failed to load warning BMP"),
+            Bmp::<Gray8>::from_slice(crate::icons::WARNING_ICON)
+                .expect("Failed to load warning BMP"),
             PALETTE.warning,
         ));
 
@@ -105,7 +104,8 @@ pub struct EraseConfirmationPage {
 impl EraseConfirmationPage {
     fn new() -> Self {
         let warning_icon = Image::new(GrayToAlpha::new(
-            Bmp::<Gray8>::from_slice(WARNING_ICON_DATA).expect("Failed to load warning BMP"),
+            Bmp::<Gray8>::from_slice(crate::icons::WARNING_ICON)
+                .expect("Failed to load warning BMP"),
             PALETTE.warning,
         ));
 
