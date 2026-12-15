@@ -131,6 +131,56 @@ class _WalletSendPageState extends State<WalletSendPage> {
     );
   }
 
+  /// Strips control and format characters (newlines, bidi overrides, ...) from a BIP21 label
+  /// or message and caps its length. These come from whoever made the URI, so they must not be
+  /// able to add lines, reverse how the text reads, or push the amount and fee off screen.
+  static String _sanitizeRequestText(String value) {
+    const maxLength = 100;
+    final cleaned = value.replaceAll(
+      RegExp(r'[\p{Cc}\p{Cf}]', unicode: true),
+      '',
+    );
+    if (cleaned.length > maxLength) return cleaned.substring(0, maxLength);
+    return cleaned;
+  }
+
+  /// What sits under the recipient's address: the to-self pill, and the label and message a
+  /// BIP21 URI carried. Those come from whoever made the URI, so they're shown as the
+  /// request's words, not as anything we checked.
+  Widget? _recipientSubtitle(BuildContext context, Recipient? recipient) {
+    final theme = Theme.of(context);
+    final requestStyle = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    final ownedLabel = ownedRecipientLabel;
+
+    final children = [
+      if (ownedLabel != null) _toSelfPill(context, ownedLabel),
+      for (final (prefix, value) in [
+        ('Request label', recipient?.label),
+        ('Request message', recipient?.message),
+      ])
+        if (value != null)
+          Text(
+            '$prefix: ${_sanitizeRequestText(value)}',
+            style: requestStyle,
+            textAlign: TextAlign.right,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+    ];
+    if (children.isEmpty) return null;
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 4.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        spacing: 4.0,
+        children: children,
+      ),
+    );
+  }
+
   @override
   void dispose() {
     amountController.dispose();
@@ -249,16 +299,7 @@ class _WalletSendPageState extends State<WalletSendPage> {
                 textAlign: TextAlign.right,
                 style: monospaceTextStyle,
               ),
-              subtitle: switch (ownedRecipientLabel) {
-                null => null,
-                final label => Padding(
-                  padding: const EdgeInsets.only(top: 4.0),
-                  child: Align(
-                    alignment: Alignment.centerRight,
-                    child: _toSelfPill(context, label),
-                  ),
-                ),
-              },
+              subtitle: _recipientSubtitle(context, recipient),
             ),
           if (pageIndex.index > SendPageIndex.amount.index)
             _buildCompletedAmountAndFee(context),
