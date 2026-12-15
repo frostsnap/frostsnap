@@ -241,15 +241,11 @@ impl FfiCoordinator {
                     for change in device_changes {
                         device_list.consume_manager_event(change.clone());
                         match change {
-                            DeviceChange::Connected {
-                                id,
-                                firmware_digest,
-                                ..
-                            } => {
+                            DeviceChange::Connected { id, firmware, .. } => {
                                 if let Some(g) = &mut genuine {
                                     if let Some(request) = g.MUTATE_NO_PERSIST().connected(
                                         id,
-                                        FirmwareVersion::new(firmware_digest),
+                                        firmware,
                                         &mut rand::thread_rng(),
                                     ) {
                                         usb_sender
@@ -614,15 +610,7 @@ impl FfiCoordinator {
                 .map(|device| (device.id, device.firmware))
                 .collect();
 
-            let need_upgrade = device_list
-                .devices()
-                .into_iter()
-                .filter(|device| device.needs_firmware_upgrade())
-                .map(|device| device.id)
-                .collect();
-
-            let ui_protocol =
-                FirmwareUpgradeProtocol::new(devices, need_upgrade, firmware_bin, sink);
+            let ui_protocol = FirmwareUpgradeProtocol::new(devices, firmware_bin, sink);
             ui_protocol.emit_state();
             ui_protocol
         };
@@ -637,7 +625,7 @@ impl FfiCoordinator {
 
     pub fn upgrade_firmware_version_name(&self) -> Option<String> {
         self.firmware_bin
-            .map(|firmware_bin| firmware_bin.firmware_version().version_name())
+            .map(|firmware_bin| firmware_bin.version_name())
     }
 
     pub(crate) fn start_protocol<P: UiProtocol + Send + 'static>(&self, mut protocol: P) {

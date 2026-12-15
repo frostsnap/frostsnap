@@ -282,7 +282,7 @@ class _DeviceDetailsState extends State<DeviceDetails> {
                     vertical: 2,
                   ),
                   child: Text(
-                    device.firmware.versionName(),
+                    device.firmwareVersionName(),
                     style: TextStyle(
                       fontSize: 12,
                       color: theme.colorScheme.onPrimaryContainer,

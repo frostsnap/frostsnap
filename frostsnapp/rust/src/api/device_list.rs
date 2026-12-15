@@ -1,4 +1,4 @@
-pub use crate::api::firmware::{FirmwareUpgradeEligibility, FirmwareVersion};
+pub use crate::api::firmware::{FirmwareUpgradeEligibility, FirmwareVersion, ValidatedFirmwareBin};
 use anyhow::Result;
 use flutter_rust_bridge::frb;
 use frostsnap_coordinator::DeviceMode;
@@ -131,13 +131,18 @@ pub enum RecoveryMode {
 pub struct ConnectedDevice {
     pub name: Option<String>,
     pub firmware: FirmwareVersion,
-    pub latest_firmware: Option<FirmwareVersion>,
+    pub latest_firmware: Option<ValidatedFirmwareBin>,
     pub id: DeviceId,
     pub recovery_mode: RecoveryMode,
     pub genuine: GenuineStatus,
 }
 
 impl ConnectedDevice {
+    #[frb(sync)]
+    pub fn firmware_version_name(&self) -> String {
+        frostsnap_coordinator::firmware::version_name(&self.firmware)
+    }
+
     #[frb(sync)]
     pub fn ready(&self) -> bool {
         self.name.is_some() && self.firmware_is_up_to_date()
@@ -175,7 +180,7 @@ impl ConnectedDevice {
             };
         };
 
-        latest_firmware.check_upgrade_eligibility(&self.firmware.digest)
+        latest_firmware.check_upgrade_eligibility(&self.firmware)
     }
 
     #[frb(ignore)]

@@ -8,6 +8,7 @@ pub mod sink_wrap;
 
 pub use bitcoin::Network;
 use frostsnap_coordinator::FirmwareBin;
+pub use frostsnap_coordinator::ValidatedFirmwareBin;
 pub use frostsnap_core::device::KeyPurpose;
 use frostsnap_core::SymmetricKey;
 

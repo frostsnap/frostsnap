@@ -1,6 +1,6 @@
 use frostsnap_coordinator::frostsnap_comms::{
-    DeviceSendBody, DeviceSendMessage, Downstream, MagicBytes, ReceiveSerial, Sha256Digest,
-    BINCODE_CONFIG,
+    announce, firmware_version, DeviceSendBody, DeviceSendMessage, Downstream, MagicBytes,
+    ReceiveSerial, Sha256Digest, BINCODE_CONFIG,
 };
 use frostsnap_coordinator::frostsnap_core::schnorr_fun::fun::Point;
 use frostsnap_coordinator::frostsnap_core::DeviceId;
@@ -47,9 +47,12 @@ impl Serial for FakeSerial {
             ReceiveSerial::Message(
                 DeviceSendMessage {
                     from: self.device_id,
-                    body: DeviceSendBody::Announce {
-                        firmware_digest: Sha256Digest([0u8; 32]),
-                    },
+                    body: DeviceSendBody::Announce(announce::Announce(
+                        firmware_version::FirmwareVersion {
+                            digest: Sha256Digest([0u8; 32]),
+                            meta: None,
+                        },
+                    )),
                 }
                 .into(),
             ),
