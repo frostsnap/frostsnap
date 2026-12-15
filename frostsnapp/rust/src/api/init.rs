@@ -125,8 +125,10 @@ fn load_internal(
 
     let coordinator = FfiCoordinator::new(db.clone(), usb_serial_manager, load_genuine_cert_key())?;
     let coordinator = Coordinator(coordinator);
+    let settings = Settings::new(db.clone(), app_dir)?;
+    settings.finish_pending_deletions(&coordinator);
     let app_state = AppCtx {
-        settings: RustAutoOpaque::new(Settings::new(db.clone(), app_dir)?),
+        settings: RustAutoOpaque::new(settings),
         psbt_manager: RustAutoOpaque::new(PsbtManager::new(db.clone())),
     };
     println!("loaded db");

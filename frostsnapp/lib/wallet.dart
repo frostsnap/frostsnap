@@ -927,6 +927,7 @@ class WalletBottomBar extends StatelessWidget {
             scrollController: scrollController,
             superWallet: walletCtx.superWallet,
             masterAppkey: walletCtx.masterAppkey,
+            txStream: walletCtx.txStream,
           ),
         ),
       );

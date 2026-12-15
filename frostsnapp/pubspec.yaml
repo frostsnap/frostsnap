@@ -41,6 +41,7 @@ dependencies:
   flutter_svg: ^2.0.10
   # needed for firstWhereOrNull and other useful extensions
   collection: ^1.0.0
+  crypto: ^3.0.6
   file_picker: 8.1.2
   mobile_scanner: ^7.0.1
   zxing2: ^0.2.3

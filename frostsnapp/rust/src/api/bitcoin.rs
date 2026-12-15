@@ -397,6 +397,14 @@ pub struct _OutPoint {
     pub vout: u32,
 }
 
+#[frb(external)]
+impl OutPoint {
+    /// `txid:vout` — what the app keys a coin by, since the bridge gives each decoded outpoint its
+    /// own identity and `==` cannot tell two of the same coin apart.
+    #[frb(sync)]
+    pub fn to_string(&self) -> String {}
+}
+
 #[frb(mirror(ConfirmationTime, unignore))]
 pub struct _ConfirmationTime {
     pub height: u32,
@@ -778,11 +786,27 @@ mod test {
             }],
         });
         selection.select(device).unwrap();
+        // A PSBT is read through the key's wallet, which refuses one spending a frozen coin. None
+        // is here.
+        let w = crate::test_wallet::TestWallet::with_key(key());
+        let mut wallet = w.super_wallet.inner.lock().unwrap();
 
-        UnsignedTx::from_psbt(&psbt_with_owned_inputs(2), key(), &mut selection).unwrap();
+        UnsignedTx::from_psbt(
+            &psbt_with_owned_inputs(2),
+            key(),
+            &mut wallet,
+            &mut selection,
+        )
+        .unwrap();
         assert_eq!(selection.selected(), vec![device]);
 
-        UnsignedTx::from_psbt(&psbt_with_owned_inputs(3), key(), &mut selection).unwrap();
+        UnsignedTx::from_psbt(
+            &psbt_with_owned_inputs(3),
+            key(),
+            &mut wallet,
+            &mut selection,
+        )
+        .unwrap();
         assert!(selection.selected().is_empty());
         assert_eq!(
             selection.rows()[0].refusal,
