@@ -14,9 +14,11 @@ A Shamir secret sharing backup scheme for secp256k1 scalars that encodes shares 
 #<share_index> <25 BIP39 words>
 ```
 
+Words are matched ignoring ASCII letter case.
+
 #### `share_index`
 
-The share index is a decimal integer prefixed with `#`. Index `0` is the secret itself, `f(0)`; a threshold-1 key's backups are `#0`. A `#0`'s polynomial checksum depends only on the backup itself, so it is verified on decode along with the words checksum.
+The share index is a decimal integer prefixed with `#` that fits in 32 bits. Index `0` is the secret itself, `f(0)`; a threshold-1 key's backups are `#0`. A `#0`'s polynomial checksum depends only on the backup itself, so it is verified on decode along with the words checksum.
 
 #### Words Bit Layout
 
@@ -27,6 +29,8 @@ The 25 BIP39 words encode 275 bits (11 bits per word):
 | 0-255    | 256    | 1-24     | Secret share scalar    |
 | 256-263  | 8      | 24       | [Polynomial checksum](#polynomial-checksum)    |
 | 264-274  | 11     | 25       | [Words checksum](#words-checksum)         |
+
+The scalar must be less than the secp256k1 group order.
 
 ## Checksums
 

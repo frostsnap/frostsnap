@@ -4,9 +4,13 @@
 pub const BITS_PER_WORD: usize = 11;
 
 /// Get the index of a word in the BIP39 word list using binary search
-/// Returns None if the word is not in the list
+/// Returns None if the word is not in the list.
+///
+/// Matching ignores ASCII letter case.
 pub fn word_to_index(word: &str) -> Option<usize> {
-    BIP39_WORDS.binary_search(&word).ok()
+    BIP39_WORDS
+        .binary_search_by(|w| w.bytes().cmp(word.bytes().map(|b| b.to_ascii_uppercase())))
+        .ok()
 }
 
 /// Check if a word is in the BIP39 word list using binary search
@@ -405,6 +409,17 @@ mod tests {
             max_is_a_word, 8,
             "most popular 3 letter prefix where it's a word"
         );
+    }
+
+    #[test]
+    fn word_lookup_ignores_ascii_case_only() {
+        assert_eq!(word_to_index("ABANDON"), Some(0));
+        assert_eq!(word_to_index("abandon"), Some(0));
+        assert_eq!(word_to_index("Zoo"), Some(2047));
+        // The Kelvin sign (U+212A) lowercases to `k` in Unicode but is not ASCII
+        assert_eq!(word_to_index("\u{212A}EY"), None);
+        // The long s (U+017F) uppercases to `S` in Unicode but is not ASCII
+        assert_eq!(word_to_index("\u{17F}NAP"), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Test improved error handling for invalid BIP39 words
+//! Errors from decoding a backup
 
 use frost_backup::{ShareBackup, ShareBackupError};
 
@@ -61,4 +61,39 @@ fn test_fromstr_error_handling() {
     let too_many = "#1 ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON ABANDON EXTRA";
     let result = ShareBackup::from_str(too_many);
     assert!(matches!(result, Err(ShareBackupError::TooManyWords)));
+}
+
+#[test]
+fn test_scalar_must_be_below_group_order() {
+    // Every word ZOO sets all 256 scalar bits, which is above the group order
+    let result = ShareBackup::from_words(1, ["ZOO"; 25]);
+    assert_eq!(result, Err(ShareBackupError::InvalidScalar));
+}
+
+#[test]
+fn test_fromstr_index_format() {
+    use std::str::FromStr;
+
+    let words = ["ABANDON"; 25].join(" ");
+    for index in [
+        "1",
+        "##1",
+        "#+1",
+        "#-1",
+        "#",
+        "#1a",
+        "#\u{0661}",
+        "#4294967296",
+    ] {
+        assert_eq!(
+            ShareBackup::from_str(&format!("{index} {words}")),
+            Err(ShareBackupError::ShareIndexParseError),
+            "{index}"
+        );
+    }
+    // A no-break space does not separate words, so the index part is malformed
+    assert_eq!(
+        ShareBackup::from_str(&format!("#1\u{00A0}{words}")),
+        Err(ShareBackupError::ShareIndexParseError)
+    );
 }
