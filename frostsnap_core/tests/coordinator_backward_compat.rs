@@ -8,6 +8,8 @@ use frostsnap_core::coordinator::{
     ActiveSignSession, CompleteKey, CoordAccessStructure, Mutation, SignSessionProgress, StartSign,
 };
 use frostsnap_core::device::KeyPurpose;
+use frostsnap_core::message::signing::{DeviceSigning, OpenedNonceStream};
+use frostsnap_core::message::DeviceToCoordinatorMessage;
 use frostsnap_core::message::HeldShare2;
 use frostsnap_core::message::{EncodedSignature, GroupSignReq};
 use frostsnap_core::nonce_stream::{CoordNonceStreamState, NonceStreamId, NonceStreamSegment};
@@ -441,4 +443,59 @@ fn test_all_coordinator_mutations() {
             }
         }
     }
+}
+
+fn nonce_reply_segment() -> NonceStreamSegment {
+    NonceStreamSegment {
+        stream_id: NonceStreamId([0x11; 16]),
+        index: 7,
+        nonces: VecDeque::from(vec![
+            binonce::Nonce([g!(2 * G).normalize(), g!(3 * G).normalize()]),
+            binonce::Nonce([g!(5 * G).normalize(), g!(7 * G).normalize()]),
+        ]),
+    }
+}
+
+/// The current type must encode to the pinned bytes and must decode them back unchanged.
+fn assert_wire_format(msg: &DeviceToCoordinatorMessage, expected_hex: &str) {
+    let expected = frostsnap_core::hex::decode(expected_hex).unwrap();
+    let cfg = bincode::config::standard();
+    assert_eq!(
+        bincode::encode_to_vec(msg, cfg).unwrap(),
+        expected,
+        "wire encoding moved for {:?}",
+        msg.kind()
+    );
+    let (decoded, _): (DeviceToCoordinatorMessage, _) =
+        bincode::decode_from_slice(&expected, cfg).unwrap();
+    assert_eq!(
+        bincode::encode_to_vec(&decoded, cfg).unwrap(),
+        expected,
+        "pinned bytes did not decode back unchanged for {:?}",
+        msg.kind()
+    );
+}
+
+/// Pin the on-wire encoding of both device→coordinator nonce replies. The legacy `NonceResponse`
+/// hex was taken from master (`d286c3201`), before `NonceResponse2` existed, so a passing assert
+/// proves appending the new variant left the old reply's bytes untouched — a new coordinator still
+/// decodes replies from firmware that predates the change.
+#[test]
+fn nonce_reply_wire_format_is_pinned() {
+    assert_wire_format(
+        &DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse {
+            segments: vec![nonce_reply_segment()],
+        }),
+        "010001111111111111111111111111111111110202c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee502f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc07",
+    );
+
+    assert_wire_format(
+        &DeviceToCoordinatorMessage::Signing(DeviceSigning::NonceResponse2 {
+            streams: vec![OpenedNonceStream {
+                device_index: 9,
+                segment: nonce_reply_segment(),
+            }],
+        }),
+        "01020109111111111111111111111111111111110202c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee502f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9022f8bde4d1a07209355b4a7250a5c5128e88b84bddc619ab7cba8d569b240efe4025cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc07",
+    );
 }

@@ -42,6 +42,23 @@ pub enum DeviceSigning {
         signature_shares: Vec<SignatureShare>,
         replenish_nonces: Option<NonceStreamSegment>,
     },
+    /// One entry per reconciled stream, each carrying the index the device has actually advanced
+    /// to. A coordinator whose record drifted from that index (e.g. a restore left it behind)
+    /// conforms its record to it before extending. Not every opened stream appears: one already at
+    /// an agreed index with a full batch needs neither new nonces nor an index correction, so it is
+    /// omitted.
+    NonceResponse2 {
+        streams: Vec<OpenedNonceStream>,
+    },
+}
+
+/// A reconciled nonce stream: the index the device has consumed up to, paired with the segment it
+/// generated. The device is the authority on that index, and the segment's own start is not it (a
+/// tail reply starts above it), so it travels alongside.
+#[derive(Clone, Debug, bincode::Encode, bincode::Decode)]
+pub struct OpenedNonceStream {
+    pub device_index: u32,
+    pub segment: NonceStreamSegment,
 }
 
 impl From<DeviceSigning> for super::DeviceToCoordinatorMessage {

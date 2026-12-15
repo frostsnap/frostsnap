@@ -43,17 +43,20 @@ impl NonceStreamSegment {
         self.index.checked_add(self.nonces.len().try_into().ok()?)
     }
 
+    /// Drop every nonce below `up_to_but_not_including` and move the index up to it, returning
+    /// whether anything changed. The point may be past the segment's end, in which case the segment
+    /// empties and its index jumps there — the coordinator relies on this to conform to a device
+    /// that has advanced further than its record reaches.
     pub fn delete_up_to(&mut self, up_to_but_not_including: u32) -> bool {
-        let mut changed = false;
-        let to_delete = up_to_but_not_including.saturating_sub(self.index);
-        debug_assert!(to_delete as usize <= self.nonces.len());
-        debug_assert!((to_delete as usize + self.index as usize) < u32::MAX as usize);
+        if up_to_but_not_including <= self.index {
+            return false;
+        }
+        let to_delete = (up_to_but_not_including - self.index).min(self.nonces.len() as u32);
         for _ in 0..to_delete {
             self.nonces.pop_front();
-            self.index += 1;
-            changed = true;
         }
-        changed
+        self.index = up_to_but_not_including;
+        true
     }
 
     fn _extend(

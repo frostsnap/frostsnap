@@ -647,6 +647,49 @@ impl FrostCoordinator {
 
                 Ok(outgoing)
             }
+            DeviceToCoordinatorMessage::Signing(
+                crate::message::signing::DeviceSigning::NonceResponse2 { streams },
+            ) => {
+                let mut outgoing = vec![];
+                // The device is the authority on how far each stream is consumed, so conform our
+                // record to the index it reports, then extend. `ConsumeNonces` moves a record left
+                // behind the device (e.g. by a restore) forward and no-ops when the device is at or
+                // behind us, leaving the backward (ambiguous-sign) reclaim to the merge; consuming
+                // past what we hold empties the stream, and the segment refills it from the device's
+                // index. The device stays the guard — it refuses a used nonce (`IndexUsed`), so a
+                // stale index costs at worst a refused, retryable sign.
+                for crate::message::signing::OpenedNonceStream {
+                    device_index,
+                    segment,
+                } in streams
+                {
+                    self.mutate(Mutation::Signing(SigningMutation::ConsumeNonces {
+                        device_id: from,
+                        stream_id: segment.stream_id,
+                        up_to_but_not_including: device_index,
+                    }));
+
+                    self.nonce_cache
+                        .check_can_extend(from, &segment)
+                        .map_err(|e| {
+                            Error::coordinator_invalid_message(
+                                message_kind,
+                                format!("couldn't extend nonces: {e}"),
+                            )
+                        })?;
+
+                    self.mutate(Mutation::Signing(SigningMutation::NewNonces {
+                        device_id: from,
+                        nonce_segment: segment,
+                    }));
+                }
+
+                outgoing.push(CoordinatorSend::ToUser(
+                    CoordinatorToUserMessage::ReplenishedNonces { device_id: from },
+                ));
+
+                Ok(outgoing)
+            }
             DeviceToCoordinatorMessage::KeyGen(keygen::DeviceKeygen::Response(response)) => {
                 let keygen_id = response.keygen_id;
                 let (state, entry) = self.pending_keygens.take_entry(keygen_id);

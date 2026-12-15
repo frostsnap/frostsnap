@@ -669,7 +669,8 @@ class _WalletSendPageState extends State<WalletSendPage> {
         TryFinishTxError.insufficientBalance => 'Insufficient Balance',
         TryFinishTxError.nonceLimitExceeded =>
           'This amount needs more coins than your devices can sign at once. '
-              'Lower it, or consolidate your coins from the More menu',
+              'Connect your devices to top them up, lower the amount, or '
+              'consolidate your coins from the More menu',
       };
       showErrorSnackbar(context, 'Invalid transaction: $why');
       return;
