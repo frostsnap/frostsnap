@@ -133,21 +133,38 @@ enum AmountUnit {
 }
 
 class AmountInputController with ChangeNotifier {
-  final BuildTxState state;
+  /// Told the amount in satoshis after every edit, or `null` when there is
+  /// none, so the owner (a send form, a receive request) keeps its own copy.
+  final void Function(int? sats) onAmountChanged;
 
   AmountInputController({
-    required BuildTxState state,
+    required this.onAmountChanged,
     AmountUnit unit = AmountUnit.satoshi,
     int? amount,
     String? error,
   }) : _unit = unit,
        _amount = amount,
-       _textError = error,
-       this.state = state {
+       _textError = error {
     _textEditingController = TextEditingController();
-    _textEditingController.addListener(
-      () => amountText = _textEditingController.text,
-    );
+    _textEditingController.addListener(_onTextChanged);
+  }
+
+  // The text as of the last change, so a cursor move is not taken for an edit.
+  String _lastText = '';
+  // True while the controller itself rewrites the text, which is not an edit.
+  bool _isSettingText = false;
+
+  void _onTextChanged() {
+    final text = _textEditingController.text;
+    if (text != _lastText && !_isSettingText) _isFromRequest = false;
+    _lastText = text;
+    amountText = text;
+  }
+
+  void _setText(String text) {
+    _isSettingText = true;
+    _textEditingController.text = text;
+    _isSettingText = false;
   }
 
   @override
@@ -165,7 +182,10 @@ class AmountInputController with ChangeNotifier {
   set unit(AmountUnit value) {
     if (value == _unit) return;
     _unit = value;
-    _textEditingController.text = amountText;
+    _setText(amountText);
+    // Parse and report in the new unit even when the text came out the same
+    // and the listener stayed quiet: this is where a kept amount comes back.
+    amountText = _textEditingController.text;
     notifyListeners();
   }
 
@@ -174,13 +194,50 @@ class AmountInputController with ChangeNotifier {
   int? get amount => _amount;
   set amount(int? v) {
     _amount = v;
-    _textEditingController.text = amountText;
+    _setText(amountText);
     notifyListeners();
   }
 
-  // Error that can be set externally.
+  // The BIP21 request whose amount last filled the field.
+  String? _request;
+  bool _isFromRequest = false;
+
+  /// Whether the field shows a request's amount the user has not edited.
+  bool get isFromRequest => _isFromRequest;
+
+  /// Whether [request] is the one whose amount last filled the field.
+  bool isSameRequest(String request) => request == _request;
+
+  /// Fill the field with the amount a BIP21 [request] asks for.
+  void fillFromRequest(String request, int sats) {
+    _request = request;
+    amount = sats;
+    _isFromRequest = true;
+    // Setting the text reports only when it changes; the owner hears anyway.
+    onAmountChanged(sats);
+  }
+
+  /// Forget the request that filled the field, so pasting it again fills
+  /// the field again. The amount it put there stays.
+  void forgetRequest() => _request = null;
+
+  /// Empty the field and forget the request that filled it.
+  void clear() {
+    _request = null;
+    _isFromRequest = false;
+    amount = null;
+    onAmountChanged(null);
+  }
+
+  /// Report the field's amount again, for when the owner's copy was replaced.
+  /// A field showing an error reports no amount, since the one it keeps is
+  /// stale and the owner's copy may now hold something else.
+  void reportAmount() => onAmountChanged(error == null ? _amount : null);
+
+  // Error that can be set externally, and cleared with `null`. Any edit clears
+  // it too, before `onAmountChanged` runs, so that callback can set it again.
   String? _customError;
-  set customError(String value) {
+  set customError(String? value) {
     if (value == _customError) return;
     _customError = value;
     notifyListeners();
@@ -229,7 +286,7 @@ class AmountInputController with ChangeNotifier {
       _amount = null;
       _textError = null;
       _customError = null;
-      state.clearAmount(recipient: 0);
+      onAmountChanged(null);
       notifyListeners();
       return;
     }
@@ -252,16 +309,14 @@ class AmountInputController with ChangeNotifier {
       };
     }
 
+    var isChanged = newError != _textError || _customError != null;
+    // The field keeps the last good amount through a parse error, so a unit
+    // switch can still show it, but the owner hears "no amount".
     _amount = newAmount;
-    if (newAmount != null) {
-      state.setAmount(recipient: 0, amount: newAmount);
-    } else {
-      state.clearAmount(recipient: 0);
-    }
-
-    var isChanged = newError != _textError;
     _textError = newError;
     _customError = null;
+    // Last, so the callback sees this edit's state and may set customError.
+    onAmountChanged(newError == null ? newAmount : null);
     if (isChanged) notifyListeners();
   }
 }
@@ -279,6 +334,12 @@ class AmountInput extends StatelessWidget {
   });
 
   onUnitButtonPressed() => model.nextUnit();
+
+  // The field keeps the last good amount through a parse error, so a submit
+  // then would go ahead with an amount the field no longer shows.
+  void _submitIfValid(String text) {
+    if (model.error == null) onSubmitted?.call(text);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -311,8 +372,18 @@ class AmountInput extends StatelessWidget {
         ),
         inputFormatters: [model.unit.formatter],
         autofocus: true,
-        onSubmitted: onSubmitted,
+        onSubmitted: onSubmitted == null ? null : _submitIfValid,
       ),
     );
   }
 }
+
+/// Whether the amount step may continue. The form must hold a valid amount,
+/// and the field must not show an error: after a parse error the form still
+/// holds the last good amount, not the one on screen. Send Max hides the
+/// field, so its error does not count then.
+bool canConfirmAmount({
+  required int? formAmount,
+  required bool isSendMax,
+  required String? fieldError,
+}) => formAmount != null && (isSendMax || fieldError == null);

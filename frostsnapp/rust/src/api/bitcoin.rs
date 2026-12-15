@@ -505,6 +505,11 @@ pub trait AddressExt {
 
     #[frb(sync)]
     fn from_string(s: &str, network: &BitcoinNetwork) -> Option<Address>;
+
+    /// The smallest amount, in satoshis, an output to this address can carry without being
+    /// dust. Send rejects anything below it, so a receive request must not ask for less.
+    #[frb(sync, type_64bit_int)]
+    fn minimal_non_dust(&self) -> u64;
 }
 
 #[frb(external)]
@@ -537,6 +542,11 @@ impl AddressExt for bitcoin::Address {
     #[frb(sync)]
     fn from_string(s: &str, network: &BitcoinNetwork) -> Option<Self> {
         Address::from_str(s).ok()?.require_network(*network).ok()
+    }
+
+    #[frb(sync, type_64bit_int)]
+    fn minimal_non_dust(&self) -> u64 {
+        self.script_pubkey().minimal_non_dust().to_sat()
     }
 }
 
@@ -609,6 +619,47 @@ mod test {
         schnorr_fun::fun::{g, marker::*, Scalar, G},
         tweak::{AppTweak, AppTweakKind, BitcoinBip32Path, NormalIndex},
     };
+
+    /// BIP86's first receive address, a P2TR output.
+    const TAPROOT_ADDRESS: &str = "bc1p5cyxnuxmeuwuvkwfem96lqzszd02n6xdcjrs20cac6yqjjwudpxqkedrcr";
+
+    fn taproot_address() -> Address {
+        <Address as AddressExt>::from_string(TAPROOT_ADDRESS, &BitcoinNetwork::Bitcoin)
+            .expect("BIP86 vector is a mainnet address")
+    }
+
+    #[test]
+    fn bip21_uri_carries_amount_in_btc() {
+        let uri = taproot_address().bip21_uri(Some(25_000), None);
+        assert_eq!(uri, format!("bitcoin:{TAPROOT_ADDRESS}?amount=0.00025"));
+    }
+
+    #[test]
+    fn bip21_uri_writes_amounts_in_btc_without_padding() {
+        for (sats, btc) in [
+            (100_000_000, "1"),
+            (1, "0.00000001"),
+            (29_999_999, "0.29999999"),
+        ] {
+            let uri = taproot_address().bip21_uri(Some(sats), None);
+            assert_eq!(
+                uri,
+                format!("bitcoin:{TAPROOT_ADDRESS}?amount={btc}"),
+                "{sats} sat"
+            );
+        }
+    }
+
+    #[test]
+    fn bip21_uri_without_amount_is_plain() {
+        let uri = taproot_address().bip21_uri(None, None);
+        assert_eq!(uri, format!("bitcoin:{TAPROOT_ADDRESS}"));
+    }
+
+    #[test]
+    fn taproot_minimal_non_dust_is_330() {
+        assert_eq!(taproot_address().minimal_non_dust(), 330);
+    }
 
     fn idx(n: u32) -> NormalIndex {
         NormalIndex::new(n).expect("test index is in range")
