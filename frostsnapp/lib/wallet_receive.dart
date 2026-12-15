@@ -182,6 +182,27 @@ class _AddressListState extends State<AddressList> {
   }
 }
 
+/// Opens [address] in the receive sheet, as Check address does; with
+/// [verify], straight into checking it on the device.
+Future<void> showAddressInReceive(
+  BuildContext context,
+  WalletContext walletCtx,
+  AddressInfo address, {
+  bool verify = false,
+}) => showBottomSheetOrDialog(
+  context,
+  title: Text(address.external ? 'Receive' : 'Change'),
+  builder: (context, scrollController) => walletCtx.wrap(
+    ReceivePage(
+      wallet: walletCtx.wallet,
+      txStream: walletCtx.txStream,
+      scrollController: scrollController,
+      address: address,
+      verifyOnOpen: verify,
+    ),
+  ),
+);
+
 enum ReceivePageFocus { share, verify, awaitTx }
 
 class ReceivePage extends StatefulWidget {
@@ -192,12 +213,16 @@ class ReceivePage extends StatefulWidget {
   /// The address to open on, or the next receive address when null.
   final AddressInfo? address;
 
+  /// Start verifying [address] on the device as soon as the page opens.
+  final bool verifyOnOpen;
+
   const ReceivePage({
     super.key,
     this.scrollController,
     required this.wallet,
     required this.txStream,
     this.address,
+    this.verifyOnOpen = false,
   });
 
   @override
@@ -323,6 +348,12 @@ class _ReceiverPageState extends State<ReceivePage> {
     super.initState();
 
     _address = widget.address ?? wallet.nextAddress();
+    if (widget.verifyOnOpen) {
+      // After the first frame: verifying pushes the device prompt.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) focus = ReceivePageFocus.verify;
+      });
+    }
 
     txStreamSub = widget.txStream.listen((txState) {
       if (context.mounted) {
@@ -677,6 +708,7 @@ class _ReceiverPageState extends State<ReceivePage> {
 
   void showAddressQr(BuildContext context, AddressInfo address) async {
     if (mounted) focus = ReceivePageFocus.share;
+    // Light in either appearance: QR codes scan most reliably dark-on-light.
     final theme = Theme.of(context).copyWith(
       colorScheme: ColorScheme.fromSeed(
         brightness: Brightness.light,
@@ -881,12 +913,16 @@ class _BlurredAddressState extends State<_BlurredAddress>
             crossAxisAlignment: CrossAxisAlignment.start,
             spacing: 8,
             children: [
-              Icon(Icons.warning_amber_rounded, color: cautionColor, size: 20),
+              Icon(
+                Icons.warning_amber_rounded,
+                color: legibleAccent(theme, cautionColor),
+                size: 20,
+              ),
               Expanded(
                 child: Text(
                   "Don't trust this screen — check where you have scanned or pasted the address against the address shown on your device.",
                   style: theme.textTheme.bodySmall?.copyWith(
-                    color: cautionColor,
+                    color: legibleAccent(theme, cautionColor),
                   ),
                 ),
               ),

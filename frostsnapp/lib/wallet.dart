@@ -2,6 +2,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:frostsnap/backup_workflow.dart';
 import 'package:frostsnap/contexts.dart';
+import 'package:frostsnap/desktop/app_commands.dart';
+import 'package:frostsnap/desktop/desktop_layout.dart';
+import 'package:frostsnap/desktop/desktop_wallet_view.dart';
+import 'package:frostsnap/desktop/home_commands.dart';
+import 'package:frostsnap/desktop/status_bar.dart';
 import 'package:frostsnap/device_list.dart';
 import 'package:frostsnap/firmware_upgrade_bubble.dart';
 import 'package:frostsnap/global.dart';
@@ -121,7 +126,8 @@ class WalletHome extends StatelessWidget {
     );
 
     final mediaSize = MediaQuery.sizeOf(context);
-    final isNarrowDisplay = mediaSize.width < 840;
+    // The desktop layout always keeps the drawer open beside the content.
+    final isNarrowDisplay = !isDesktopLayout() && mediaSize.width < 840;
     final drawer = WalletDrawer(
       scaffoldKey: scaffoldKey,
       isRounded: isNarrowDisplay,
@@ -142,7 +148,9 @@ class WalletHome extends StatelessWidget {
               WalletItemKey item => item.tryWrapInWalletContext(
                 key: Key('wrapped-${item.frostKey.keyId().toHex()}'),
                 context: context,
-                child: TxList(key: Key(item.frostKey.keyId().toHex())),
+                child: isDesktopLayout()
+                    ? DesktopWalletView(key: Key(item.frostKey.keyId().toHex()))
+                    : TxList(key: Key(item.frostKey.keyId().toHex())),
               ),
               WalletItemRestoration item => WalletRecoveryPage(
                 key: Key(item.restorationState.restorationId.toHex()),
@@ -212,21 +220,60 @@ class WalletHome extends StatelessWidget {
               const FirmwareUpgradeBubble(),
             ],
           ),
-          bottomNavigationBar: bottomBar,
+          // The desktop header carries these actions instead.
+          bottomNavigationBar: isDesktopLayout() ? null : bottomBar,
         );
       },
     );
 
-    return Row(
-      children: [
-        AnimatedSize(
-          duration: Durations.medium4,
-          curve: Curves.easeInOutCubicEmphasized,
-          child: isNarrowDisplay ? const SizedBox.shrink() : drawer,
+    final statusBar = ListenableBuilder(
+      listenable: walletListController,
+      builder: (context, _) => switch (walletListController.selected) {
+        // Keyed so a newly selected wallet gets fresh streams.
+        WalletItemKey item => item.tryWrapInWalletContext(
+          key: Key('status-${item.frostKey.keyId().toHex()}'),
+          context: context,
+          child: const WalletStatusBar(),
         ),
-        Flexible(child: scaffold),
-      ],
+        _ => const WalletStatusBar(),
+      },
     );
+
+    final settingsCtx = SettingsContext.of(context)!;
+    final page = ListenableBuilder(
+      // The view on screen decides which view commands are greyed out.
+      listenable: Listenable.merge([walletListController, homeCtx.walletViews]),
+      // Phones bind no commands, so they need not look the wallet up.
+      builder: (context, frame) => !isDesktopLayout()
+          ? frame!
+          : StreamBuilder<DisplaySettings>(
+              stream: settingsCtx.displaySettings,
+              builder: (context, display) => DesktopCommandScope(
+                commands: homeCommands(
+                  context,
+                  walletListController,
+                  balanceHidden:
+                      display.data?.hideBalance ??
+                      settingsCtx.settings.hideBalance(),
+                ),
+                child: frame!,
+              ),
+            ),
+      child: DesktopFrame(
+        statusBar: statusBar,
+        child: Row(
+          children: [
+            AnimatedSize(
+              duration: Durations.medium4,
+              curve: Curves.easeInOutCubicEmphasized,
+              child: isNarrowDisplay ? const SizedBox.shrink() : drawer,
+            ),
+            Flexible(child: scaffold),
+          ],
+        ),
+      ),
+    );
+    return DesktopMinWindow(child: page);
   }
 }
 
@@ -335,7 +382,6 @@ class _TxListState extends State<TxList> {
     final walletCtx = WalletContext.of(context);
     if (walletCtx == null) return SizedBox();
     final settingsCtx = SettingsContext.of(context)!;
-    final fsCtx = FrostsnapContext.of(context)!;
     final frostKey = coord.getFrostKey(keyId: walletCtx.keyId);
 
     // TODO: This is a hack to scroll to top every time we switch wallets.
@@ -400,63 +446,15 @@ class _TxListState extends State<TxList> {
                     tx: unbroadcastedTx.tx,
                     now: now,
                   );
-                  final session = unbroadcastedTx.activeSession;
-                  if (session != null) {
-                    final signingState = session.state();
-                    return TxSentOrReceivedTile(
-                      onTap: () => showBottomSheetOrDialog(
-                        context,
-                        title: Text('Transaction Details'),
-                        builder: (context, scrollController) => walletCtx.wrap(
-                          TxDetailsPage(
-                            scrollController: scrollController,
-                            txStates: walletCtx.txStream,
-                            txDetails: txDetails,
-                            psbtMan: fsCtx.psbtManager,
-                            signingParams: RestoreSigning.of(
-                              sessionId: signingState.sessionId,
-                              masterAppkey: walletCtx.masterAppkey,
-                            ),
-                          ),
-                        ),
-                      ),
-                      txDetails: txDetails,
-                      signingState: signingState,
-                    );
-                  } else {
-                    return TxSentOrReceivedTile(
-                      onTap: () => showBottomSheetOrDialog(
-                        context,
-                        title: Text('Transaction Details'),
-                        builder: (context, scrollController) {
-                          // Null only if the session was forgotten between listing this
-                          // tile and tapping it; then there is nothing to broadcast and
-                          // the plain view is the honest screen.
-                          final params = SigningFinished.of(
-                            sessionId: unbroadcastedTx.sessionId,
-                            masterAppkey: walletCtx.masterAppkey,
-                          );
-                          return walletCtx.wrap(
-                            params == null
-                                ? TxDetailsPage(
-                                    scrollController: scrollController,
-                                    txStates: walletCtx.txStream,
-                                    txDetails: txDetails,
-                                    psbtMan: fsCtx.psbtManager,
-                                  )
-                                : TxDetailsPage.needsBroadcast(
-                                    scrollController: scrollController,
-                                    txStates: walletCtx.txStream,
-                                    txDetails: txDetails,
-                                    signingParams: params,
-                                    psbtMan: fsCtx.psbtManager,
-                                  ),
-                          );
-                        },
-                      ),
-                      txDetails: txDetails,
-                    );
-                  }
+                  return TxSentOrReceivedTile(
+                    onTap: () => showUnbroadcastedTxDetails(
+                      context,
+                      walletCtx,
+                      unbroadcastedTx,
+                    ),
+                    txDetails: txDetails,
+                    signingState: unbroadcastedTx.activeSession?.state(),
+                  );
                 });
 
             return SliverVisibility(
@@ -487,18 +485,7 @@ class _TxListState extends State<TxList> {
                   );
                   return TxSentOrReceivedTile(
                     txDetails: txDetails,
-                    onTap: () => showBottomSheetOrDialog(
-                      context,
-                      title: Text('Transaction Details'),
-                      builder: (context, scrollController) => walletCtx.wrap(
-                        TxDetailsPage(
-                          scrollController: scrollController,
-                          txStates: walletCtx.txStream,
-                          txDetails: txDetails,
-                          psbtMan: fsCtx.psbtManager,
-                        ),
-                      ),
-                    ),
+                    onTap: () => showTxDetails(context, walletCtx, txDetails),
                   );
                 },
               );
@@ -700,10 +687,7 @@ class WalletDrawer extends StatelessWidget {
               );
             } else if (index == walletCount + 2) {
               scaffoldKey.currentState?.closeDrawer();
-              await Navigator.push(
-                context,
-                MaterialPageRoute(builder: (context) => SettingsPage()),
-              );
+              await openSettings(context);
             }
           },
           selectedIndex: controller.selectedIndex ?? controller.wallets.length,
@@ -748,32 +732,7 @@ class WalletBottomBar extends StatelessWidget {
     );
 
     final receiveButton = TextButton.icon(
-      onPressed: () async {
-        final backupRun = coord.getBackupRun(keyId: walletCtx.wallet.keyId());
-        if (!backupRun.isComplete) {
-          final frostKey = walletCtx.wallet.frostKey();
-          if (frostKey != null) {
-            final accessStructure = frostKey.accessStructures()[0];
-            final choice = await showSecureWalletDialog(
-              context,
-              accessStructure,
-            );
-            if (choice != SecureWalletChoice.later) return;
-          }
-        }
-        if (!context.mounted) return;
-        showBottomSheetOrDialog(
-          context,
-          title: Text('Receive'),
-          builder: (context, scrollController) => walletCtx.wrap(
-            ReceivePage(
-              wallet: walletCtx.wallet,
-              txStream: walletCtx.txStream,
-              scrollController: scrollController,
-            ),
-          ),
-        );
-      },
+      onPressed: () => showReceive(context, walletCtx),
       label: Text('Receive', softWrap: false, overflow: TextOverflow.fade),
       icon: Icon(Icons.south_east),
       style: textButtonStyle,
@@ -787,7 +746,8 @@ class WalletBottomBar extends StatelessWidget {
         final hasOutgoing = value > 0;
 
         final button = TextButton.icon(
-          onPressed: () async => await showPickOutgoingTxDialog(context),
+          onPressed: () async =>
+              await showPickOutgoingTxDialog(context, walletCtx),
           label: Text(
             hasOutgoing ? 'Continue' : 'Send',
             softWrap: false,
@@ -806,12 +766,7 @@ class WalletBottomBar extends StatelessWidget {
     );
 
     final moreButton = IconButton(
-      onPressed: () => showBottomSheetOrDialog(
-        context,
-        title: Text('More Actions'),
-        builder: (context, scrollController) =>
-            walletCtx.wrap(WalletMore(scrollController: scrollController)),
-      ),
+      onPressed: () => showWalletMore(context, walletCtx),
       icon: Icon(Icons.more_vert_rounded),
       style: iconButtonStyle,
       tooltip: 'More',
@@ -851,127 +806,223 @@ class WalletBottomBar extends StatelessWidget {
       ),
     );
   }
+}
 
-  Future<void> showTxDetailsDialog(
-    BuildContext context,
-    UnbroadcastedTx unbroadcastedTx,
-  ) async {
-    final walletCtx = WalletContext.of(context)!;
-    final fsCtx = FrostsnapContext.of(context)!;
-
-    final txDetails = TxDetailsModel(
-      tx: unbroadcastedTx.tx,
-      now: DateTime.now(),
-    );
-    final session = unbroadcastedTx.activeSession;
-    if (session != null) {
-      await showBottomSheetOrDialog(
-        context,
-        title: Text('Transaction Details'),
-        builder: (context, scrollController) => walletCtx.wrap(
-          TxDetailsPage(
-            scrollController: scrollController,
-            txStates: walletCtx.txStream,
-            txDetails: txDetails,
-            psbtMan: fsCtx.psbtManager,
-            signingParams: RestoreSigning.of(
-              sessionId: session.state().sessionId,
-              masterAppkey: walletCtx.masterAppkey,
-            ),
-          ),
-        ),
-      );
-    } else {
-      await showBottomSheetOrDialog(
-        context,
-        title: Text('Transaction Details'),
-        builder: (context, scrollController) {
-          final params = SigningFinished.of(
-            sessionId: unbroadcastedTx.sessionId,
-            masterAppkey: walletCtx.masterAppkey,
-          );
-          return walletCtx.wrap(
-            params == null
-                ? TxDetailsPage(
-                    scrollController: scrollController,
-                    txStates: walletCtx.txStream,
-                    txDetails: txDetails,
-                    psbtMan: fsCtx.psbtManager,
-                  )
-                : TxDetailsPage.needsBroadcast(
-                    scrollController: scrollController,
-                    txStates: walletCtx.txStream,
-                    txDetails: txDetails,
-                    signingParams: params,
-                    psbtMan: fsCtx.psbtManager,
-                  ),
-          );
-        },
-      );
+/// Opens Receive, first offering to finish the wallet's backups.
+/// Before an address is handed out, offers to finish an unfinished backup.
+/// `false` when the user went to finish it or backed out, and then nothing
+/// should be handed out yet.
+Future<bool> readyToReceive(
+  BuildContext context,
+  WalletContext walletCtx,
+) async {
+  final backupRun = coord.getBackupRun(keyId: walletCtx.wallet.keyId());
+  if (!backupRun.isComplete) {
+    final frostKey = walletCtx.wallet.frostKey();
+    if (frostKey != null) {
+      final accessStructure = frostKey.accessStructures()[0];
+      final choice = await showSecureWalletDialog(context, accessStructure);
+      if (choice != SecureWalletChoice.later) return false;
     }
   }
+  return context.mounted;
+}
 
-  Future<void> showPickOutgoingTxDialog(BuildContext context) async {
-    final walletCtx = WalletContext.of(context)!;
-    final unbroadcastedTxs = coord.unbroadcastedTxs(
-      sWallet: walletCtx.wallet.superWallet,
-      masterAppkey: walletCtx.masterAppkey,
-    );
+Future<void> showReceive(BuildContext context, WalletContext walletCtx) async {
+  if (!await readyToReceive(context, walletCtx)) return;
+  if (!context.mounted) return;
+  showBottomSheetOrDialog(
+    context,
+    title: Text('Receive'),
+    builder: (context, scrollController) => walletCtx.wrap(
+      ReceivePage(
+        wallet: walletCtx.wallet,
+        txStream: walletCtx.txStream,
+        scrollController: scrollController,
+      ),
+    ),
+  );
+}
 
-    if (unbroadcastedTxs.length == 0) {
-      await showBottomSheetOrDialog(
-        context,
-        title: Text('Send'),
-        builder: (context, scrollController) => walletCtx.wrap(
-          WalletSendPage(
-            scrollController: scrollController,
-            superWallet: walletCtx.superWallet,
-            masterAppkey: walletCtx.masterAppkey,
-          ),
-        ),
-      );
-      return;
-    }
+/// Opens a transaction from the wallet's history.
+Future<void> showTxDetails(
+  BuildContext context,
+  WalletContext walletCtx,
+  TxDetailsModel txDetails,
+) {
+  final fsCtx = FrostsnapContext.of(context)!;
+  return showBottomSheetOrDialog(
+    context,
+    title: Text('Transaction Details'),
+    builder: (context, scrollController) => walletCtx.wrap(
+      TxDetailsPage(
+        scrollController: scrollController,
+        txStates: walletCtx.txStream,
+        txDetails: txDetails,
+        psbtMan: fsCtx.psbtManager,
+      ),
+    ),
+  );
+}
 
-    if (unbroadcastedTxs.length == 1) {
-      await showTxDetailsDialog(context, unbroadcastedTxs.first);
-      return;
-    }
+/// What the details sheet needs to carry on with an unbroadcast transaction.
+///
+/// The session can finish signing between listing the transaction and
+/// opening it, so a session no longer signing is looked up as finished.
+/// `null` when it was forgotten as well. Then there is nothing to sign or
+/// broadcast, and the plain details are the honest screen.
+TxSigningParams? unbroadcastSigningParams(
+  SignSessionId sessionId,
+  MasterAppkey masterAppkey,
+) =>
+    RestoreSigning.of(sessionId: sessionId, masterAppkey: masterAppkey) ??
+    SigningFinished.of(sessionId: sessionId, masterAppkey: masterAppkey);
 
-    final parentCtx = context;
+/// Opens a transaction still being signed, or signed and not yet broadcast,
+/// where the user can carry on.
+Future<void> showUnbroadcastedTxDetails(
+  BuildContext context,
+  WalletContext walletCtx,
+  UnbroadcastedTx unbroadcastedTx,
+) async {
+  final fsCtx = FrostsnapContext.of(context)!;
+  final txDetails = TxDetailsModel(tx: unbroadcastedTx.tx, now: DateTime.now());
+  // Looked up once, so the sheet keeps its mode when it rebuilds.
+  final params = unbroadcastSigningParams(
+    unbroadcastedTx.sessionId,
+    walletCtx.masterAppkey,
+  );
+  await showBottomSheetOrDialog(
+    context,
+    title: Text('Transaction Details'),
+    builder: (context, scrollController) => walletCtx.wrap(
+      params is SigningFinished
+          ? TxDetailsPage.needsBroadcast(
+              scrollController: scrollController,
+              txStates: walletCtx.txStream,
+              txDetails: txDetails,
+              signingParams: params,
+              psbtMan: fsCtx.psbtManager,
+            )
+          : TxDetailsPage(
+              scrollController: scrollController,
+              txStates: walletCtx.txStream,
+              txDetails: txDetails,
+              psbtMan: fsCtx.psbtManager,
+              signingParams: params,
+            ),
+    ),
+  );
+}
+
+/// Opens Send, or the outgoing transaction(s) still waiting to be signed or
+/// broadcast, so a second send cannot start over an unfinished one.
+///
+/// [coins], when given, are the coins the new send spends.
+Future<void> showPickOutgoingTxDialog(
+  BuildContext context,
+  WalletContext walletCtx, {
+  List<OutPoint>? coins,
+}) async {
+  final unbroadcastedTxs = coord.unbroadcastedTxs(
+    sWallet: walletCtx.wallet.superWallet,
+    masterAppkey: walletCtx.masterAppkey,
+  );
+
+  if (unbroadcastedTxs.length == 0) {
     await showBottomSheetOrDialog(
-      parentCtx,
-      builder: (context, scrollController) {
-        return CustomScrollView(
-          controller: scrollController,
-          shrinkWrap: true,
-          physics: ClampingScrollPhysics(),
-          slivers: [
-            SliverSafeArea(
-              sliver: SliverList.builder(
-                itemCount: unbroadcastedTxs.length,
-                itemBuilder: (BuildContext context, int index) {
-                  final uncanonicalTx = unbroadcastedTxs[index];
-                  final txDetails = TxDetailsModel(
-                    tx: uncanonicalTx.tx,
-                    now: DateTime.now(),
-                  );
-                  return TxSentOrReceivedTile(
-                    txDetails: txDetails,
-                    signingState: uncanonicalTx.activeSession?.state(),
-                    onTap: () {
-                      Navigator.popUntil(context, (r) => r.isFirst);
-                      showTxDetailsDialog(parentCtx, uncanonicalTx);
-                    },
-                  );
-                },
-              ),
-            ),
-          ],
-        );
-      },
+      context,
+      title: Text('Send'),
+      builder: (context, scrollController) => walletCtx.wrap(
+        WalletSendPage(
+          scrollController: scrollController,
+          superWallet: walletCtx.superWallet,
+          masterAppkey: walletCtx.masterAppkey,
+          txStream: walletCtx.txStream,
+          initialCoins: coins,
+        ),
+      ),
     );
+    return;
   }
+
+  // A send started earlier has to be finished or cancelled before another
+  // starts, so chosen coins can't go anywhere yet. Say so rather than drop
+  // them unseen.
+  if (coins != null && !await _confirmUnfinishedSend(context)) return;
+  if (!context.mounted) return;
+
+  if (unbroadcastedTxs.length == 1) {
+    await showUnbroadcastedTxDetails(
+      context,
+      walletCtx,
+      unbroadcastedTxs.first,
+    );
+    return;
+  }
+
+  final parentCtx = context;
+  await showBottomSheetOrDialog(
+    parentCtx,
+    builder: (context, scrollController) {
+      return CustomScrollView(
+        controller: scrollController,
+        shrinkWrap: true,
+        physics: ClampingScrollPhysics(),
+        slivers: [
+          SliverSafeArea(
+            sliver: SliverList.builder(
+              itemCount: unbroadcastedTxs.length,
+              itemBuilder: (BuildContext context, int index) {
+                final uncanonicalTx = unbroadcastedTxs[index];
+                final txDetails = TxDetailsModel(
+                  tx: uncanonicalTx.tx,
+                  now: DateTime.now(),
+                );
+                return TxSentOrReceivedTile(
+                  txDetails: txDetails,
+                  signingState: uncanonicalTx.activeSession?.state(),
+                  onTap: () {
+                    Navigator.popUntil(context, (r) => r.isFirst);
+                    showUnbroadcastedTxDetails(
+                      parentCtx,
+                      walletCtx,
+                      uncanonicalTx,
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      );
+    },
+  );
+}
+
+/// Whether to show the unfinished send in place of spending chosen coins.
+Future<bool> _confirmUnfinishedSend(BuildContext context) async {
+  final show = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Finish the send you started'),
+      content: const Text(
+        'A transaction you started is still waiting to be signed or '
+        'broadcast. Finish or cancel it, and then spend these coins.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Not now'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Show transaction'),
+        ),
+      ],
+    ),
+  );
+  return show == true;
 }
 
 class UpdatingBalance extends StatefulWidget {
@@ -1084,10 +1135,7 @@ class _UpdatingBalanceState extends State<UpdatingBalance> {
                           : theme.textTheme.headlineSmall,
                       showSign: false,
                     ),
-                    onTap: () {
-                      final ss = settings!.settings;
-                      ss.setHideBalance(value: !ss.hideBalance());
-                    },
+                    onTap: () => toggleHideBalance(settings!.settings),
                   ),
                   if (pendingIncomingBalance > 0)
                     Row(
@@ -1287,9 +1335,10 @@ class BackupWarningBanner extends StatelessWidget {
             final hasFunds =
                 (txState?.balance ?? 0) > 0 ||
                 (txState?.untrustedPendingBalance ?? 0) > 0;
+            final theme = Theme.of(context);
             final color = hasFunds
-                ? Theme.of(context).colorScheme.error
-                : cautionColor;
+                ? theme.colorScheme.error
+                : legibleAccent(theme, cautionColor);
 
             if (shrink) {
               return Padding(
@@ -1319,15 +1368,21 @@ class BackupWarningBanner extends StatelessWidget {
     );
   }
 
-  void onTap(BuildContext context, WalletContext walletContext) async {
-    await MaybeFullscreenDialog.show(
-      context: context,
-      child: walletContext.wrap(
-        BackupChecklist(
-          accessStructure: frostKey.accessStructures()[0],
-          showAppBar: true,
-        ),
-      ),
-    );
-  }
+  void onTap(BuildContext context, WalletContext walletContext) =>
+      showBackupChecklist(context, walletContext, frostKey);
 }
+
+/// Opens the wallet's backup checklist.
+Future<void> showBackupChecklist(
+  BuildContext context,
+  WalletContext walletCtx,
+  FrostKey frostKey,
+) => MaybeFullscreenDialog.show(
+  context: context,
+  child: walletCtx.wrap(
+    BackupChecklist(
+      accessStructure: frostKey.accessStructures()[0],
+      showAppBar: true,
+    ),
+  ),
+);

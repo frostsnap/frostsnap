@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:frostsnap/theme.dart';
 
 class PhysicalBackupSuccessView extends StatelessWidget {
   final String deviceName;
@@ -11,7 +12,11 @@ class PhysicalBackupSuccessView extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Icon(Icons.check_circle, size: 64, color: Colors.green),
+        Icon(
+          Icons.check_circle,
+          size: 64,
+          color: legibleAccent(theme, Colors.green),
+        ),
         const SizedBox(height: 24),
         Text(
           'Physical backup restored successfully on to $deviceName!',

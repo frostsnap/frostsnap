@@ -11,10 +11,13 @@ use bitcoin::Transaction as RTransaction;
 use bitcoin::Txid;
 pub use bitcoin::{Address, Network as BitcoinNetwork, Psbt};
 use flutter_rust_bridge::frb;
+use frostsnap_coordinator::bitcoin::chain_sync::WATCHED_PAST_NEXT;
+use frostsnap_coordinator::bitcoin::send::CoinChoice;
 pub use frostsnap_coordinator::bitcoin::wallet::AddressInfo;
 pub use frostsnap_coordinator::bitcoin::wallet::PsbtValidationError;
 pub use frostsnap_coordinator::bitcoin::{chain_sync::ChainClient, wallet::CoordSuperWallet};
 pub use frostsnap_coordinator::verify_address::VerifyAddressProtocolState;
+use frostsnap_core::tweak::{BitcoinAccount, BitcoinAccountKeychain};
 
 use frostsnap_core::{DeviceId, KeyId, MasterAppkey};
 use std::str::FromStr;
@@ -125,6 +128,51 @@ impl SuperWallet {
         self.inner.lock().unwrap().list_addresses(master_appkey)
     }
 
+    /// The receive or change addresses for the address list, up to and including the next one,
+    /// with how many transactions touched each and what it still holds. The change row marked
+    /// next skips what in-flight signing sessions hold, as [`Self::commit_send`] does.
+    #[frb(sync)]
+    pub fn address_rows(
+        &self,
+        coord: RustAutoOpaque<Coordinator>,
+        master_appkey: MasterAppkey,
+        change: bool,
+    ) -> Vec<AddressRow> {
+        let reserved = coord
+            .blocking_read()
+            .0
+            .inner()
+            .reserved_change_indices(master_appkey, BitcoinAccount::default());
+        self.rows_reserving(master_appkey, change, reserved)
+    }
+
+    pub(crate) fn rows_reserving(
+        &self,
+        master_appkey: MasterAppkey,
+        change: bool,
+        reserved_change: impl IntoIterator<Item = u32>,
+    ) -> Vec<AddressRow> {
+        let keychain = if change {
+            BitcoinAccountKeychain::internal()
+        } else {
+            BitcoinAccountKeychain::external()
+        };
+        self.inner
+            .lock()
+            .unwrap()
+            .address_rows(master_appkey, keychain, reserved_change)
+            .into_iter()
+            .map(AddressRow::from)
+            .collect()
+    }
+
+    /// How many addresses past the next one the wallet asks its server about. A payment further
+    /// out is not seen until the wallet reaches it.
+    #[frb(sync)]
+    pub fn address_scan_ahead(&self) -> u32 {
+        WATCHED_PAST_NEXT
+    }
+
     #[frb(sync)]
     pub fn test_address_info() -> AddressInfo {
         AddressInfo {
@@ -160,15 +208,28 @@ impl SuperWallet {
             .map(|path| path.label())
     }
 
+    /// Also pushes a fresh [`TxState`] to the wallet's stream when the address was not shared
+    /// yet. Nothing on chain changed, but the address list marks the next address from this, and
+    /// an address can be handed out from Receive, Check address or the list itself.
     pub fn mark_address_shared(
         &self,
         master_appkey: MasterAppkey,
         derivation_index: u32,
     ) -> Result<bool> {
-        self.inner
-            .lock()
-            .unwrap()
-            .mark_address_shared(master_appkey, derivation_index)
+        let mut inner = self.inner.lock().unwrap();
+        let already_shared = inner.mark_address_shared(master_appkey, derivation_index)?;
+        if !already_shared {
+            let wallet_streams = self.wallet_streams.lock().unwrap();
+            if let Some(stream) = wallet_streams.get(&master_appkey) {
+                if let Err(err) = stream.add(inner.list_transactions(master_appkey).into()) {
+                    tracing::error!(
+                        err = err.to_string(),
+                        "failed to push shared-address change"
+                    );
+                }
+            }
+        }
+        Ok(already_shared)
     }
 
     pub fn rebroadcast(&self, txid: String) -> Result<()> {
@@ -197,27 +258,6 @@ impl SuperWallet {
             .collect())
     }
 
-    #[frb(sync)]
-    pub fn calculate_available(
-        &self,
-        master_appkey: MasterAppkey,
-        target_addresses: Vec<RustAutoOpaque<Address>>,
-        feerate: f32,
-        max_inputs: Option<u32>,
-    ) -> u64 {
-        let mut wallet = self.inner.lock().unwrap();
-        wallet
-            .calculate_avaliable_value(
-                master_appkey,
-                target_addresses
-                    .into_iter()
-                    .map(|a| a.blocking_read().clone()),
-                feerate,
-                max_inputs.map(|n| n as usize),
-            )
-            .max(0) as u64
-    }
-
     /// Start building transaction.
     ///
     /// Returns `None` if wallet under `master_appkey` is incomplete.
@@ -240,6 +280,7 @@ impl SuperWallet {
                 confirmation_target: super::transaction::ConfirmationTarget::default(),
                 recipients: Vec::new(),
                 access_id: None,
+                coins: CoinChoice::Automatic,
             })),
         };
         Some(state)
@@ -281,8 +322,8 @@ impl SuperWallet {
     }
 
     /// How many spendable coins a standard restore could miss and would be worth rescuing at
-    /// `feerate`, and their total sats — the wallet's next outgoing transaction consolidates them
-    /// automatically.
+    /// `feerate`, and their total sats — the next outgoing transaction whose coins the wallet
+    /// chooses consolidates them automatically. Frozen coins are not counted.
     ///
     /// `feerate` is the bar for mentioning a coin at all, not a price: nothing is spent here, and
     /// the caller decides what counts as worth rescuing. What a rescue actually moves is decided
@@ -299,14 +340,51 @@ impl SuperWallet {
             .gap_stranded_value(master_appkey, feerate)
     }
 
-    /// Also requires each of `signers` to have a nonce for every input the wallet signs.
+    /// Read an imported PSBT for signing. Refused when it spends a frozen coin — see
+    /// [`CoordSuperWallet::template_from_psbt`]. Also requires each of `signers` to have a nonce
+    /// for every input the wallet signs.
     pub fn psbt_to_unsigned_tx(
         &self,
         psbt: &Psbt,
         master_appkey: MasterAppkey,
         signers: &mut SignerSelection,
     ) -> Result<UnsignedTx, PsbtValidationError> {
-        UnsignedTx::from_psbt(psbt, master_appkey, signers)
+        UnsignedTx::from_psbt(
+            psbt,
+            master_appkey,
+            &mut self.inner.lock().unwrap(),
+            signers,
+        )
+    }
+}
+
+/// One address as the address list shows it. A plain value on the Dart side, like
+/// [`super::coins::Coin`], so reading a row is not a call into Rust.
+#[derive(Debug, Clone)]
+#[frb(non_opaque, type_64bit_int)]
+pub struct AddressRow {
+    pub index: u32,
+    /// Formatted for the wallet's network.
+    pub address: String,
+    pub is_change: bool,
+    pub used: bool,
+    pub tx_count: u32,
+    /// Unspent value on the address, frozen coins included.
+    pub balance: u64,
+    pub is_next: bool,
+}
+
+impl From<frostsnap_coordinator::bitcoin::wallet::AddressRow> for AddressRow {
+    fn from(row: frostsnap_coordinator::bitcoin::wallet::AddressRow) -> Self {
+        Self {
+            index: row.index,
+            address: row.address.to_string(),
+            is_change: !row.external,
+            used: row.used,
+            tx_count: row.tx_count,
+            balance: row.balance,
+            is_next: row.is_next,
+        }
     }
 }
 
@@ -336,5 +414,57 @@ impl super::coordinator::Coordinator {
         self.0
             .verify_address(key_id, address_index, SinkWrap(sink))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::test_wallet::TestWallet;
+
+    #[test]
+    fn address_rows_read_the_keychain_asked_for() {
+        let w = TestWallet::new();
+        w.fund(1, 20_000);
+
+        let receive = w.super_wallet.rows_reserving(w.master_appkey, false, []);
+        assert_eq!(receive.len(), 3, "receive #0 to the next one, #2");
+        assert!(receive.iter().all(|row| !row.is_change));
+        assert_eq!((receive[1].balance, receive[1].tx_count), (20_000, 1));
+        assert!(receive[2].is_next);
+
+        let change = w.super_wallet.rows_reserving(w.master_appkey, true, []);
+        assert!(change.iter().all(|row| row.is_change));
+        assert_eq!(change.iter().map(|row| row.balance).sum::<u64>(), 0);
+    }
+
+    /// The app imports every PSBT through this, so it is where a PSBT spending a frozen coin has
+    /// to be refused, and taken again once the coin is unfrozen.
+    #[test]
+    fn an_imported_psbt_spending_a_frozen_coin_is_refused_until_it_is_unfrozen() {
+        let w = TestWallet::new();
+        let coin = w.fund(3, 500_000);
+        let psbt = w.psbt_spending(coin, 3, 500_000);
+        let import = |w: &TestWallet| {
+            w.super_wallet.psbt_to_unsigned_tx(
+                &psbt,
+                w.master_appkey,
+                &mut TestWallet::no_signers(),
+            )
+        };
+        assert!(import(&w).is_ok(), "nothing is frozen yet");
+
+        w.set_frozen(coin, true);
+        let err = import(&w).expect_err("the coin it spends is frozen");
+        assert!(
+            err.to_string()
+                .starts_with("This PSBT spends the frozen coin of 500,000 sats at "),
+            "got: {err}"
+        );
+
+        w.set_frozen(coin, false);
+        assert!(
+            import(&w).is_ok(),
+            "and it is taken once the coin is unfrozen"
+        );
     }
 }
