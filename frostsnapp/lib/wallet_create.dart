@@ -7,7 +7,6 @@ import 'package:frostsnap/device_action_fullscreen_dialog.dart';
 import 'package:frostsnap/hex.dart';
 import 'package:frostsnap/secure_key_provider.dart';
 import 'package:frostsnap/settings.dart';
-import 'package:frostsnap/snackbar.dart';
 import 'package:frostsnap/threshold_selector.dart';
 import 'package:frostsnap/network_advanced_options.dart';
 import 'package:frostsnap/src/rust/api.dart';
@@ -711,12 +710,18 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
     setState(() => _keygenInFlight = true);
     try {
       final participants = _controller.deviceSetup.participants.toList();
+      final names = _controller.deviceSetup.names;
+      final deviceNames = [
+        for (final id in participants)
+          if (names[id] case final name?) DeviceNameCommit(id: id, name: name),
+      ];
       final stream = coord
           .generateNewKey(
             threshold: form.threshold!,
             devices: participants,
             keyName: form.name!,
             network: form.network,
+            deviceNames: deviceNames,
           )
           .toBehaviorSubject();
 
@@ -750,13 +755,6 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
 
           if (!state.allAcks) continue;
 
-          final names = _controller.deviceSetup.names;
-          final deviceNames = [
-            for (final id in state.devices)
-              if (names[id] case final name?)
-                DeviceNameCommit(id: id, name: name),
-          ];
-
           // The "Final check" dialog owns the finalize itself: tapping Yes
           // shows an in-button spinner while it saves to devices, then pops
           // the resulting AccessStructureRef (null if the user tapped No or
@@ -785,13 +783,18 @@ class _WalletCreatePageState extends State<WalletCreatePage> {
                         Navigator.pop(dialogContext, asRef);
                       }
                     } catch (e) {
+                      // Whatever failed, this keygen is over. The devices step
+                      // shows any device that did save as already holding a key.
+                      await coord.cancelProtocol();
                       if (dialogContext.mounted) {
                         Navigator.pop(dialogContext, null);
                       }
                       if (context.mounted) {
-                        showErrorSnackbar(
+                        _controller.back(context);
+                        showErrorDialog(
                           context,
-                          'Failed to finalize keygen: $e',
+                          title: const Text("Wallet wasn't created"),
+                          content: Text(displayExceptionMessage(e)),
                         );
                       }
                     }

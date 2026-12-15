@@ -963,3 +963,50 @@ fn a_log_from_before_consume_nonces_still_replays_its_nonces_as_used() {
     });
     run.restart_coordinator();
 }
+
+#[test]
+fn a_keygen_is_only_saved_after_devices_are_told_to_save_it() {
+    use common::Env;
+    use frostsnap_core::coordinator::{CoordinatorToUserKeyGenMessage, CoordinatorToUserMessage};
+
+    struct SaveEarly;
+
+    impl Env for SaveEarly {
+        fn user_react_to_coordinator(
+            &mut self,
+            run: &mut Run,
+            message: CoordinatorToUserMessage,
+            rng: &mut impl rand_core::RngCore,
+        ) {
+            if let CoordinatorToUserMessage::KeyGen {
+                keygen_id,
+                inner:
+                    CoordinatorToUserKeyGenMessage::KeyGenAck {
+                        all_acks_received: true,
+                        ..
+                    },
+            } = message
+            {
+                assert!(run
+                    .coordinator
+                    .persist_keygen(keygen_id, TEST_ENCRYPTION_KEY, rng)
+                    .is_err());
+                let send_finalize_keygen = run.coordinator.finalize_keygen(keygen_id).unwrap();
+                run.extend(send_finalize_keygen);
+                assert!(run.coordinator.finalize_keygen(keygen_id).is_err());
+                run.coordinator
+                    .persist_keygen(keygen_id, TEST_ENCRYPTION_KEY, rng)
+                    .unwrap();
+                assert!(run
+                    .coordinator
+                    .persist_keygen(keygen_id, TEST_ENCRYPTION_KEY, rng)
+                    .is_err());
+            }
+        }
+    }
+
+    let mut rng = ChaCha20Rng::from_seed([7u8; 32]);
+    let mut run = Run::generate(2, &mut rng);
+    run.keygen(2, KeyPurpose::Test, &mut SaveEarly, &mut rng);
+    assert_eq!(run.coordinator.iter_keys().count(), 1);
+}

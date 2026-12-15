@@ -104,11 +104,11 @@ pub trait Env {
                         ..
                     },
             } => {
-                let send_finalize_keygen = run
-                    .coordinator
-                    .finalize_keygen(keygen_id, TEST_ENCRYPTION_KEY, rng)
-                    .unwrap();
+                let send_finalize_keygen = run.coordinator.finalize_keygen(keygen_id).unwrap();
                 run.extend(send_finalize_keygen);
+                run.coordinator
+                    .persist_keygen(keygen_id, TEST_ENCRYPTION_KEY, rng)
+                    .unwrap();
             }
             _ => { /* nothing needs doing */ }
         }

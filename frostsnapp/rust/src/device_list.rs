@@ -171,7 +171,7 @@ impl DeviceList {
                     None => self.unlisted_changed |= device.is_some(),
                 }
             }
-            DeviceChange::AppMessage(_) => { /* not relevant */ }
+            DeviceChange::AppMessage(_) | DeviceChange::NameSaved { .. } => { /* not relevant */ }
             DeviceChange::GenuineCheck { .. } => {}
         }
     }

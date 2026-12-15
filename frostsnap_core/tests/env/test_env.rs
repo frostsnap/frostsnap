@@ -22,7 +22,7 @@ pub struct TestEnv {
     pub coordinator_check: Option<SessionHash>,
     pub coordinator_got_keygen_acks: BTreeSet<DeviceId>,
     pub keygen_acks: BTreeSet<KeyId>,
-    /// The key finalize_keygen encrypts shares under; defaults to
+    /// The key persist_keygen encrypts shares under; defaults to
     /// TEST_ENCRYPTION_KEY. Set it to mint a wallet under a different key.
     pub keygen_encryption_key: Option<SymmetricKey>,
 
@@ -83,17 +83,18 @@ impl Env for TestEnv {
                             self.coordinator_got_keygen_acks.len(),
                             self.received_keygen_shares.len()
                         );
-                        let send_finalize_keygen = run
+                        let send_finalize_keygen =
+                            run.coordinator.finalize_keygen(keygen_id).unwrap();
+                        run.extend(send_finalize_keygen);
+                        let access_structure_ref = run
                             .coordinator
-                            .finalize_keygen(
+                            .persist_keygen(
                                 keygen_id,
                                 self.keygen_encryption_key.unwrap_or(TEST_ENCRYPTION_KEY),
                                 rng,
                             )
                             .unwrap();
-                        self.keygen_acks
-                            .insert(send_finalize_keygen.access_structure_ref.key_id);
-                        run.extend(send_finalize_keygen);
+                        self.keygen_acks.insert(access_structure_ref.key_id);
                     }
                 }
             },
