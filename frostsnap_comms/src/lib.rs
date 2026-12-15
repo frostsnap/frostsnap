@@ -93,6 +93,10 @@ pub enum ReceiveSerial<D: Direction> {
     Unused0,
 }
 
+/// How [`ReceiveSerial::Reset`] encodes in either direction: its variant tag alone. A writer that
+/// must not wait can send it as one non-blocking byte.
+pub const RESET_SIGNAL_BYTE: u8 = 0x03;
+
 impl<D: Direction> Gist for ReceiveSerial<D> {
     fn gist(&self) -> String {
         match self {
@@ -610,7 +614,9 @@ fn _make_progress_on_magic_bytes(
         } else if byte == expected_byte {
             progress += 1;
         } else {
-            progress = 0;
+            // The magic bytes never repeat their first byte, so the byte that broke a match can
+            // only start a new one.
+            progress = usize::from(byte == magic_bytes[0]);
         }
     }
 
@@ -683,6 +689,7 @@ frostsnap_core::impl_fromstr_deserialize! {
 #[cfg(test)]
 mod test {
     use super::*;
+    use bincode::error::{AllowedEnumVariants, DecodeError};
 
     #[test]
     fn remove_magic_bytes() {
@@ -707,5 +714,210 @@ mod test {
 
         let mut bytes = b"hello magif world".to_vec();
         assert_eq!(_find_and_remove_magic_bytes(&mut bytes, b"magic"), Some(3));
+    }
+
+    /// What a coordinator writes to open a connection: the `MagicBytes` tag, then the magic bytes.
+    fn coordinator_magic_bytes_frame() -> Vec<u8> {
+        bincode::encode_to_vec(
+            ReceiveSerial::<Upstream>::MagicBytes(MagicBytes::default()),
+            BINCODE_CONFIG,
+        )
+        .unwrap()
+    }
+
+    /// Reads like the device's serial port once nothing more arrives: whatever the decoder
+    /// consumed is gone, including the bytes of a read it couldn't finish. Timing isn't modelled.
+    struct Stream<'a>(&'a [u8]);
+
+    impl Reader for Stream<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> Result<(), DecodeError> {
+            let available = bytes.len().min(self.0.len());
+            let (head, rest) = self.0.split_at(available);
+            bytes[..available].copy_from_slice(head);
+            self.0 = rest;
+            match bytes.len() - available {
+                0 => Ok(()),
+                additional => Err(DecodeError::UnexpectedEnd { additional }),
+            }
+        }
+    }
+
+    /// Decodes one message the way the device reads upstream, and returns what is left unread.
+    fn decode_upstream(bytes: &[u8]) -> (Result<ReceiveSerial<Upstream>, DecodeError>, &[u8]) {
+        let mut stream = Stream(bytes);
+        let result = bincode::decode_from_reader(&mut stream, BINCODE_CONFIG);
+        (result, stream.0)
+    }
+
+    /// The error the field device panicked on: 0xa3 read as a `ReceiveSerial` tag.
+    fn is_the_field_error(error: &DecodeError) -> bool {
+        matches!(
+            *error,
+            DecodeError::UnexpectedVariant {
+                type_name: "ReceiveSerial",
+                allowed: &AllowedEnumVariants::Range { min: 0, max: 12 },
+                found: 163,
+            }
+        )
+    }
+
+    /// Runs the device's upstream reads over `stream`: decode, and after a failed decode (the soft
+    /// reset) scan for magic bytes as `PowerOn` does, then decode again. True if the device ends
+    /// in frame on the stream's last magic bytes, which every caller ends `stream` with.
+    fn device_resyncs(stream: &[u8]) -> bool {
+        let mut rest = stream;
+        loop {
+            rest = match decode_upstream(rest) {
+                (Ok(ReceiveSerial::MagicBytes(_)), []) => return true,
+                (Ok(_), unread) => unread,
+                (Err(_), unread) => {
+                    let mut bytes = unread.iter();
+                    let (_, found) =
+                        make_progress_on_magic_bytes::<Upstream>(bytes.by_ref().copied(), 0);
+                    match (found, bytes.as_slice()) {
+                        (None, _) => return false,
+                        (Some(_), []) => return true,
+                        (Some(_), after) => after,
+                    }
+                }
+            };
+        }
+    }
+
+    #[test]
+    fn a_stray_byte_fails_to_decode() {
+        // Reproduced on hardware: with the coordinator app quit, writing this one byte to the
+        // device's port panicked it.
+        let (result, rest) = decode_upstream(&[0xa3]);
+        let error = result.unwrap_err();
+        assert!(is_the_field_error(&error), "{error:?}");
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn out_of_frame_magic_bytes_fail_to_decode() {
+        // A device that joins the coordinator's frame three bytes late reads 0xa3 as the tag.
+        let frame = coordinator_magic_bytes_frame();
+        let (result, rest) = decode_upstream(&frame[3..]);
+        let error = result.unwrap_err();
+        assert!(is_the_field_error(&error), "{error:?}");
+        assert_eq!(rest, [0x85, 0xd4, 0xee, 0x5a], "only the tag is consumed");
+    }
+
+    #[test]
+    fn the_scan_finds_the_magic_bytes_right_after_a_stray_byte() {
+        let frame = coordinator_magic_bytes_frame();
+        assert!(device_resyncs(&[&[0xa3], &frame[..]].concat()));
+    }
+
+    #[test]
+    fn garbage_before_the_coordinators_magic_bytes_resyncs() {
+        // Any single byte, or a coordinator write cut short. A byte that starts a longer decode
+        // (0x00, 0x01, or the varint markers 0xfb and 0xfc) swallows the start of the frame behind
+        // it, so the device resyncs on the coordinator's next one: it repeats its magic bytes until
+        // answered.
+        let frame = coordinator_magic_bytes_frame();
+        let stray_bytes = (0..=u8::MAX).map(|byte| vec![byte]);
+        let cut_short_frames = (1..frame.len()).map(|len| frame[..len].to_vec());
+        for garbage in stray_bytes.chain(cut_short_frames) {
+            let stream = [&garbage[..], &frame, &frame].concat();
+            assert!(device_resyncs(&stream), "{garbage:02x?}");
+        }
+    }
+
+    #[test]
+    fn scanning_finds_the_next_magic_bytes_after_garbage() {
+        let frame = coordinator_magic_bytes_frame();
+        let leftover = &frame[4..];
+
+        let (progress, found) =
+            make_progress_on_magic_bytes::<Upstream>(leftover.iter().copied(), 0);
+        assert_eq!((progress, found), (0, None));
+
+        let (_, found) = make_progress_on_magic_bytes::<Upstream>(frame.iter().copied(), progress);
+        assert!(found.is_some());
+
+        // A frame's leading tag byte matches no magic byte, so whatever progress earlier bytes
+        // left (a stray 0xff included) is reset before the frame's own magic bytes arrive.
+        for progress in 0..MAGIC_BYTES_LEN {
+            let (_, found) =
+                make_progress_on_magic_bytes::<Upstream>(frame.iter().copied(), progress);
+            assert!(found.is_some(), "progress {progress} hid the frame");
+        }
+    }
+
+    #[test]
+    fn scanning_leaves_the_stream_in_frame() {
+        // The coordinator keeps writing magic bytes until the device answers.
+        let frame = coordinator_magic_bytes_frame();
+        let stream = [&frame[4..], &frame, &frame].concat();
+        let mut bytes = stream.iter().copied();
+
+        let (_, found) = make_progress_on_magic_bytes::<Upstream>(&mut bytes, 0);
+        assert!(found.is_some());
+
+        let rest: Vec<u8> = bytes.collect();
+        let (next, _): (ReceiveSerial<Upstream>, _) =
+            bincode::decode_from_slice(&rest, BINCODE_CONFIG).unwrap();
+        assert!(matches!(next, ReceiveSerial::MagicBytes(_)));
+    }
+    #[test]
+    fn device_resyncs_needs_magic_bytes() {
+        // Bytes that decode cleanly but never carry magic bytes leave the device unsynced.
+        assert!(!device_resyncs(&[0x02, 0x02]));
+    }
+
+    #[test]
+    fn magic_bytes_split_across_scans_are_found() {
+        // Each scan takes only what has arrived, so the progress one scan returns must carry over.
+        let frame = coordinator_magic_bytes_frame();
+        for split in 1..frame.len() {
+            let (first, second) = frame.split_at(split);
+            let (progress, found) =
+                make_progress_on_magic_bytes::<Upstream>(first.iter().copied(), 0);
+            assert_eq!(found, None);
+            let (_, found) =
+                make_progress_on_magic_bytes::<Upstream>(second.iter().copied(), progress);
+            assert!(found.is_some(), "split at {split}");
+        }
+    }
+
+    #[test]
+    fn a_cut_short_magic_sequence_doesnt_hide_the_next_one() {
+        // The shortest case is a stray 0xff right before the magic bytes: it is also their first
+        // byte, so the mismatch on the real 0xff must restart the match, not drop it. A sequence cut
+        // short by one byte is left out: the last byte only has to be at least 0x5a (it signals
+        // the version), so the next 0xff completes it as version 0xa5, a match one frame early
+        // that a framed write's leading 0x00 rules out.
+        let magic = &coordinator_magic_bytes_frame()[1..];
+        for len in 1..magic.len() - 1 {
+            let stream = [&magic[..len], magic].concat();
+            let mut bytes = stream.iter();
+            let (_, found) = make_progress_on_magic_bytes::<Upstream>(bytes.by_ref().copied(), 0);
+            assert_eq!(
+                found,
+                Some(Upstream::VERSION_SIGNAL),
+                "{:02x?}",
+                &magic[..len]
+            );
+            assert!(bytes.as_slice().is_empty(), "{:02x?}", &magic[..len]);
+        }
+    }
+
+    #[test]
+    fn magic_bytes_never_repeat_their_first_byte() {
+        // The scan's restart rule relies on this: only the first byte can start a new match.
+        for magic in [Upstream::MAGIC_BYTES, Downstream::MAGIC_BYTES] {
+            assert!(!magic[1..].contains(&magic[0]), "{magic:02x?}");
+        }
+    }
+    #[test]
+    fn a_reset_signal_is_one_known_byte() {
+        // The device writes upstream as `ReceiveSerial<Downstream>`, the type the coordinator and a
+        // parent device read, and sends this byte by hand where it can't wait on a full encode.
+        let encoded =
+            bincode::encode_to_vec(ReceiveSerial::<Downstream>::Reset, BINCODE_CONFIG).unwrap();
+        assert_eq!(encoded, [0x03]);
+        assert_eq!(RESET_SIGNAL_BYTE, 0x03);
     }
 }

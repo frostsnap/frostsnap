@@ -90,6 +90,8 @@ pub enum Workflow {
     EraseProgress {
         progress: Frac,
     },
+    /// The erase is done, and the device can be unplugged.
+    EraseComplete,
     CheckBackup {
         key_name: String,
         backup: ShareBackup,

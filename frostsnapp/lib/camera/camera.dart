@@ -23,6 +23,43 @@ class FrameScanResult<T> {
       FrameScanResult(error: error);
 }
 
+const psbtTooLargeToScan =
+    'This QR code is too large to scan here. Raise the QR density in the '
+    'other wallet, or load the PSBT as a file.';
+
+const psbtUnreadable =
+    "Couldn't read this code. Close the scanner and try again.";
+
+/// Turns PSBT decoder statuses into what the scanner shows. The decoder sends
+/// each notice about a code once.
+class PsbtScanReporter {
+  double progress = 0.0;
+
+  FrameScanResult<Uint8List> report(QrDecoderStatus status) {
+    switch (status) {
+      case QrDecoderStatus_Progress(:final progress):
+        this.progress = progress.toDouble();
+        return FrameScanResult(progress: this.progress);
+      case QrDecoderStatus_Decoded(:final field0):
+        return FrameScanResult(result: field0);
+      case QrDecoderStatus_Failed(:final field0):
+        return FrameScanResult(
+          error: "Failed to decode QR: $field0",
+          progress: progress,
+        );
+      case QrDecoderStatus_TooLarge(:final progress):
+        return _notice(psbtTooLargeToScan, progress);
+      case QrDecoderStatus_Unreadable(:final progress):
+        return _notice(psbtUnreadable, progress);
+    }
+  }
+
+  FrameScanResult<Uint8List> _notice(String message, double progress) {
+    this.progress = progress;
+    return FrameScanResult(error: message, progress: progress);
+  }
+}
+
 // PSBT-specific scanner with progress overlay
 class PsbtCameraReader extends StatefulWidget {
   const PsbtCameraReader({super.key});
@@ -33,32 +70,20 @@ class PsbtCameraReader extends StatefulWidget {
 
 class _PsbtCameraReaderState extends State<PsbtCameraReader> {
   final qrReader = PsbtQrDecoder();
+  final reporter = PsbtScanReporter();
   bool _processing = false;
-  double _currentProgress = 0.0;
 
   Future<FrameScanResult<Uint8List>> _scanPsbtFrame(camera.Frame frame) async {
     // Drop frame if already processing, return current progress
-    if (_processing) return FrameScanResult(progress: _currentProgress);
+    if (_processing) return FrameScanResult(progress: reporter.progress);
 
     _processing = true;
     try {
-      final status = await qrReader.decodeQrFrame(frame: frame);
-      switch (status) {
-        case QrDecoderStatus_Progress(:final progress):
-          _currentProgress = progress.toDouble();
-          return FrameScanResult(progress: _currentProgress);
-        case QrDecoderStatus_Decoded(:final field0):
-          return FrameScanResult(result: field0);
-        case QrDecoderStatus_Failed(:final field0):
-          return FrameScanResult(
-            error: "Failed to decode QR: $field0",
-            progress: _currentProgress,
-          );
-      }
+      return reporter.report(await qrReader.decodeQrFrame(frame: frame));
     } catch (e) {
       return FrameScanResult(
         error: "Error decoding frame: $e",
-        progress: _currentProgress,
+        progress: reporter.progress,
       );
     } finally {
       _processing = false;

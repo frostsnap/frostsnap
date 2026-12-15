@@ -78,12 +78,14 @@ impl DeviceId {
         Self(point.to_bytes())
     }
 
-    pub fn pubkey(&self) -> Point {
-        // ⚠ if the device id is invalid we give it nullish public key.
-        // Honest device ids will never suffer this problem
-        let point = Point::from_bytes(self.0);
-        debug_assert!(point.is_some());
-        point.unwrap_or(schnorr_fun::fun::G.normalize())
+    /// The device's public key, or `None` when the id's bytes aren't a valid point.
+    ///
+    /// Device ids come from devices, so a broken or malicious one can send any 33 bytes. There's
+    /// deliberately no infallible version: a fallback key would be one everyone knows, such as
+    /// `G`, so a share encrypted to it would be readable by anyone, and a panic would let any peer
+    /// crash the app.
+    pub fn try_pubkey(&self) -> Option<Point> {
+        Point::from_bytes(self.0)
     }
 
     pub fn as_bytes(&self) -> &[u8; 33] {

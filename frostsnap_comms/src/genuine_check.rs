@@ -201,8 +201,8 @@ pub fn verify_identity_attestation(
     attested_digest: AttestedDeviceDigest,
     signature: &Signature,
 ) -> Result<(), GenuineError> {
-    // `DeviceId::pubkey()` maps invalid bytes to the generator, whose secret key is 1.
-    let point: Point = Point::from_bytes(*device_id.as_bytes())
+    let point = device_id
+        .try_pubkey()
         .ok_or(GenuineError::IdentityAttestationSignatureInvalid)?;
     let (xonly, _) = point.into_point_with_even_y();
     let bytes = IdentityMessage::V0 {

@@ -1,10 +1,13 @@
 pub mod api;
 mod coordinator;
+mod data_dir;
 mod device_list;
 #[allow(clippy::all)]
 mod frb_generated;
 pub mod logger;
 pub mod sink_wrap;
+mod ur_part;
+mod ur_scan;
 
 pub use bitcoin::Network;
 use frostsnap_coordinator::FirmwareBin;

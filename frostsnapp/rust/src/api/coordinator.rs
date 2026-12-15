@@ -34,6 +34,8 @@ pub use super::backup_run::{BackupDevice, BackupRun};
 pub enum _EraseDeviceState {
     WaitingForConfirmation,
     Confirmed,
+    Disconnected,
+    NotConnected,
 }
 
 #[derive(Clone, Debug)]

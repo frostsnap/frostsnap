@@ -124,7 +124,18 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
             })?;
         let schnorr = schnorr_fun::new_with_deterministic_nonces::<Sha256>();
 
-        let receiver_keys: Vec<Point> = begin.devices.iter().map(|d| d.pubkey()).collect();
+        let receiver_keys = begin
+            .devices
+            .iter()
+            .map(|device| {
+                device.try_pubkey().ok_or_else(|| {
+                    Error::signer_invalid_message(
+                        message,
+                        format!("device id {device} is not a valid point"),
+                    )
+                })
+            })
+            .collect::<Result<Vec<Point>, _>>()?;
 
         let (input_state, keygen_input) =
             certpedpop::Contributor::<certpedpop::ShareReceiver>::gen_keygen_input(
