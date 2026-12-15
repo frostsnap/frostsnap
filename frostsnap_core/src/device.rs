@@ -153,6 +153,13 @@ impl SignPhase1 {
     pub fn sign_task(&self) -> &CheckedSignTask {
         &self.group_sign_req.sign_task
     }
+
+    pub fn access_structure_ref(&self) -> AccessStructureRef {
+        AccessStructureRef {
+            key_id: KeyId::from_rootkey(self.device_sign_req.rootkey),
+            access_structure_id: self.group_sign_req.access_structure_id,
+        }
+    }
 }
 
 impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
@@ -414,6 +421,7 @@ impl<S: NonceStreamSlot + core::fmt::Debug> FrostSigner<S> {
 
                 Ok(vec![DeviceSend::ToUser(Box::new(
                     DeviceToUserMessage::VerifyAddress {
+                        key_id,
                         address,
                         bip32_path,
                     },

@@ -636,13 +636,24 @@ impl<'a> DeviceLoop<'a> {
                             self.ui.go_to_default();
                         }
                         DeviceToUserMessage::CheckKeyGen { phase } => {
+                            assert!(
+                                self.signer.held_shares().next().is_none(),
+                                "This device already holds a key and has room for only one"
+                            );
                             self.ui
                                 .set_workflow(ui::Workflow::prompt(ui::Prompt::KeyGen { phase }));
                         }
                         DeviceToUserMessage::VerifyAddress {
+                            key_id,
                             address,
                             bip32_path,
                         } => {
+                            assert!(
+                                sole_held_share_is(&self.signer, |held| held
+                                    .access_structure_ref
+                                    .is_some_and(|held| held.key_id == key_id)),
+                                "This device doesn't hold a share of key {key_id}"
+                            );
                             let rand_seed = self.rng.next_u32();
                             self.ui.set_workflow(ui::Workflow::DisplayAddress {
                                 address,
@@ -651,6 +662,13 @@ impl<'a> DeviceLoop<'a> {
                             })
                         }
                         DeviceToUserMessage::SignatureRequest { phase } => {
+                            let access_structure_ref = phase.access_structure_ref();
+                            assert!(
+                                sole_held_share_is(&self.signer, |held| {
+                                    held.access_structure_ref == Some(access_structure_ref)
+                                }),
+                                "This device doesn't hold a share for this signing request"
+                            );
                             let rand_seed = self.rng.next_u32();
                             self.ui
                                 .set_workflow(ui::Workflow::prompt(ui::Prompt::Signing {
@@ -666,6 +684,12 @@ impl<'a> DeviceLoop<'a> {
                                     access_structure_ref,
                                     phase,
                                 } => {
+                                    assert!(
+                                        sole_held_share_is(&self.signer, |held| {
+                                            held.access_structure_ref == Some(access_structure_ref)
+                                        }),
+                                        "This device doesn't hold the share to display"
+                                    );
                                     let backup = phase
                                         .decrypt_to_backup(&mut crypto.share_encryption())
                                         .expect("state changed while displaying backup");
@@ -700,6 +724,12 @@ impl<'a> DeviceLoop<'a> {
                                     access_structure_ref,
                                     phase,
                                 } => {
+                                    assert!(
+                                        sole_held_share_is(&self.signer, |held| {
+                                            held.access_structure_ref == Some(access_structure_ref)
+                                        }),
+                                        "This device doesn't hold the share to check"
+                                    );
                                     let backup = phase
                                         .decrypt_to_backup(&mut crypto.share_encryption())
                                         .expect("state changed while checking backup");
@@ -712,6 +742,16 @@ impl<'a> DeviceLoop<'a> {
                                     });
                                 }
                                 ConsolidateBackup(phase) => {
+                                    let share_image =
+                                        phase.complete_share.secret_share.share_image();
+                                    // A backup entered but not saved isn't held yet.
+                                    assert!(
+                                        self.signer.held_shares().next().is_none()
+                                            || sole_held_share_is(&self.signer, |held| {
+                                                held.share_image == share_image
+                                            }),
+                                        "This device holds a different share than the one to consolidate"
+                                    );
                                     // Auto-confirm: the user can't meaningfully verify this
                                     self.outbox.extend(self.signer.finish_consolidation(
                                         &mut crypto.share_encryption(),
@@ -867,6 +907,19 @@ pub fn run<'a>(resources: &'a mut Resources<'a>) -> ! {
     let mut device_loop = DeviceLoop::new(resources);
     loop {
         device_loop.poll();
+    }
+}
+
+/// Two held shares means a backup was saved over a key's share slot and the old share survives
+/// only in memory until reboot, so neither can be trusted to be the stored one.
+fn sole_held_share_is(
+    signer: &EspSigner<'_>,
+    is_it: impl FnOnce(&message::HeldShare2) -> bool,
+) -> bool {
+    let mut held_shares = signer.held_shares();
+    match (held_shares.next(), held_shares.next()) {
+        (Some(held_share), None) => is_it(&held_share),
+        _ => false,
     }
 }
 
