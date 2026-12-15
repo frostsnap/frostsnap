@@ -15,6 +15,7 @@ import 'package:frostsnap/contexts.dart';
 import 'package:frostsnap/copy_feedback.dart';
 import 'package:frostsnap/global.dart';
 import 'package:frostsnap/serialport.dart';
+import 'package:frostsnap/usb_permission.dart';
 import 'package:frostsnap/settings.dart';
 import 'package:frostsnap/wallet_key_mismatch.dart';
 import 'package:frostsnap/stream_ext.dart';
@@ -239,6 +240,12 @@ class _MyAppState extends State<MyApp> {
           home: widget.startupError == null
               ? const MyHomePage()
               : StartupErrorWidget(error: widget.startupError!),
+          builder: widget.startupError == null
+              ? (context, child) => UsbPermissionPrompt(
+                  handler: globalHostPortHandler,
+                  child: child!,
+                )
+              : null,
           debugShowCheckedModeBanner: false,
         );
       },
