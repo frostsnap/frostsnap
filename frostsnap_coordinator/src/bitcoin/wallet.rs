@@ -1,5 +1,12 @@
-use super::chain_sync::ChainClient;
-use crate::persist::Persisted;
+use super::{
+    chain_sync::ChainClient,
+    coins::FrozenCoins,
+    forget::PendingDeletions,
+    handed_out::{HandedOutChange, HandedOutChangeMutation},
+    labels::Labels,
+    send::CoinChoice,
+};
+use crate::persist::{Persist, Persisted};
 use anyhow::{anyhow, Context, Result};
 use bdk_chain::{
     bitcoin::{self, BlockHash, OutPoint, ScriptBuf, TxOut, Txid},
@@ -7,10 +14,10 @@ use bdk_chain::{
     indexer::keychain_txout::{self, KeychainTxOutIndex},
     local_chain,
     miniscript::{Descriptor, DescriptorPublicKey},
-    CanonicalizationParams, ChainPosition, CheckPoint, ConfirmationBlockTime, Merge,
+    CanonicalizationParams, ChainPosition, CheckPoint, ConfirmationBlockTime, Indexer, Merge,
 };
 use frostsnap_core::{
-    tweak::{BitcoinAccount, BitcoinAccountKeychain, BitcoinBip32Path, NormalIndex},
+    tweak::{BitcoinAccount, BitcoinAccountKeychain, BitcoinBip32Path, Keychain, NormalIndex},
     MasterAppkey,
 };
 use std::{
@@ -48,6 +55,14 @@ pub type WalletIndexedTxGraphChangeSet =
 pub struct CoordSuperWallet {
     pub(super) tx_graph: Persisted<WalletIndexedTxGraph>,
     pub(super) chain: Persisted<local_chain::LocalChain>,
+    /// Coins the user has frozen. Local to this database — see [`super::coins`].
+    pub(super) frozen: Persisted<FrozenCoins>,
+    /// The user's labels, local to this database like freezes. See [`super::labels`].
+    pub(super) labels: Persisted<Labels>,
+    /// Wallet deletions begun and not finished. See [`super::forget`].
+    pub(super) pending_deletions: Persisted<PendingDeletions>,
+    /// Change addresses the user handed out. See [`super::handed_out`].
+    pub(super) handed_out_change: Persisted<HandedOutChange>,
     pub(super) chain_client: ChainClient,
     pub network: bitcoin::Network,
     pub(super) db: Arc<Mutex<rusqlite::Connection>>,
@@ -87,11 +102,22 @@ impl CoordSuperWallet {
             bitcoin::constants::genesis_block(network).block_hash(),
         )
         .context("loading chain from database")?;
+        let frozen =
+            Persisted::new(&mut *db_, ()).context("loading frozen coins from the database")?;
+        let labels = Persisted::new(&mut *db_, ()).context("loading labels from the database")?;
+        let pending_deletions = Persisted::new(&mut *db_, ())
+            .context("loading pending wallet deletions from the database")?;
+        let handed_out_change = Persisted::new(&mut *db_, ())
+            .context("loading handed-out change addresses from the database")?;
         drop(db_);
 
         Ok(Self {
             tx_graph,
             chain,
+            frozen,
+            labels,
+            pending_deletions,
+            handed_out_change,
             chain_client,
             db,
             network,
@@ -183,7 +209,24 @@ impl CoordSuperWallet {
         .collect()
     }
 
+    /// Whether this wallet already tracks `master_appkey`. Unlike the reads that start tracking a
+    /// key the first time they see it, this one only looks.
+    pub fn tracks_key(&self, master_appkey: MasterAppkey) -> bool {
+        self.tx_graph
+            .index
+            .get_descriptor((master_appkey, BitcoinAccountKeychain::external()))
+            .is_some()
+    }
+
     pub(super) fn lazily_initialize_key(&mut self, master_appkey: MasterAppkey) {
+        // A deletion that couldn't finish once the key was gone finishes before the wallet is
+        // used again, as when the user restores it, so the deleted wallet's labels never show.
+        if let Err(err) = self.finish_gone_deletion(master_appkey) {
+            tracing::error!(
+                err = err.to_string(),
+                "Finishing the deletion of a wallet whose key is gone failed"
+            );
+        }
         if self
             .tx_graph
             .index
@@ -217,6 +260,7 @@ impl CoordSuperWallet {
                 })
                 .expect("rebuilding the index cannot fail");
             drop(db);
+            self.mark_handed_out_change_used(master_appkey);
 
             // again in case it found something tell electrum that it's got to start looking further.
             // This is the chain source's first sight of the key, so provide it with
@@ -255,7 +299,7 @@ impl CoordSuperWallet {
     ///
     /// The chain source keeps its expected txids current from server histories, so
     /// `expected_spk_txids` should only hold txids it has never seen: those of a newly tracked key.
-    fn resync_monitoring(
+    pub(super) fn resync_monitoring(
         &self,
         mut expected_spk_txids: HashMap<KeychainId, Vec<(ScriptBuf, Txid)>>,
     ) {
@@ -344,24 +388,136 @@ impl CoordSuperWallet {
         )
     }
 
+    /// Reveal the receive address `derivation_index`, which the user is handing out. Returns
+    /// whether it was revealed already.
     pub fn mark_address_shared(
         &mut self,
         master_appkey: MasterAppkey,
         derivation_index: u32,
     ) -> Result<bool> {
-        self.lazily_initialize_key(master_appkey);
-        let keychain = BitcoinAccountKeychain::external();
-        let mut db = self.db.lock().unwrap();
-        let already_shared = self.tx_graph.mutate(&mut db, |tx_graph| {
-            let (_, changeset) = tx_graph
-                .index
-                .reveal_to_target((master_appkey, keychain), derivation_index)
-                .ok_or(anyhow!("keychain doesn't exist"))?;
+        let path = BitcoinBip32Path::external(
+            NormalIndex::new(derivation_index).ok_or(anyhow!("not a normal index"))?,
+        );
+        self.hand_out_address(master_appkey, path)
+    }
 
-            Ok((changeset.is_empty(), changeset))
-        })?;
+    /// Reveal the address at `path`, which the user is handing out, a receive address or a
+    /// change address. A change address is also marked used, so no send pays its change there.
+    /// Returns whether the address was revealed already.
+    pub fn hand_out_address(
+        &mut self,
+        master_appkey: MasterAppkey,
+        path: BitcoinBip32Path,
+    ) -> Result<bool> {
+        let index = path.index.to_u32();
+        let revealed = self.reveal_to(master_appkey, path.account_keychain, index)?;
+        if path.account_keychain.keychain == Keychain::Internal {
+            self.mark_change_used(master_appkey, index)?;
+        }
+        Ok(!revealed)
+    }
+
+    /// Mark change address `index` used, so `commit_send`, which reuses a revealed change
+    /// address nothing has paid, never picks it. The index keeps the mark in memory only, so the
+    /// mark is written first, and each launch marks the address used again.
+    pub(super) fn mark_change_used(
+        &mut self,
+        master_appkey: MasterAppkey,
+        index: u32,
+    ) -> Result<()> {
+        let add = HandedOutChangeMutation::Add {
+            key: master_appkey,
+            index,
+        };
+        let mut db = self.db.lock().unwrap();
+        self.handed_out_change
+            .persist_update(&mut db, vec![add.clone()])?;
         drop(db);
-        Ok(already_shared)
+        self.handed_out_change.MUTATE_NO_PERSIST().apply(add);
+        let _ = self
+            .tx_graph
+            .MUTATE_NO_PERSIST()
+            .index
+            .mark_used((master_appkey, BitcoinAccountKeychain::internal()), index);
+        Ok(())
+    }
+
+    /// Lift the used mark of every change address of `master_appkey` the user handed out, for a
+    /// deleted wallet whose marks are forgotten, as a launch would find them.
+    pub(super) fn unmark_handed_out_change(&mut self, master_appkey: MasterAppkey) {
+        let handed_out = self
+            .handed_out_change
+            .of_wallet(master_appkey)
+            .collect::<Vec<_>>();
+        let index = &mut self.tx_graph.MUTATE_NO_PERSIST().index;
+        for change in handed_out {
+            let _ = index.unmark_used((master_appkey, BitcoinAccountKeychain::internal()), change);
+        }
+    }
+
+    /// Mark used every change address of `master_appkey` the user handed out, since the index
+    /// forgets such marks at every launch.
+    fn mark_handed_out_change_used(&mut self, master_appkey: MasterAppkey) {
+        let handed_out = self
+            .handed_out_change
+            .of_wallet(master_appkey)
+            .collect::<Vec<_>>();
+        let index = &mut self.tx_graph.MUTATE_NO_PERSIST().index;
+        for change in handed_out {
+            let _ = index.mark_used((master_appkey, BitcoinAccountKeychain::internal()), change);
+        }
+    }
+
+    /// Reveal the addresses of `keychain` up to `index`, for addresses handed out. Returns whether
+    /// anything was revealed.
+    ///
+    /// The reveal is worked out on a copy of the index, with every coin the wallet already holds
+    /// at the newly derived scripts. Such a coin can sit far enough out to move the frontier
+    /// again, so the copy is indexed until nothing more turns up. All of it is written in one go
+    /// before the wallet's index takes the copy's place. A write the database refuses changes
+    /// nothing, so trying again reveals all of it, and the next launch never offers an address
+    /// already handed out. The chain source then watches from the new frontier, since an address
+    /// far past the last one revealed is outside the window it watches.
+    pub fn reveal_to(
+        &mut self,
+        master_appkey: MasterAppkey,
+        keychain: BitcoinAccountKeychain,
+        index: u32,
+    ) -> Result<bool> {
+        self.lazily_initialize_key(master_appkey);
+        let keychain_id = (master_appkey, keychain);
+        let last = self.tx_graph.index.last_revealed_index(keychain_id);
+        if last.is_some_and(|last| last >= index) {
+            return Ok(false);
+        }
+        let mut revealed = self.tx_graph.index.clone();
+        let (_, mut changeset) = revealed
+            .reveal_to_target(keychain_id, index)
+            .ok_or(anyhow!("keychain doesn't exist"))?;
+        let graph = self.tx_graph.graph();
+        loop {
+            let mut found = keychain_txout::ChangeSet::default();
+            for tx in graph.full_txs() {
+                found.merge(revealed.index_tx(&tx));
+            }
+            for (outpoint, txout) in graph.floating_txouts() {
+                found.merge(revealed.index_txout(outpoint, txout));
+            }
+            if found.is_empty() {
+                break;
+            }
+            changeset.merge(found);
+        }
+        let write = WalletIndexedTxGraphChangeSet {
+            indexer: changeset,
+            ..Default::default()
+        };
+        let mut db = self.db.lock().unwrap();
+        self.tx_graph.mutate(&mut db, |_| Ok(((), write)))?;
+        drop(db);
+        self.tx_graph.MUTATE_NO_PERSIST().index = revealed;
+        self.resync_monitoring(HashMap::new());
+        Ok(true)
     }
 
     pub fn address_info_for_path(
@@ -479,49 +635,69 @@ impl CoordSuperWallet {
         self.chain_client.reconnect()
     }
 
+    /// The most a send to `target_addresses` can pay at `feerate` from the coins `coins` lets it
+    /// draw on, once the fee for spending them is paid: send max's amount, and the ceiling the
+    /// amount field checks against. Negative when those coins cannot cover even the fee.
+    ///
+    /// Automatic counts every unfrozen coin worth more than its own spend cost, the largest
+    /// `max_inputs` of them with a cap: what automatic send max spends. Frozen coins are left out
+    /// before the cap, so they never take a place under it. Manual counts every named coin
+    /// whatever it is worth, because a manual send spends them all, and nothing at all when more
+    /// coins are named than `max_inputs`, because the devices could not sign that send. It is
+    /// lenient where planning is strict: a named coin since spent or frozen is skipped rather than
+    /// refused, so the figure stays a useful hint while the user fixes their choice, and
+    /// [`Self::plan_send`] refuses that coin by name. A coin gone that way still counts against
+    /// the cap, so the figure does not offer a send the choice as made could not be.
     pub fn calculate_avaliable_value(
         &mut self,
         master_appkey: MasterAppkey,
         target_addresses: impl IntoIterator<Item = bitcoin::Address>,
         feerate: f32,
         max_inputs: Option<usize>,
+        coins: &CoinChoice,
     ) -> i64 {
-        self.lazily_initialize_key(master_appkey);
-        use bdk_coin_select::{
-            Candidate, Drain, FeeRate, Target, TargetFee, TargetOutputs, TR_KEYSPEND_TXIN_WEIGHT,
-            TXOUT_BASE_WEIGHT,
+        let values = match coins {
+            CoinChoice::Manual(named) if max_inputs.is_some_and(|max| named.len() > max) => {
+                return 0
+            }
+            CoinChoice::Manual(named) => self
+                .unfrozen_unspent(master_appkey)
+                .into_iter()
+                .filter(|(_, utxo)| named.contains(&utxo.outpoint))
+                .map(|(_, utxo)| utxo.txout.value.to_sat())
+                .collect(),
+            CoinChoice::Automatic => self.unfrozen_values(master_appkey),
         };
+        let spend = match coins {
+            CoinChoice::Automatic => Spend::Spendable { max_inputs },
+            CoinChoice::Manual(_) => Spend::All,
+        };
+        spendable_excess(&values, target_addresses, feerate, spend)
+    }
 
-        let feerate = FeeRate::from_sat_per_vb(feerate);
-        let target = Target {
-            fee: TargetFee::from_feerate(feerate),
-            outputs: TargetOutputs::fund_outputs(
-                target_addresses
-                    .into_iter()
-                    .map(|addr| (TXOUT_BASE_WEIGHT + addr.script_pubkey().len() as u64 * 4, 0)),
-            ),
-        };
-        let candidates = self
-            .tx_graph
-            .graph()
-            .filter_chain_unspents(
-                self.chain.as_ref(),
-                self.chain.tip().block_id(),
-                CanonicalizationParams::default(),
-                self.tx_graph
-                    .index
-                    .keychain_outpoints_in_range(Self::key_index_range(master_appkey)),
-            )
-            .map(|(_path, utxo)| Candidate {
-                input_count: 1,
-                value: utxo.txout.value.to_sat(),
-                weight: TR_KEYSPEND_TXIN_WEIGHT,
-                is_segwit: true,
-            })
+    /// What automatic send max could pay if no coin were frozen and nothing capped the inputs.
+    /// Beside [`Self::calculate_avaliable_value`] it tells a form whether an amount the
+    /// unfrozen coins cannot cover is one the frozen coins would.
+    pub fn calculate_avaliable_value_if_unfrozen(
+        &mut self,
+        master_appkey: MasterAppkey,
+        target_addresses: impl IntoIterator<Item = bitcoin::Address>,
+        feerate: f32,
+    ) -> i64 {
+        let values = self
+            .unspent(master_appkey)
+            .into_iter()
+            .map(|(_, utxo)| utxo.txout.value.to_sat())
             .collect::<Vec<_>>();
+        let spend = Spend::Spendable { max_inputs: None };
+        spendable_excess(&values, target_addresses, feerate, spend)
+    }
 
-        let cs = super::coin_select::select_spendable(&candidates, feerate, max_inputs);
-        cs.excess(target, Drain::NONE)
+    fn unfrozen_values(&mut self, master_appkey: MasterAppkey) -> Vec<u64> {
+        self.unfrozen_unspent(master_appkey)
+            .into_iter()
+            .map(|(_, utxo)| utxo.txout.value.to_sat())
+            .collect()
     }
 
     pub(super) fn key_index_range(
@@ -603,6 +779,57 @@ impl ConfirmationTime {
     }
 }
 
+/// Which of the coins a spendable figure counts.
+enum Spend {
+    /// Every one, whatever it is worth: a manual choice.
+    All,
+    /// Every one worth more than its own spend cost, the largest `max_inputs` of them with a cap.
+    Spendable { max_inputs: Option<usize> },
+}
+
+/// What coins worth `values` leave for `target_addresses` at `feerate`, once the fee for spending
+/// the ones `spend` counts is paid.
+fn spendable_excess(
+    values: &[u64],
+    target_addresses: impl IntoIterator<Item = bitcoin::Address>,
+    feerate: f32,
+    spend: Spend,
+) -> i64 {
+    use super::coin_select::select_spendable;
+    use bdk_coin_select::{
+        Candidate, CoinSelector, Drain, FeeRate, Target, TargetFee, TargetOutputs,
+        TR_KEYSPEND_TXIN_WEIGHT, TXOUT_BASE_WEIGHT,
+    };
+
+    let feerate = FeeRate::from_sat_per_vb(feerate);
+    let target = Target {
+        fee: TargetFee::from_feerate(feerate),
+        outputs: TargetOutputs::fund_outputs(
+            target_addresses
+                .into_iter()
+                .map(|addr| (TXOUT_BASE_WEIGHT + addr.script_pubkey().len() as u64 * 4, 0)),
+        ),
+    };
+    let candidates = values
+        .iter()
+        .map(|&value| Candidate {
+            input_count: 1,
+            value,
+            weight: TR_KEYSPEND_TXIN_WEIGHT,
+            is_segwit: true,
+        })
+        .collect::<Vec<_>>();
+    let cs = match spend {
+        Spend::Spendable { max_inputs } => select_spendable(&candidates, feerate, max_inputs),
+        Spend::All => {
+            let mut cs = CoinSelector::new(&candidates);
+            cs.select_all();
+            cs
+        }
+    };
+    cs.excess(target, Drain::NONE)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -611,6 +838,171 @@ mod test {
     use bitcoin::key::{Secp256k1, TweakedPublicKey};
     use bitcoin::{hashes::Hash, Amount, TxIn};
     use frostsnap_core::{schnorr_fun::fun::Point, tweak::AppTweak};
+
+    /// A reveal the database refused moves nothing in memory, so sharing the address again
+    /// reveals it for real, and a restart finds it handed out.
+    #[test]
+    fn a_retried_share_keeps_its_reveal_after_a_restart() {
+        use crate::bitcoin::send::test::Fixture;
+        let mut f = Fixture::on_disk();
+        f.refuse_writes(true);
+        assert!(f.wallet.mark_address_shared(f.master_appkey, 0).is_err());
+        f.refuse_writes(false);
+        assert!(
+            !f.wallet.mark_address_shared(f.master_appkey, 0).unwrap(),
+            "the refused share left the address unshared"
+        );
+        f.restart();
+        assert_eq!(f.wallet.next_address(f.master_appkey).index, 1);
+    }
+
+    /// An address shared far past the last one revealed, as Check address can find one, is
+    /// watched from then on. A payment to an address the chain source doesn't watch would never
+    /// arrive in the wallet.
+    #[test]
+    fn an_address_shared_far_out_is_watched() {
+        use crate::bitcoin::send::test::Fixture;
+        use bdk_electrum_streaming::ClientAction;
+        let mut f = Fixture::new();
+        f.handler.drain_tracked();
+        f.wallet.mark_address_shared(f.master_appkey, 120).unwrap();
+        let watched_from = f
+            .handler
+            .drain_tracked()
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::AddDescriptor {
+                    keychain,
+                    next_index,
+                    ..
+                } if keychain == (f.master_appkey, BitcoinAccountKeychain::external()) => {
+                    Some(next_index)
+                }
+                _ => None,
+            })
+            .max();
+        assert_eq!(watched_from, Some(121));
+    }
+
+    /// Revealing an address can show coins further out. A payment at a newly derived script
+    /// moves the frontier, which can show another payment past that one. Every such coin is the
+    /// wallet's at once and stays the wallet's after a restart, whatever order the graph is read
+    /// in.
+    #[test]
+    fn coins_found_past_a_reveal_survive_a_restart() {
+        use crate::bitcoin::send::test::Fixture;
+        let mut f = Fixture::on_disk();
+        let path = |index| BitcoinBip32Path::external(NormalIndex::new(index).unwrap());
+        let farthest = f.fund_paths(&[(path(0), 10_000), (path(3200), 30_000)], 100);
+        let farther = f.fund_paths(&[(path(1), 10_000), (path(2400), 20_000)], 101);
+        let found = [OutPoint::new(farther, 1), OutPoint::new(farthest, 1)];
+        let unspent = |f: &mut Fixture| {
+            f.wallet
+                .unspent(f.master_appkey)
+                .into_iter()
+                .map(|(_, utxo)| utxo.outpoint)
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(found.iter().all(|coin| !unspent(&mut f).contains(coin)));
+
+        f.wallet.mark_address_shared(f.master_appkey, 1500).unwrap();
+        assert!(found.iter().all(|coin| unspent(&mut f).contains(coin)));
+
+        f.restart();
+        assert!(
+            found.iter().all(|coin| unspent(&mut f).contains(coin)),
+            "the frontier the coins moved is on disk"
+        );
+    }
+
+    /// A reveal can turn up a coin further out that moves the frontier again. The reveal and the
+    /// frontier it reaches are written as one, so a database that refuses the second part
+    /// changes nothing, and trying again reveals all of it and watches from the new frontier.
+    #[test]
+    fn a_reveal_whose_discoveries_fail_to_save_is_retried_whole() {
+        use crate::bitcoin::send::test::Fixture;
+        use bdk_electrum_streaming::ClientAction;
+        let mut f = Fixture::on_disk();
+        let path = |index| BitcoinBip32Path::external(NormalIndex::new(index).unwrap());
+        f.fund_paths(&[(path(0), 10_000), (path(2400), 20_000)], 100);
+        f.handler.drain_tracked();
+        let db = f.wallet.db.clone();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_far_reveal BEFORE INSERT ON bdk_descriptor_last_revealed \
+                 WHEN NEW.last_revealed > 1500 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        assert!(f.wallet.mark_address_shared(f.master_appkey, 1500).is_err());
+        assert_eq!(
+            f.wallet.next_address(f.master_appkey).index,
+            1,
+            "nothing moved"
+        );
+
+        db.lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse_far_reveal")
+            .unwrap();
+        f.wallet.mark_address_shared(f.master_appkey, 1500).unwrap();
+        let watched_from = f
+            .handler
+            .drain_tracked()
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::AddDescriptor {
+                    keychain,
+                    next_index,
+                    ..
+                } if keychain == (f.master_appkey, BitcoinAccountKeychain::external()) => {
+                    Some(next_index)
+                }
+                _ => None,
+            })
+            .max();
+        assert_eq!(watched_from, Some(2401));
+        f.restart();
+        assert_eq!(f.wallet.next_address(f.master_appkey).index, 2401);
+    }
+
+    /// A change address handed out by hand is marked used, so no send pays its change there,
+    /// and the mark is written, so it holds after a restart whatever happens to the label.
+    #[test]
+    fn a_handed_out_change_address_is_never_taken_as_change() {
+        use crate::bitcoin::{labels::LabelRef, send::test::Fixture};
+        let mut f = Fixture::on_disk();
+        f.fund(0, 100_000, 100);
+        let change = BitcoinBip32Path::internal(NormalIndex::new(0).unwrap());
+        let address = bitcoin::Address::from_script(
+            &crate::bitcoin::peek_spk(f.master_appkey, change),
+            f.wallet.network,
+        )
+        .unwrap()
+        .to_string();
+        f.wallet
+            .set_label(
+                f.master_appkey,
+                LabelRef::Addr(address.clone()),
+                "Refund from Bob",
+            )
+            .unwrap();
+        f.wallet.hand_out_address(f.master_appkey, change).unwrap();
+        let is_used = |f: &Fixture| {
+            f.wallet
+                .tx_graph
+                .index
+                .is_used((f.master_appkey, BitcoinAccountKeychain::internal()), 0)
+        };
+        assert!(is_used(&f));
+        // Even a label an import clears since leaves the mark, which is written.
+        f.wallet
+            .set_label(f.master_appkey, LabelRef::Addr(address), "")
+            .unwrap();
+        f.restart();
+        f.wallet.list_addresses(f.master_appkey);
+        assert!(is_used(&f), "the mark is on disk");
+    }
 
     #[test]
     fn a_pending_transaction_keeps_its_first_seen_and_owned_keychains() {

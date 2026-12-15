@@ -26,18 +26,7 @@ class CheckAddressPage extends StatelessWidget {
         address: address,
         start: start,
       ),
-      onShowAddress: (address) => showBottomSheetOrDialog(
-        context,
-        title: Text(address.external ? 'Receive' : 'Change'),
-        builder: (context, scrollController) => walletCtx.wrap(
-          ReceivePage(
-            wallet: wallet,
-            txStream: walletCtx.txStream,
-            scrollController: scrollController,
-            address: address,
-          ),
-        ),
-      ),
+      onShowAddress: (address) => showReceivePageFor(context, address),
       onScan: (context) => MaybeFullscreenDialog.show<String>(
         context: context,
         child: AddressScanner(),
