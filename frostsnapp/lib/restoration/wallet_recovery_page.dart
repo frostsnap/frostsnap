@@ -72,16 +72,16 @@ class WalletRecoveryPage extends StatelessWidget {
       cardTextColor = theme.colorScheme.onPrimaryContainer;
     } else if (hasIncompatibleShares && isRecovered) {
       cardIcon = Icons.error_outline_rounded;
-      cardTitle = 'Remove incompatible shares';
+      cardTitle = 'Remove keys that don\'t match';
       cardMessage =
-          'You have enough compatible keys to restore, but some incompatible shares are present. Remove the incompatible shares before restoring.';
+          'You have enough keys to restore, but some keys don\'t match the others. Remove those keys before restoring.';
       cardBackgroundColor = theme.colorScheme.errorContainer;
       cardTextColor = theme.colorScheme.onErrorContainer;
     } else if (hasIncompatibleShares) {
       cardIcon = Icons.error_outline_rounded;
-      cardTitle = 'Some shares are invalid';
+      cardTitle = 'Some keys don\'t match';
       cardMessage =
-          'At least one share is incompatible with the other shares. Try adding more shares.';
+          'At least one key doesn\'t match the others. Add another key to find out which key is wrong, or remove a key you know doesn\'t belong.';
       cardBackgroundColor = theme.colorScheme.errorContainer;
       cardTextColor = theme.colorScheme.onErrorContainer;
     } else if (shareCount.needed == null) {
@@ -92,16 +92,16 @@ class WalletRecoveryPage extends StatelessWidget {
       cardTextColor = theme.colorScheme.onSecondaryContainer;
     } else if (sharesNeeded != null && sharesNeeded > 0) {
       cardIcon = Icons.info_rounded;
-      cardTitle = 'Not enough shares';
+      cardTitle = 'Not enough keys';
       cardMessage = sharesNeeded == 1
-          ? '1 more key to restore wallet.'
-          : '$sharesNeeded more keys needed to restore wallet.';
+          ? 'Add 1 more key to restore the wallet.'
+          : 'Add $sharesNeeded more keys to restore the wallet.';
       cardBackgroundColor = theme.colorScheme.secondaryContainer;
       cardTextColor = theme.colorScheme.onSecondaryContainer;
     } else {
       cardIcon = Icons.info_rounded;
-      cardTitle = 'Not enough shares';
-      cardMessage = 'Add more keys to restore wallet.';
+      cardTitle = 'Not enough keys';
+      cardMessage = 'Add more keys to restore the wallet.';
       cardBackgroundColor = theme.colorScheme.secondaryContainer;
       cardTextColor = theme.colorScheme.onSecondaryContainer;
     }
@@ -200,7 +200,8 @@ class WalletRecoveryPage extends StatelessWidget {
                                 if (context.mounted) {
                                   showErrorSnackbar(
                                     context,
-                                    "Failed to recover wallet: $e",
+                                    'The app couldn\'t restore the wallet. '
+                                    '${displayExceptionMessage(e)}',
                                   );
                                 }
                               }

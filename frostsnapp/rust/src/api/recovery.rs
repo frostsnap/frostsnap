@@ -112,6 +112,20 @@ impl super::coordinator::Coordinator {
         self.0.cancel_restoration(restoration_id)
     }
 
+    /// Whether the wallet already has `recover_share`, on the device holding it.
+    #[frb(sync)]
+    pub fn wallet_has_share(
+        &self,
+        access_structure_ref: AccessStructureRef,
+        recover_share: &RecoverShare,
+    ) -> bool {
+        self.0.inner().knows_about_share(
+            recover_share.held_by,
+            access_structure_ref,
+            recover_share.held_share.share_image.index,
+        )
+    }
+
     pub fn check_recover_share(
         &self,
         access_structure_ref: AccessStructureRef,
@@ -168,15 +182,26 @@ impl super::coordinator::Coordinator {
             .recover_share(access_structure_ref, recover_share, encryption_key)
     }
 
+    /// Sync, so the entry is on the stack once this returns. A later
+    /// [`Self::leave_physical_backup_entry`] then always finds it.
+    #[frb(sync)]
     pub fn tell_device_to_enter_physical_backup(
         &self,
         device_id: DeviceId,
+        device_name: String,
         sink: StreamSink<EnterPhysicalBackupState>,
     ) -> Result<()> {
         self.0
-            .tell_device_to_enter_physical_backup(device_id, SinkWrap(sink))?;
+            .tell_device_to_enter_physical_backup(device_id, &device_name, SinkWrap(sink))?;
 
         Ok(())
+    }
+
+    /// Ends a backup entry the user left before saving, and tells only its device. Sync, like
+    /// the start, so it can never run before the entry it ends, or after the next one starts.
+    #[frb(sync)]
+    pub fn leave_physical_backup_entry(&self, device_id: DeviceId) {
+        self.0.leave_physical_backup_entry(device_id);
     }
 
     pub fn tell_device_to_check_backup(
@@ -212,30 +237,34 @@ impl super::coordinator::Coordinator {
             .err()
     }
 
+    /// Whether the device confirmed the save. If it disconnected first it may still have saved
+    /// the backup. Fails, having sent nothing, if the device was unplugged or reconnected since it
+    /// entered the backup, or the restoration is gone.
     pub fn tell_device_to_save_physical_backup(
         &self,
         phase: &PhysicalBackupPhase,
         restoration_id: RestorationId,
         device_name: String,
-    ) {
+    ) -> Result<bool> {
         self.0
             .tell_device_to_save_physical_backup(*phase, restoration_id, device_name)
     }
 
+    /// Whether the device confirmed the consolidation, as for
+    /// [`Self::tell_device_to_save_physical_backup`].
     pub fn tell_device_to_consolidate_physical_backup(
         &self,
         access_structure_ref: AccessStructureRef,
         phase: &PhysicalBackupPhase,
         encryption_key: SymmetricKey,
         device_name: String,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         self.0.tell_device_to_consolidate_physical_backup(
             access_structure_ref,
             *phase,
             encryption_key,
             device_name,
-        )?;
-        Ok(())
+        )
     }
 
     pub fn exit_recovery_mode(
@@ -327,6 +356,10 @@ struct _RecoveringAccessStructure {
 impl RecoveringAccessStructure {
     #[frb(sync)]
     pub fn effective_threshold(&self) -> Option<u16> {}
+
+    #[frb(sync)]
+    #[allow(unused_variables)]
+    pub fn has_got_share(&self, device_id: DeviceId, share_image: ShareImage) -> bool {}
 }
 
 #[frb(mirror(RestorationStatus))]
@@ -420,7 +453,12 @@ impl fmt::Display for StartRestorationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StartRestorationError::ShareBelongsElsewhere { location } => {
-                write!(f, "This key share belongs to existing {} '{}' and cannot be used to start a new restoration", location.key_purpose.key_type_noun(), location.key_name)
+                write!(
+                    f,
+                    "This key belongs to the {} '{}', so a new restore can't use the key.",
+                    location.key_purpose.key_type_noun(),
+                    location.key_name
+                )
             }
         }
     }
@@ -450,4 +488,33 @@ impl RestorePhysicalBackupError {
 impl RecoverShareError {
     #[frb(sync)]
     pub fn to_string(&self) -> String {}
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use frostsnap_core::coordinator::KeyLocationState;
+    use frostsnap_core::schnorr_fun::fun::s;
+    use frostsnap_core::RestorationId;
+
+    /// Shown as it is when a device's key already belongs to a wallet or a restore in the app.
+    #[test]
+    fn a_key_that_belongs_elsewhere_names_where_in_plain_words() {
+        let text = StartRestorationError::ShareBelongsElsewhere {
+            location: Box::new(ShareLocation {
+                device_ids: vec![],
+                share_index: s!(1).public(),
+                key_name: "Savings".into(),
+                key_purpose: KeyPurpose::Bitcoin(bitcoin::Network::Signet),
+                key_state: KeyLocationState::Restoring {
+                    restoration_id: RestorationId([1u8; 16]),
+                },
+            }),
+        }
+        .to_string();
+        assert_eq!(
+            text,
+            "This key belongs to the wallet 'Savings', so a new restore can't use the key."
+        );
+    }
 }

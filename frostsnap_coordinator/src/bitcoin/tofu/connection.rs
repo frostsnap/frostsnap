@@ -301,11 +301,25 @@ where
         ));
     }
 
-    let raw_val = raw_resp
-        .result
-        .map_err(|err| anyhow!("Server responded with error: {err}"))?;
+    let raw_val = raw_resp.result.map_err(|err| ServerRefused {
+        error: err.to_string(),
+    })?;
     Ok(client::serde_json::from_value(raw_val)?)
 }
+
+/// The server answered a request with a JSON-RPC error: it got the request and turned it down.
+#[derive(Debug)]
+pub struct ServerRefused {
+    error: String,
+}
+
+impl std::fmt::Display for ServerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Server responded with error: {}", self.error)
+    }
+}
+
+impl std::error::Error for ServerRefused {}
 
 #[cfg(test)]
 mod tests {

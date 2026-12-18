@@ -477,6 +477,60 @@ fn consolidate_backup_with_polynomial_checksum_validation() {
     );
 }
 
+/// The app stops waiting for a consolidation when the device goes before confirming it, so one
+/// that finishes later is refused rather than taken as confirmed (#661).
+#[test]
+fn a_consolidation_no_longer_waited_for_is_refused_when_it_finishes() {
+    let mut test_rng = ChaCha20Rng::from_seed([44u8; 32]);
+    let mut env = TestEnv::default();
+    let mut run =
+        Run::start_after_keygen_and_nonces(2, 2, &mut env, &mut test_rng, 2, KeyPurpose::Test);
+    let access_structure_ref = run
+        .coordinator
+        .iter_access_structures()
+        .next()
+        .unwrap()
+        .access_structure_ref();
+    let holder = *run.device_set().iter().next().unwrap();
+    let display_backup = run
+        .coordinator
+        .request_device_display_backup(holder, access_structure_ref, TEST_ENCRYPTION_KEY)
+        .unwrap();
+    run.extend(display_backup);
+    run.run_until_finished(&mut env, &mut test_rng).unwrap();
+    let (_, backup) = env.backups.get(&holder).unwrap().clone();
+    let device_id = run.new_device(&mut test_rng);
+    env.backup_to_enter.insert(device_id, backup);
+    let enter_backup = run
+        .coordinator
+        .tell_device_to_load_physical_backup(EnterPhysicalId::new(&mut test_rng), device_id);
+    run.extend(enter_backup);
+    run.run_until_finished(&mut env, &mut test_rng).unwrap();
+    let phase = *env.physical_backups_entered.last().unwrap();
+
+    let consolidate = run
+        .coordinator
+        .tell_device_to_consolidate_physical_backup(
+            phase,
+            access_structure_ref,
+            TEST_ENCRYPTION_KEY,
+        )
+        .unwrap();
+    let share_index = phase.backup.share_image.index;
+    run.coordinator
+        .stop_waiting_for_consolidation(PendingConsolidation {
+            device_id,
+            access_structure_ref,
+            share_index,
+        });
+    run.extend(consolidate);
+
+    assert!(run.run_until_finished(&mut env, &mut test_rng).is_err());
+    assert!(!run
+        .coordinator
+        .knows_about_share(device_id, access_structure_ref, share_index));
+}
+
 #[test]
 fn delete_share_and_recover_then_sign() {
     let schnorr = Schnorr::<sha2::Sha256>::verify_only();

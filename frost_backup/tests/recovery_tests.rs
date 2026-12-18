@@ -56,7 +56,10 @@ fn test_find_valid_subset() {
     let secret = s!(42);
 
     // Generate shares (threshold=2, n=4)
-    let mut rng = rand::thread_rng();
+    // 🎲 deterministic, since a random polynomial passes the 10 bits the wrong
+    // fingerprint checks about once in 1024 sharings (seed 295 is one). Not
+    // test_recover_secret's seed, so the two tests don't share a polynomial.
+    let mut rng = StdRng::seed_from_u64(1);
     let (shares, shared_key) =
         ShareBackup::generate_shares(secret, 2, 4, TEST_FINGERPRINT, &mut rng);
 

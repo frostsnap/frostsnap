@@ -555,7 +555,9 @@ impl FrostCoordinator {
             });
         }
 
-        // Check restorations
+        // Check restorations. One that has the share on a device, or kept for it, is found before
+        // any that would only have the share by its key or the access structure it names, so
+        // the order their random ids sort in doesn't decide which restoration is found.
         for restoration in self.restoration.restorations.values() {
             let mut device_ids = restoration
                 .access_structure
@@ -573,9 +575,11 @@ impl FrostCoordinator {
                     })
                     .map(|((device_id, _), _)| *device_id),
             );
+            let kept = self.restoration.tmp_unconfirmed_saves.get(&share_image)
+                == Some(&restoration.restoration_id);
 
             // Check physical shares
-            if !device_ids.is_empty() {
+            if !device_ids.is_empty() || kept {
                 return Some(ShareLocation {
                     device_ids,
                     share_index: share_image.index,
@@ -586,7 +590,10 @@ impl FrostCoordinator {
                     },
                 });
             }
+        }
 
+        // Check virtual shares
+        for restoration in self.restoration.restorations.values() {
             let on_key = restoration
                 .access_structure
                 .shared_key
@@ -1566,8 +1573,9 @@ impl FrostCoordinator {
         &self.finished_signing_sessions
     }
 
-    pub fn cancel_keygen(&mut self, keygen_id: KeygenId) {
-        let _ = self.pending_keygens.remove(&keygen_id);
+    /// Returns whether the keygen was still pending. A finalized keygen isn't.
+    pub fn cancel_keygen(&mut self, keygen_id: KeygenId) -> bool {
+        self.pending_keygens.remove(&keygen_id).is_some()
     }
 
     pub fn clear_tmp_data(&mut self) {
@@ -1934,7 +1942,7 @@ impl fmt::Display for DeleteShareError {
             DeleteShareError::DeviceInActiveSignSession => {
                 write!(
                     f,
-                    "Cannot delete device while it is involved in an active signing session"
+                    "This device is part of a signing request that isn't finished. Finish signing or cancel the request, then remove the device."
                 )
             }
         }

@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:flutter_rust_bridge/flutter_rust_bridge.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frostsnap/device_setup_step.dart';
+import 'package:frostsnap/global.dart';
+import 'package:frostsnap/src/rust/api/coordinator.dart';
 import 'package:frostsnap/src/rust/api.dart';
 import 'package:frostsnap/src/rust/api/device_list.dart';
 import 'package:frostsnap/src/rust/api/firmware.dart';
@@ -39,13 +42,25 @@ class FakeProtocol extends DeviceSetupProtocol {
     ConnectedDevice device,
   ) => const FirmwareUpgradeEligibility.upToDate();
 
+  /// Like the device, takes names of up to 14 characters.
   @override
-  Future<void> updateNamePreview(DeviceId id, String name) async =>
-      sent.add('preview ${id.field0[0]} $name');
+  bool updateNamePreview(DeviceId id, String name) {
+    if (name.length > 14) return false;
+    sent.add('preview ${id.field0[0]} $name');
+    return true;
+  }
 
   @override
-  Future<void> sendCancel(DeviceId id) async =>
-      sent.add('cancel ${id.field0[0]}');
+  void sendCancel(DeviceId id) => sent.add('cancel ${id.field0[0]}');
+}
+
+class _RejectingCoordinator implements Coordinator {
+  @override
+  void updateNamePreview({required DeviceId id, required String name}) =>
+      throw AnyhowException('name too long');
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class Harness {
@@ -107,12 +122,12 @@ void main() {
     await h.plug(device(2));
     expect(h.controller.ready, isFalse);
 
-    await h.controller.setDeviceName(deviceId(1), ' Cold ');
+    h.controller.setDeviceName(deviceId(1), ' Cold ');
     expect(h.controller.ready, isFalse);
-    await h.controller.setDeviceName(deviceId(2), 'cold');
+    h.controller.setDeviceName(deviceId(2), 'cold');
     expect(h.controller.duplicateNamedDeviceIds, {deviceId(1), deviceId(2)});
     expect(h.controller.ready, isFalse);
-    await h.controller.setDeviceName(deviceId(2), 'Warm');
+    h.controller.setDeviceName(deviceId(2), 'Warm');
     expect(h.controller.ready, isTrue);
     expect(h.protocol.sent, [
       'preview 1 Cold',
@@ -123,8 +138,8 @@ void main() {
 
   test('clearing a name cancels its preview', () async {
     await h.plug(device(1));
-    await h.controller.setDeviceName(deviceId(1), 'Cold');
-    await h.controller.setDeviceName(deviceId(1), '  ');
+    h.controller.setDeviceName(deviceId(1), 'Cold');
+    h.controller.setDeviceName(deviceId(1), '  ');
 
     expect(h.controller.names, isEmpty);
     expect(h.controller.ready, isFalse);
@@ -134,8 +149,8 @@ void main() {
   test('a replugged device gets its preview again', () async {
     await h.plug(device(1));
     await h.plug(device(2));
-    await h.controller.setDeviceName(deviceId(1), 'Cold');
-    await h.controller.setDeviceName(deviceId(2), 'Warm');
+    h.controller.setDeviceName(deviceId(1), 'Cold');
+    h.controller.setDeviceName(deviceId(2), 'Warm');
 
     await h.unplug(1);
     expect(h.controller.connectedIds, {deviceId(2)});
@@ -148,10 +163,71 @@ void main() {
     expect(h.controller.ready, isTrue);
   });
 
+  // Once the names are settled, whatever starts keygen sends them, and a
+  // preview landing after keygen began would replace the keygen screen.
+  test('a replugged device gets no preview once editing is over', () async {
+    await h.plug(device(1));
+    h.controller.setDeviceName(deviceId(1), 'Cold');
+    await h.unplug(1);
+
+    h.controller.editing = false;
+    h.protocol.sent.clear();
+    await h.plug(device(1));
+    expect(h.protocol.sent, isEmpty);
+    expect(h.controller.connectedIds, {deviceId(1)});
+    expect(h.controller.names[deviceId(1)], 'Cold');
+  });
+
+  test('previewing names again shows each connected device its name', () async {
+    await h.plug(device(1));
+    await h.plug(device(2));
+    await h.plug(device(3));
+    h.controller.setDeviceName(deviceId(1), 'Cold');
+    h.controller.setDeviceName(deviceId(2), 'Warm');
+    await h.unplug(2);
+
+    h.protocol.sent.clear();
+    h.controller.previewNamesAgain();
+    expect(h.protocol.sent, ['preview 1 Cold']);
+  });
+
+  // An IME can hand over a name past the limit while it's still composing it.
+  test('a name the device can not take keeps the last one', () async {
+    await h.plug(device(1));
+    h.controller.setDeviceName(deviceId(1), 'Cold');
+    h.controller.setDeviceName(deviceId(1), 'Coldcoldcoldcold');
+
+    expect(h.controller.names[deviceId(1)], 'Cold');
+    expect(h.protocol.sent, ['preview 1 Cold']);
+  });
+
+  test('a name edited once editing is over changes nothing', () async {
+    await h.plug(device(1));
+    h.controller.setDeviceName(deviceId(1), 'Cold');
+    h.controller.editing = false;
+    h.protocol.sent.clear();
+
+    h.controller.setDeviceName(deviceId(1), 'Warm');
+    h.controller.setDeviceName(deviceId(1), '');
+    expect(h.controller.names[deviceId(1)], 'Cold');
+    expect(h.protocol.sent, isEmpty);
+  });
+
+  // An IME can hand over a name past the limit, which the coordinator rejects
+  // when it's previewed.
+  test('the protocol reports a name the device can not take as not sent', () {
+    coord = _RejectingCoordinator();
+    final protocol = DeviceSetupProtocol();
+    expect(
+      protocol.updateNamePreview(deviceId(1), 'Coldcoldcoldcold'),
+      isFalse,
+    );
+  });
+
   test('dispose cancels connected previews and stops listening', () async {
     await h.plug(device(1));
     await h.plug(device(2));
-    await h.controller.setDeviceName(deviceId(1), 'Cold');
+    h.controller.setDeviceName(deviceId(1), 'Cold');
     await h.unplug(2);
     h.protocol.sent.clear();
 

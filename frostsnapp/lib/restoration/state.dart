@@ -28,6 +28,14 @@ sealed class RecoveryContext with _$RecoveryContext {
   const factory RecoveryContext.addingToWallet({
     required AccessStructureRef accessStructureRef,
   }) = AddingToWalletContext;
+
+  /// The restoration being worked on, once there is one: what leaving the
+  /// flow hands back, so the wallet list can show it.
+  RestorationId? get currentRestorationId => switch (this) {
+    NewRestorationContext(:final restorationId) => restorationId,
+    ContinuingRestorationContext(:final restorationId) => restorationId,
+    AddingToWalletContext() => null,
+  };
 }
 
 /// Represents the stage/step in the wallet recovery flow
@@ -94,6 +102,12 @@ sealed class RecoveryFlowStage with _$RecoveryFlowStage {
   const factory RecoveryFlowStage.physicalBackupSuccess({
     required String deviceName,
   }) = PhysicalBackupSuccessStage;
+
+  /// The app couldn't confirm the device saved the backup, so it may or may
+  /// not hold the share. Trying again starts over from device discovery.
+  const factory RecoveryFlowStage.saveUnconfirmed({
+    required String deviceName,
+  }) = SaveUnconfirmedStage;
 
   /// Waiting for device to reconnect after disconnection
   const factory RecoveryFlowStage.waitReconnectDevice({

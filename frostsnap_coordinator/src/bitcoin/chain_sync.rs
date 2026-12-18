@@ -24,7 +24,7 @@ use super::{
     descriptor_for_account_keychain,
     status_tracker::SharedStatus,
     tofu::{
-        connection::Conn,
+        connection::{Conn, ServerRefused},
         trusted_certs::{TrustStore, TrustedCertificates},
         verifier::{TofuError, UntrustedCertificate},
     },
@@ -45,6 +45,22 @@ use super::{
 /// [`LOOKAHEAD`]: super::wallet::LOOKAHEAD
 const SUBSCRIPTION_LOOKAHEAD: u32 = 50;
 const BROADCAST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A broadcast that may have reached the server but got no answer: the server took longer than
+/// `BROADCAST_TIMEOUT`, or the connection failed once it was open. The server may still relay
+/// the transaction. It is the context of the error that ended the wait, so `{:#}` shows both.
+#[derive(Debug)]
+pub struct BroadcastUnanswered {
+    pub url: String,
+}
+
+impl std::fmt::Display for BroadcastUnanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} did not answer the broadcast", self.url)
+    }
+}
+
+impl std::error::Error for BroadcastUnanswered {}
 
 pub const SUPPORTED_NETWORKS: [bitcoin::Network; 4] = {
     use bitcoin::Network::*;
@@ -197,7 +213,8 @@ impl ChainClient {
     /// Send `transaction` to the server a session is live on, over a connection of its own.
     /// Fails at once when there is no live session, and within `BROADCAST_TIMEOUT` of
     /// connecting otherwise: a broadcast is never queued to go out later. A server that received
-    /// the transaction before the failure may still relay it.
+    /// the transaction before the failure may still relay it, so every failure once connected,
+    /// except the server's refusal, is a [`BroadcastUnanswered`].
     pub fn broadcast(&self, transaction: bitcoin::Transaction) -> Result<bitcoin::Txid> {
         self.start();
         let txid = transaction.compute_txid();
@@ -206,7 +223,7 @@ impl ChainClient {
             .inspect_err(|err| {
                 tracing::error!(
                     txid = txid.to_string(),
-                    error = err.to_string(),
+                    error = format!("{err:#}"),
                     "Failed to broadcast tx"
                 )
             })
@@ -234,14 +251,16 @@ impl ChainClient {
             )
             .await
             .map_err(|err| anyhow!(conn_loop::connection_error_message(&err)))?;
-            tokio::time::timeout(
-                BROADCAST_TIMEOUT,
-                conn.request(request::BroadcastTx(transaction)),
-            )
-            .await
-            .map_err(|_| {
-                anyhow!("{url} did not answer the broadcast within {BROADCAST_TIMEOUT:?}")
-            })?
+            let unanswered = || BroadcastUnanswered { url: url.clone() };
+            let request = conn.request(request::BroadcastTx(transaction));
+            match tokio::time::timeout(BROADCAST_TIMEOUT, request).await {
+                Ok(Ok(txid)) => Ok(txid),
+                Ok(Err(err)) if err.downcast_ref::<ServerRefused>().is_some() => Err(err),
+                Ok(Err(err)) => Err(err.context(unanswered())),
+                Err(_) => {
+                    Err(anyhow!("no answer within {BROADCAST_TIMEOUT:?}").context(unanswered()))
+                }
+            }
         })
     }
 
@@ -988,7 +1007,13 @@ mod test {
             s.state == ChainStatusState::Disconnected
         });
 
-        assert!(live.broadcast_within(Duration::from_secs(1)).is_err());
+        let refused = live
+            .broadcast_within(Duration::from_secs(1))
+            .expect_err("a broadcast with no live session must fail");
+        assert!(
+            refused.downcast_ref::<BroadcastUnanswered>().is_none(),
+            "a broadcast that reached no server was reported as unanswered: {refused:#}"
+        );
 
         live.client.set_electrum_url(server.clone(), false);
         live.wait_for(
@@ -1004,6 +1029,84 @@ mod test {
 
         live.broadcast_within(Duration::from_secs(2)).unwrap();
         assert_eq!(broadcasts.lock().unwrap().len(), 1);
+    }
+
+    /// The server may still relay a broadcast it took and never answered, so the error must say
+    /// that apart from a refusal.
+    #[test]
+    fn a_broadcast_the_server_never_answers_is_reported_as_unanswered() {
+        let (server, _servers) = start_servers(conn_loop::tests::spawn_fake_signet_server);
+        let live = live_loop(ElectrumEnabled::PrimaryOnly, server.clone(), server.clone());
+        live.client.start();
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected",
+            connected_to(&server, false),
+        );
+
+        let unanswered = live
+            .broadcast_within(BROADCAST_TIMEOUT + Duration::from_secs(2))
+            .expect_err("a server that never answers can't confirm the broadcast");
+        assert!(
+            unanswered.downcast_ref::<BroadcastUnanswered>().is_some(),
+            "the unanswered broadcast was reported as {unanswered:#}"
+        );
+        assert!(
+            format!("{unanswered:#}").contains("no answer within"),
+            "the broadcast ended before its timeout: {unanswered:#}"
+        );
+    }
+
+    fn live_loop_on_server_that(
+        on_broadcast: conn_loop::tests::OnBroadcast,
+    ) -> (LiveLoop, std::sync::Arc<sync::Mutex<Vec<String>>>, Servers) {
+        let ((server, broadcasts), servers) = start_servers(move || {
+            conn_loop::tests::spawn_broadcast_handling_signet_server(on_broadcast)
+        });
+        let live = live_loop(ElectrumEnabled::PrimaryOnly, server.clone(), server.clone());
+        live.client.start();
+        live.wait_for(
+            Duration::from_secs(2),
+            "Connected",
+            connected_to(&server, false),
+        );
+        (live, broadcasts, servers)
+    }
+
+    /// A server that read the broadcast and dropped the connection may still relay it.
+    #[test]
+    fn a_broadcast_whose_connection_is_lost_is_reported_as_unanswered() {
+        let (live, broadcasts, _servers) =
+            live_loop_on_server_that(conn_loop::tests::OnBroadcast::HangUp);
+
+        let unanswered = live
+            .broadcast_within(Duration::from_secs(2))
+            .expect_err("a server that hangs up can't confirm the broadcast");
+        assert_eq!(broadcasts.lock().unwrap().len(), 1);
+        assert!(
+            unanswered.downcast_ref::<BroadcastUnanswered>().is_some(),
+            "the broadcast with its connection lost was reported as {unanswered:#}"
+        );
+    }
+
+    #[test]
+    fn a_refused_broadcast_is_not_reported_as_unanswered() {
+        let (live, broadcasts, _servers) = live_loop_on_server_that(
+            conn_loop::tests::OnBroadcast::Refuse("min relay fee not met"),
+        );
+
+        let refused = live
+            .broadcast_within(Duration::from_secs(2))
+            .expect_err("the server refused the broadcast");
+        assert_eq!(broadcasts.lock().unwrap().len(), 1);
+        assert!(
+            refused.downcast_ref::<BroadcastUnanswered>().is_none(),
+            "the refused broadcast was reported as unanswered: {refused:#}"
+        );
+        assert!(
+            format!("{refused:#}").contains("min relay fee not met"),
+            "the refusal lost the server's reason: {refused:#}"
+        );
     }
 
     #[test]

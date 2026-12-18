@@ -26,12 +26,14 @@ class WalletRecoveryFlow extends StatefulWidget {
   final RecoveryContext recoveryContext;
   final TargetDevice targetDevice;
   final RecoverShare? recoverShare;
+  final ValueChanged<RecoveryContext> onRestart;
 
   const WalletRecoveryFlow({
     super.key,
     required this.recoveryContext,
     required this.targetDevice,
     this.recoverShare,
+    required this.onRestart,
   });
 
   @override
@@ -66,13 +68,22 @@ class _WalletRecoveryFlowState extends State<WalletRecoveryFlow> {
   }
 
   @override
-  Widget build(BuildContext context) => RecoveryFlowSteps(controller: _ctrl);
+  Widget build(BuildContext context) =>
+      RecoveryFlowSteps(controller: _ctrl, onRestart: widget.onRestart);
 }
 
 class RecoveryFlowSteps extends StatefulWidget {
   final RecoveryFlowController controller;
 
-  const RecoveryFlowSteps({super.key, required this.controller});
+  /// Called, instead of closing the dialog, when the flow ends by starting
+  /// again from device discovery.
+  final ValueChanged<RecoveryContext> onRestart;
+
+  const RecoveryFlowSteps({
+    super.key,
+    required this.controller,
+    required this.onRestart,
+  });
 
   @override
   State<RecoveryFlowSteps> createState() => _RecoveryFlowStepsState();
@@ -89,7 +100,11 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
 
   FullscreenActionDialogController<void>? _backupPrompt;
   DeviceActionUpgradeController? _firmwareUpgrader;
-  bool _completingBackupEntry = false;
+
+  /// The stage entry whose backup entry the view has taken up. Scoped to the
+  /// entry, so a retried entry isn't held up by an earlier one whose save is
+  /// still waiting.
+  int? _completingEntry;
   bool _popped = false;
 
   @override
@@ -112,8 +127,9 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
     setState(() {});
     _syncStageResources();
 
-    if (_ctrl.pendingBackupEntry != null && !_completingBackupEntry) {
-      _completingBackupEntry = true;
+    final entry = _ctrl.stageEntry;
+    if (_ctrl.pendingBackupEntry != null && _completingEntry != entry) {
+      _completingEntry = entry;
       unawaited(_completeBackupEntry());
     }
 
@@ -121,10 +137,16 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
     if (outcome != null) {
       _popped = true;
       _disposeBackupPrompt();
-      Navigator.of(context).pop(switch (outcome) {
-        RecoveryFlowFinished(:final restorationId) => restorationId,
-        RecoveryFlowDismissed() => null,
-      });
+      switch (outcome) {
+        case RecoveryFlowRestart(:final recoveryContext):
+          widget.onRestart(recoveryContext);
+        case RecoveryFlowFinished(:final restorationId):
+          Navigator.of(context).pop(restorationId);
+        // Leaving still hands back a restoration the flow has started or is
+        // continuing, so the wallet list can show it.
+        case RecoveryFlowDismissed():
+          Navigator.of(context).pop(_ctrl.recoveryContext.currentRestorationId);
+      }
     }
   }
 
@@ -149,7 +171,6 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
     await _backupPrompt?.clearAllActionsNeeded();
     _disposeBackupPrompt();
     if (mounted) await _ctrl.completeBackupEntry();
-    _completingBackupEntry = false;
   }
 
   void _disposeBackupPrompt() {
@@ -245,7 +266,9 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _ctrl.back();
+        // Once the flow has ended it is on its way out, and leaves back to
+        // what replaces it.
+        if (!didPop && !_popped) _ctrl.back();
       },
       child: _buildStep(),
     );
@@ -294,6 +317,9 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
           ),
         ),
       ),
+      SaveUnconfirmedStage(:final deviceName) => _saveUnconfirmedStep(
+        deviceName,
+      ),
       ErrorStage(:final title, :final message, :final isWarning) => _errorStep(
         title,
         message,
@@ -333,19 +359,20 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
   );
 
   MultiStepDialogScaffold _candidateReadyStep(RecoverShare candidate) {
-    final addingToExisting = _ctrl.recoveryContext is! NewRestorationContext;
+    final recoveryContext = _ctrl.recoveryContext;
     return _step(
       stepKey: 'candidateReady',
       title: 'Restore with existing key',
       canGoBack: true,
       body: CandidateReadyView(
         candidate: candidate,
-        addingToExisting: addingToExisting,
+        recoveryContext: recoveryContext,
       ),
-      footer: _primaryButton(
-        addingToExisting ? 'Add to wallet' : 'Restore',
-        _ctrl.confirmCandidate,
-      ),
+      footer: _primaryButton(switch (recoveryContext) {
+        NewRestorationContext() => 'Restore',
+        ContinuingRestorationContext() => 'Continue',
+        AddingToWalletContext() => 'Add to wallet',
+      }, _ctrl.confirmCandidate),
     );
   }
 
@@ -445,6 +472,7 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
         onChanged: (canSubmit) =>
             setState(() => _canSubmitDeviceName = canSubmit),
         onSubmit: _ctrl.submitDeviceName,
+        onPreview: _ctrl.previewDeviceName,
       ),
       footer: _primaryButton(
         'Continue',
@@ -472,6 +500,32 @@ class _RecoveryFlowStepsState extends State<RecoveryFlowSteps> {
       footer: Align(
         alignment: Alignment.centerRight,
         child: TextButton(onPressed: _ctrl.back, child: const Text('Cancel')),
+      ),
+    );
+  }
+
+  MultiStepDialogScaffold _saveUnconfirmedStep(String deviceName) {
+    return _step(
+      stepKey: 'saveUnconfirmed',
+      title: 'Warning',
+      body: ErrorView(
+        title: 'Backup not confirmed',
+        message:
+            "The app couldn't confirm that $deviceName saved the backup. "
+            "Plug it back in and try again. If it did save the backup, you "
+            "won't need to enter it again.",
+        isWarning: true,
+      ),
+      footer: Row(
+        children: [
+          TextButton(onPressed: _ctrl.finish, child: const Text('Close')),
+          const Spacer(),
+          FilledButton.icon(
+            icon: const Icon(Icons.refresh),
+            label: const Text('Try Again'),
+            onPressed: _ctrl.restart,
+          ),
+        ],
       ),
     );
   }

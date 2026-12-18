@@ -11,6 +11,9 @@ class DeviceNameField extends StatefulWidget {
   final Function(bool)? onCanSubmitChanged;
   final Function(String)? onNameChanged;
 
+  /// Shows a name on the device as it's typed.
+  final ValueChanged<String> onPreview;
+
   const DeviceNameField({
     super.key,
     required this.id,
@@ -18,6 +21,7 @@ class DeviceNameField extends StatefulWidget {
     this.onNamed,
     this.onCanSubmitChanged,
     this.onNameChanged,
+    required this.onPreview,
   });
 
   @override
@@ -34,7 +38,7 @@ class DeviceNameFieldState extends State<DeviceNameField> {
     if (name != null) {
       _controller.text = name;
     }
-    coord.updateNamePreview(id: widget.id, name: _controller.text.trim());
+    widget.onPreview(_controller.text.trim());
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       widget.onCanSubmitChanged?.call(canSubmit);
@@ -64,10 +68,8 @@ class DeviceNameFieldState extends State<DeviceNameField> {
   @override
   Widget build(BuildContext context) {
     return PopScope(
-      onPopInvokedWithResult: (didPop, _) async {
-        if (didPop) {
-          await coord.sendCancel(id: widget.id);
-        }
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) coord.sendCancel(id: widget.id);
       },
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -85,10 +87,7 @@ class DeviceNameFieldState extends State<DeviceNameField> {
             inputFormatters: [nameInputFormatter],
             textCapitalization: TextCapitalization.sentences,
             onSubmitted: (_) => _handleSubmitted(context),
-            onChanged: (value) async => await coord.updateNamePreview(
-              id: widget.id,
-              name: value.trim(),
-            ),
+            onChanged: (value) => widget.onPreview(value.trim()),
           ),
         ],
       ),
