@@ -2,7 +2,7 @@ use crate::{
     nonce_stream::{NonceStreamId, NonceStreamSegment},
     DeviceId, KeyId, Kind, SignSessionId,
 };
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use frostsnap_macros::Kind as KindDerive;
 use schnorr_fun::frost::SignatureShare;
 
@@ -14,7 +14,7 @@ pub enum SigningMutation {
         device_id: DeviceId,
         nonce_segment: NonceStreamSegment,
     },
-    NewSigningSession(super::ActiveSignSession),
+    NewSigningSession(Box<super::ActiveSignSession>),
     /// Also consumes the nonces the session assigned to the device, so logs written before
     /// `ConsumeNonces` existed replay to the right nonce positions.
     SentSignReq {

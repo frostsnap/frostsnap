@@ -97,7 +97,7 @@ fn a_foreign_input_before_ours_does_not_take_our_signature() {
 
     let tx = template
         .as_seen_by(key())
-        .to_signed_rust_bitcoin_tx(&[signature(7)])
+        .to_signed_rust_bitcoin_tx(&[signature(7)], &[])
         .unwrap();
     assert!(
         tx.input[0].witness.is_empty(),
@@ -125,7 +125,7 @@ fn foreign_inputs_on_both_sides_of_ours() {
 
     let tx = template
         .as_seen_by(key())
-        .to_signed_rust_bitcoin_tx(&[signature(1), signature(2)])
+        .to_signed_rust_bitcoin_tx(&[signature(1), signature(2)], &[])
         .unwrap();
     assert!(tx.input[0].witness.is_empty());
     assert!(!tx.input[1].witness.is_empty());
@@ -162,7 +162,7 @@ fn too_few_signatures_is_rejected_rather_than_truncated() {
     assert_eq!((err.expected, err.got), (2, 1));
     assert!(template
         .as_seen_by(key())
-        .to_signed_rust_bitcoin_tx(&[signature(1)])
+        .to_signed_rust_bitcoin_tx(&[signature(1)], &[])
         .is_err());
 }
 
@@ -401,7 +401,7 @@ fn another_keys_scripts_become_foreign() {
         "their output is a recipient, at their address and for its real value"
     );
     assert!(
-        mine.feerate().is_none(),
+        mine.feerate(&[]).is_none(),
         "we cannot witness their input, so the weight is unknown"
     );
     assert_eq!(

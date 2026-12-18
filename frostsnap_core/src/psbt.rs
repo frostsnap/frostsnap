@@ -1,7 +1,7 @@
 use crate::{
     bitcoin_transaction::{
-        LocalSpk, PushInput, ScopedTo, SignatureCountMismatch, SpkDoesntMatchPathError,
-        TransactionTemplate,
+        LocalSpk, PushInput, ScopedTo, SighashType, SignatureCountMismatch,
+        SpkDoesntMatchPathError, TransactionTemplate,
     },
     message::EncodedSignature,
     tweak::{AppTweakKind, BitcoinBip32Path},
@@ -35,7 +35,7 @@ impl TransactionTemplate {
     pub fn from_psbt(
         psbt: &Psbt,
         master_appkeys: &[MasterAppkey],
-    ) -> Result<TransactionTemplate, PsbtValidationError> {
+    ) -> Result<(TransactionTemplate, Vec<SighashType>), PsbtValidationError> {
         // A fingerprint is four bytes, so two of our own keys can share one. Holding every
         // candidate and letting the script decide means a collision cannot hide the real owner.
         let mut ours_by_fingerprint: BTreeMap<Fingerprint, Vec<MasterAppkey>> = BTreeMap::new();
@@ -50,6 +50,7 @@ impl TransactionTemplate {
         }
 
         let mut template = TransactionTemplate::new();
+        let mut sighash_types = Vec::with_capacity(psbt.inputs.len());
         let unsigned_tx = &psbt.unsigned_tx;
         template.set_version(unsigned_tx.version);
         template.set_lock_time(unsigned_tx.lock_time);
@@ -87,6 +88,7 @@ impl TransactionTemplate {
                 );
                 $category += 1;
                 template.push_foreign_input(input_push);
+                sighash_types.push(SighashType::Default);
                 continue;
 
             }};
@@ -118,6 +120,8 @@ impl TransactionTemplate {
             push_owned(candidates, bip32_path, |owner| {
                 template.push_owned_input(input_push, owner)
             })?;
+            let sighash_type = resolve_sighash_type(i, input)?;
+            sighash_types.push(sighash_type);
             owned_count += 1;
         }
 
@@ -150,7 +154,8 @@ impl TransactionTemplate {
             });
         }
 
-        Ok(template)
+        debug_assert_eq!(sighash_types.len(), template.inputs().len());
+        Ok((template, sighash_types))
     }
 }
 
@@ -164,7 +169,19 @@ impl TransactionTemplate<ScopedTo> {
         &self,
         signatures: &[EncodedSignature],
         psbt: &Psbt,
+        sighash_types: &[SighashType],
     ) -> Result<Psbt, AttachSignaturesError> {
+        // An empty vector is the legacy/default case: the transaction was signed without
+        // per-input sighash information, so every input is `Default`. Anything nonempty must
+        // line up with the template exactly; otherwise a missing entry would silently encode
+        // an ALL signature as DEFAULT (64 bytes instead of 65).
+        if !sighash_types.is_empty() && sighash_types.len() != self.inputs().len() {
+            return Err(AttachSignaturesError::SighashTypesLengthMismatch {
+                inputs: self.inputs().len(),
+                sighash_types: sighash_types.len(),
+            });
+        }
+
         let pairs = self.signatures_by_input_index(signatures)?;
 
         let mut psbt = psbt.clone();
@@ -173,10 +190,28 @@ impl TransactionTemplate<ScopedTo> {
                 .inputs
                 .get_mut(i)
                 .ok_or(AttachSignaturesError::NoSuchInput(i))?;
+            let signing_sighash = sighash_types
+                .get(i)
+                .copied()
+                .unwrap_or(SighashType::Default);
+            let requested_sighash =
+                supported_sighash_type(input.sighash_type).map_err(|sighash_type| {
+                    AttachSignaturesError::UnsupportedSighash {
+                        input: i,
+                        sighash_type,
+                    }
+                })?;
+            if requested_sighash != signing_sighash {
+                return Err(AttachSignaturesError::SighashTypeMismatch {
+                    input: i,
+                    requested: requested_sighash,
+                    signing: signing_sighash,
+                });
+            }
             input.tap_key_sig = Some(bitcoin::taproot::Signature {
                 signature: bitcoin::secp256k1::schnorr::Signature::from_slice(&signature.0)
                     .map_err(|_| AttachSignaturesError::MalformedSignature(i))?,
-                sighash_type: bitcoin::sighash::TapSighashType::Default,
+                sighash_type: signing_sighash.tap_sighash_type(),
             });
         }
 
@@ -187,6 +222,19 @@ impl TransactionTemplate<ScopedTo> {
 #[derive(Debug, Clone)]
 pub enum AttachSignaturesError {
     CountMismatch(SignatureCountMismatch),
+    SighashTypesLengthMismatch {
+        inputs: usize,
+        sighash_types: usize,
+    },
+    SighashTypeMismatch {
+        input: usize,
+        requested: SighashType,
+        signing: SighashType,
+    },
+    UnsupportedSighash {
+        input: usize,
+        sighash_type: bitcoin::psbt::PsbtSighashType,
+    },
     /// The PSBT has fewer inputs than the template it was signed against.
     NoSuchInput(usize),
     MalformedSignature(usize),
@@ -202,6 +250,28 @@ impl core::fmt::Display for AttachSignaturesError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             AttachSignaturesError::CountMismatch(e) => write!(f, "{e}"),
+            AttachSignaturesError::SighashTypesLengthMismatch {
+                inputs,
+                sighash_types,
+            } => write!(
+                f,
+                "the transaction has {inputs} inputs but {sighash_types} sighash types"
+            ),
+            AttachSignaturesError::SighashTypeMismatch {
+                input,
+                requested,
+                signing,
+            } => write!(
+                f,
+                "input {input} asks for {requested:?} but its signature was made with {signing:?}"
+            ),
+            AttachSignaturesError::UnsupportedSighash {
+                input,
+                sighash_type,
+            } => write!(
+                f,
+                "input {input} asks for {sighash_type}, but this wallet only signs SIGHASH_DEFAULT and SIGHASH_ALL"
+            ),
             AttachSignaturesError::NoSuchInput(i) => {
                 write!(f, "this PSBT has no input {i} to sign")
             }
@@ -213,6 +283,36 @@ impl core::fmt::Display for AttachSignaturesError {
 }
 
 impl std::error::Error for AttachSignaturesError {}
+
+/// Maps a PSBT sighash request to our supported types (`Default` or `All`).
+/// Absent fields default to `Default`; everything else unsupported is returned as the
+/// offending value so each caller can report it in its own error type.
+fn supported_sighash_type(
+    sighash_type: Option<bitcoin::psbt::PsbtSighashType>,
+) -> Result<SighashType, bitcoin::psbt::PsbtSighashType> {
+    match sighash_type {
+        None => Ok(SighashType::Default),
+        Some(sighash_type) => match sighash_type.taproot_hash_ty() {
+            Ok(bitcoin::sighash::TapSighashType::Default) => Ok(SighashType::Default),
+            Ok(bitcoin::sighash::TapSighashType::All) => Ok(SighashType::All),
+            _ => Err(sighash_type),
+        },
+    }
+}
+
+/// Maps PSBT sighash requests to our supported types (`Default` or `All`).
+/// Rejects unsupported types per BIP174. Absent fields default to `Default`.
+fn resolve_sighash_type(
+    input_index: usize,
+    input: &bitcoin::psbt::Input,
+) -> Result<SighashType, PsbtValidationError> {
+    supported_sighash_type(input.sighash_type).map_err(|sighash_type| {
+        PsbtValidationError::UnsupportedSighash {
+            input: input_index,
+            sighash_type,
+        }
+    })
+}
 
 /// Why a PSBT key origin doesn't name a script this key derives.
 enum NotOurs {
@@ -310,6 +410,10 @@ pub enum PsbtValidationError {
         foreign_count: usize,
         already_signed_count: usize,
     },
+    UnsupportedSighash {
+        input: usize,
+        sighash_type: bitcoin::psbt::PsbtSighashType,
+    },
     Other(String),
 }
 
@@ -352,6 +456,13 @@ impl core::fmt::Display for PsbtValidationError {
 
                 write!(f, ".")
             }
+            PsbtValidationError::UnsupportedSighash {
+                input,
+                sighash_type,
+            } => write!(
+                f,
+                "PSBT input {input} asks for {sighash_type}, but this wallet only signs SIGHASH_DEFAULT and SIGHASH_ALL"
+            ),
             PsbtValidationError::Other(msg) => write!(f, "{msg}"),
         }
     }
@@ -443,6 +554,27 @@ mod test {
         }
     }
 
+    fn owned_input_with_sighash(
+        key: MasterAppkey,
+        path: BitcoinBip32Path,
+        value: u64,
+        sighash_type: bitcoin::sighash::TapSighashType,
+    ) -> psbt::Input {
+        let mut input = owned_input(key, path, value);
+        input.sighash_type = Some(sighash_type.into());
+        input
+    }
+
+    fn two_owned_input_psbt(key: MasterAppkey) -> Psbt {
+        psbt_of(
+            vec![
+                owned_input(key, BitcoinBip32Path::external(idx(4)), 100_000),
+                owned_input(key, BitcoinBip32Path::external(idx(5)), 100_000),
+            ],
+            vec![foreign_txout(150_000)],
+        )
+    }
+
     fn psbt_of(inputs: Vec<psbt::Input>, outputs: Vec<TxOut>) -> Psbt {
         let annotations = vec![psbt::Output::default(); outputs.len()];
         annotated_psbt_of(inputs, outputs, annotations)
@@ -510,6 +642,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -519,6 +652,627 @@ mod test {
                 bip32_path: path
             })
         );
+    }
+
+    #[test]
+    fn absent_sighash_produces_default() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let psbt = psbt_of(
+            vec![owned_input(key, path, 100_000)],
+            vec![foreign_txout(90_000)],
+        );
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(sighash_types, vec![SighashType::Default]);
+        assert_eq!(sighash_types.len(), template.inputs().len());
+    }
+
+    #[test]
+    fn explicit_default_sighash_produces_default() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut input = owned_input(key, path, 100_000);
+        input.sighash_type = Some(bitcoin::sighash::TapSighashType::Default.into());
+        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(sighash_types, vec![SighashType::Default]);
+        assert_eq!(sighash_types.len(), template.inputs().len());
+    }
+
+    /// An owned input asking for `SIGHASH_ALL` is honoured, not downgraded.
+    #[test]
+    fn sighash_all_input_produces_all() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut input = owned_input(key, path, 100_000);
+        input.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(sighash_types, vec![SighashType::All]);
+        assert_eq!(sighash_types.len(), template.inputs().len());
+    }
+
+    /// `SIGHASH_ALL` and `SIGHASH_DEFAULT` commit to different digests.
+    #[test]
+    fn all_and_default_produce_different_sighashes() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut default_input = owned_input(key, path, 100_000);
+        default_input.sighash_type = Some(bitcoin::sighash::TapSighashType::Default.into());
+        let mut all_input = owned_input(key, path, 100_000);
+        all_input.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+
+        let (default_template, default_types) = TransactionTemplate::from_psbt(
+            &psbt_of(vec![default_input], vec![foreign_txout(90_000)]),
+            &[key],
+        )
+        .unwrap();
+        let (all_template, all_types) = TransactionTemplate::from_psbt(
+            &psbt_of(vec![all_input], vec![foreign_txout(90_000)]),
+            &[key],
+        )
+        .unwrap();
+
+        let default_sighash = default_template
+            .iter_sighash(&default_types)
+            .collect::<Vec<_>>();
+        let all_sighash = all_template.iter_sighash(&all_types).collect::<Vec<_>>();
+
+        assert_ne!(default_sighash, all_sighash);
+    }
+
+    /// Foreign and already-signed inputs still occupy a slot, defaulted to `Default`, so the
+    /// vector stays aligned with `template.inputs`.
+    #[test]
+    fn foreign_and_signed_inputs_receive_default() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+
+        let mut foreign = foreign_input(100_000, 0xaa);
+        foreign.sighash_type = Some(bitcoin::sighash::TapSighashType::None.into());
+
+        let mut signed = owned_input(key, BitcoinBip32Path::external(idx(5)), 100_000);
+        signed.final_script_witness = Some(Witness::from_slice(&[[3u8; 64].as_slice()]));
+        signed.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+
+        let psbt = psbt_of(
+            vec![foreign, signed, owned_input(key, path, 100_000)],
+            vec![foreign_txout(150_000)],
+        );
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+
+        assert_eq!(
+            sighash_types,
+            vec![
+                SighashType::Default,
+                SighashType::Default,
+                SighashType::Default
+            ]
+        );
+        assert_eq!(sighash_types.len(), template.inputs().len());
+        assert_eq!(template.inputs().len(), 3);
+    }
+
+    /// The sighash type only binds the signer for inputs it is asked to sign.
+    #[test]
+    fn non_default_sighash_on_a_foreign_input_is_ignored() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut foreign = foreign_input(100_000, 0xaa);
+        foreign.sighash_type = Some(bitcoin::sighash::TapSighashType::None.into());
+
+        let psbt = psbt_of(
+            vec![foreign, owned_input(key, path, 100_000)],
+            vec![foreign_txout(150_000)],
+        );
+
+        assert!(TransactionTemplate::from_psbt(&psbt, &[key]).is_ok());
+    }
+
+    /// A value that is not a valid Taproot sighash type must be refused, not mapped to Default.
+    #[test]
+    fn invalid_sighash_value_is_rejected() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut input = owned_input(key, path, 100_000);
+        input.sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(0xff));
+
+        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+        let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
+
+        assert!(matches!(
+            &err,
+            PsbtValidationError::UnsupportedSighash { .. }
+        ));
+        assert!(
+            err.to_string().contains("0xff"),
+            "an invalid raw value should be reported, got: {err}"
+        );
+    }
+
+    /// Locks in the whole-PSBT rejection policy: one unsupported owned input refuses the PSBT
+    /// even though another owned input is signable.
+    #[test]
+    fn a_mixed_psbt_is_rejected_whole() {
+        let key = our_key();
+        let mut signable = owned_input(key, BitcoinBip32Path::external(idx(1)), 100_000);
+        signable.sighash_type = Some(bitcoin::sighash::TapSighashType::Default.into());
+        let mut unsupported = owned_input(key, BitcoinBip32Path::external(idx(2)), 100_000);
+        unsupported.sighash_type = Some(bitcoin::sighash::TapSighashType::None.into());
+
+        let psbt = psbt_of(vec![signable, unsupported], vec![foreign_txout(150_000)]);
+        let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
+
+        match err {
+            PsbtValidationError::UnsupportedSighash { input, .. } => assert_eq!(input, 1),
+            other => panic!("expected UnsupportedSighash, got {other:?}"),
+        }
+    }
+
+    /// `final_script_witness` short-circuits before the sighash check: a signed input is
+    /// tallied as already-signed, not rejected for its sighash type.
+    #[test]
+    fn already_signed_input_with_non_default_sighash_is_tallied() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut signed = owned_input(key, path, 100_000);
+        signed.final_script_witness = Some(Witness::from_slice(&[[3u8; 64].as_slice()]));
+        signed.sighash_type = Some(bitcoin::sighash::TapSighashType::All.into());
+
+        let psbt = psbt_of(vec![signed], vec![foreign_txout(90_000)]);
+        let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
+
+        match err {
+            PsbtValidationError::NothingToSign {
+                already_signed_count,
+                ..
+            } => assert_eq!(already_signed_count, 1),
+            other => panic!("expected NothingToSign, got {other:?}"),
+        }
+    }
+
+    /// An explicit Default request is honoured: attachment writes a Default signature.
+    #[test]
+    fn attaching_explicit_default_sighash_succeeds() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let mut input = owned_input(key, path, 100_000);
+        input.sighash_type = Some(bitcoin::sighash::TapSighashType::Default.into());
+        let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+
+        let template = TransactionTemplate::from_psbt(&psbt, &[key])
+            .unwrap()
+            .0
+            .as_seen_by(key);
+
+        let signed = template
+            .attach_signatures_to_psbt(&[signature(1)], &psbt, &[])
+            .unwrap();
+
+        assert_eq!(
+            signed.inputs[0].tap_key_sig.unwrap().sighash_type,
+            bitcoin::sighash::TapSighashType::Default
+        );
+    }
+
+    /// A complete, all-ALL vector writes a 65-byte ALL signature to each input, and leaves the
+    /// PSBT's own requested sighash type untouched.
+    #[test]
+    fn complete_sighash_vector_encodes_each_input() {
+        let key = our_key();
+        let psbt = psbt_of(
+            vec![
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(4)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::All,
+                ),
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(5)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::All,
+                ),
+            ],
+            vec![foreign_txout(150_000)],
+        );
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+        assert_eq!(sighash_types, vec![SighashType::All, SighashType::All]);
+
+        let signed = template
+            .as_seen_by(key)
+            .attach_signatures_to_psbt(&[signature(1), signature(2)], &psbt, &sighash_types)
+            .unwrap();
+
+        for (i, tag) in [(0usize, 1u8), (1, 2)] {
+            let tap_key_sig = signed.inputs[i].tap_key_sig.expect("signature attached");
+            assert_eq!(
+                tap_key_sig.sighash_type,
+                bitcoin::sighash::TapSighashType::All
+            );
+            assert_eq!(tap_key_sig.signature.serialize()[0], tag);
+            let serialized = tap_key_sig.to_vec();
+            assert_eq!(serialized.len(), 65);
+            assert_eq!(serialized[64], 0x01, "ALL appends its type byte");
+            assert_eq!(
+                signed.inputs[i].sighash_type,
+                Some(bitcoin::sighash::TapSighashType::All.into()),
+                "attachment must not overwrite the PSBT's requested type"
+            );
+        }
+    }
+
+    /// A truncated nonempty vector must be refused, not silently treated as Default for the
+    /// missing inputs. That fallback used to write the second ALL signature as a 64-byte
+    /// DEFAULT one.
+    #[test]
+    fn truncated_nonempty_sighash_vector_is_rejected() {
+        let key = our_key();
+        let psbt = psbt_of(
+            vec![
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(4)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::All,
+                ),
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(5)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::All,
+                ),
+            ],
+            vec![foreign_txout(150_000)],
+        );
+        let (template, complete_sighash_types) =
+            TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+        assert_eq!(
+            complete_sighash_types,
+            vec![SighashType::All, SighashType::All]
+        );
+
+        let err = template
+            .as_seen_by(key)
+            .attach_signatures_to_psbt(
+                &[signature(1), signature(2)],
+                &psbt,
+                &complete_sighash_types[..1],
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            AttachSignaturesError::SighashTypesLengthMismatch {
+                inputs: 2,
+                sighash_types: 1,
+            }
+        ));
+    }
+
+    /// An oversized vector is refused too; extra entries are not ignored.
+    #[test]
+    fn oversized_sighash_vector_is_rejected() {
+        let key = our_key();
+        let psbt = two_owned_input_psbt(key);
+        let template = TransactionTemplate::from_psbt(&psbt, &[key])
+            .unwrap()
+            .0
+            .as_seen_by(key);
+
+        let err = template
+            .attach_signatures_to_psbt(
+                &[signature(1), signature(2)],
+                &psbt,
+                &[SighashType::All, SighashType::All, SighashType::All],
+            )
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            AttachSignaturesError::SighashTypesLengthMismatch {
+                inputs: 2,
+                sighash_types: 3,
+            }
+        ));
+    }
+
+    /// An empty vector is the legacy/default case: every input is encoded as DEFAULT, which is
+    /// a bare 64-byte signature.
+    #[test]
+    fn empty_sighash_vector_keeps_legacy_default_encoding() {
+        let key = our_key();
+        let psbt = two_owned_input_psbt(key);
+        let template = TransactionTemplate::from_psbt(&psbt, &[key])
+            .unwrap()
+            .0
+            .as_seen_by(key);
+
+        let signed = template
+            .attach_signatures_to_psbt(&[signature(1), signature(2)], &psbt, &[])
+            .unwrap();
+
+        for (i, tag) in [(0usize, 1u8), (1, 2)] {
+            let tap_key_sig = signed.inputs[i].tap_key_sig.expect("signature attached");
+            assert_eq!(
+                tap_key_sig.sighash_type,
+                bitcoin::sighash::TapSighashType::Default
+            );
+            assert_eq!(tap_key_sig.signature.serialize()[0], tag);
+            assert_eq!(
+                tap_key_sig.to_vec().len(),
+                64,
+                "DEFAULT does not append a type byte"
+            );
+        }
+    }
+
+    /// Each input's signature uses its own vector entry: DEFAULT stays 64 bytes, ALL gains the
+    /// trailing 0x01, and neither input takes the other's type.
+    #[test]
+    fn mixed_default_and_all_vector_encodes_each_input() {
+        let key = our_key();
+        let psbt = psbt_of(
+            vec![
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(4)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::Default,
+                ),
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(5)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::All,
+                ),
+            ],
+            vec![foreign_txout(150_000)],
+        );
+
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+        assert_eq!(sighash_types, vec![SighashType::Default, SighashType::All]);
+
+        let signed = template
+            .as_seen_by(key)
+            .attach_signatures_to_psbt(&[signature(1), signature(2)], &psbt, &sighash_types)
+            .unwrap();
+
+        let default_sig = signed.inputs[0].tap_key_sig.expect("signature attached");
+        assert_eq!(
+            default_sig.sighash_type,
+            bitcoin::sighash::TapSighashType::Default
+        );
+        assert_eq!(default_sig.signature.serialize()[0], 1);
+        assert_eq!(default_sig.to_vec().len(), 64);
+
+        let all_sig = signed.inputs[1].tap_key_sig.expect("signature attached");
+        assert_eq!(all_sig.sighash_type, bitcoin::sighash::TapSighashType::All);
+        assert_eq!(all_sig.signature.serialize()[0], 2);
+        let serialized = all_sig.to_vec();
+        assert_eq!(serialized.len(), 65);
+        assert_eq!(serialized[64], 0x01);
+    }
+
+    /// The sighash vector is indexed by transaction input, not by signature order: a foreign
+    /// input before ours leaves our signature paired with its own vector entry.
+    #[test]
+    fn sighash_vector_is_indexed_by_input_not_signature_order() {
+        let key = our_key();
+        let psbt = psbt_of(
+            vec![
+                foreign_input(100_000, 0xaa),
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(4)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::All,
+                ),
+            ],
+            vec![foreign_txout(150_000)],
+        );
+        let (template, sighash_types) = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap();
+        assert_eq!(sighash_types, vec![SighashType::Default, SighashType::All]);
+
+        let signed = template
+            .as_seen_by(key)
+            .attach_signatures_to_psbt(&[signature(7)], &psbt, &sighash_types)
+            .unwrap();
+
+        assert!(
+            signed.inputs[0].tap_key_sig.is_none(),
+            "the foreign input must not receive our signature"
+        );
+        let tap_key_sig = signed.inputs[1].tap_key_sig.expect("signature attached");
+        assert_eq!(
+            tap_key_sig.sighash_type,
+            bitcoin::sighash::TapSighashType::All
+        );
+        assert_eq!(tap_key_sig.signature.serialize()[0], 7);
+        assert_eq!(tap_key_sig.to_vec().len(), 65);
+    }
+
+    /// The digest for each input is calculated with that input's own sighash type, so the
+    /// encoding attachment writes matches what was signed.
+    #[test]
+    fn each_input_digest_uses_its_own_sighash_type() {
+        let key = our_key();
+        let psbt = psbt_of(
+            vec![
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(4)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::Default,
+                ),
+                owned_input_with_sighash(
+                    key,
+                    BitcoinBip32Path::external(idx(5)),
+                    100_000,
+                    bitcoin::sighash::TapSighashType::All,
+                ),
+            ],
+            vec![foreign_txout(150_000)],
+        );
+
+        let template = TransactionTemplate::from_psbt(&psbt, &[key])
+            .unwrap()
+            .0
+            .as_seen_by(key);
+
+        let mixed = template
+            .iter_our_input_sighashes(&[SighashType::Default, SighashType::All])
+            .map(|(_, sighash)| sighash)
+            .collect::<Vec<_>>();
+        let all_default = template
+            .iter_our_input_sighashes(&[SighashType::Default, SighashType::Default])
+            .map(|(_, sighash)| sighash)
+            .collect::<Vec<_>>();
+
+        assert_eq!(mixed[0], all_default[0], "input 0 is DEFAULT either way");
+        assert_ne!(mixed[1], all_default[1], "input 1 commits to ALL");
+    }
+
+    #[test]
+    fn unsupported_taproot_sighash_types_are_rejected() {
+        use bitcoin::sighash::TapSighashType;
+
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+
+        for unsupported in [
+            TapSighashType::None,
+            TapSighashType::Single,
+            TapSighashType::AllPlusAnyoneCanPay,
+            TapSighashType::NonePlusAnyoneCanPay,
+            TapSighashType::SinglePlusAnyoneCanPay,
+        ] {
+            let input = owned_input_with_sighash(key, path, 100_000, unsupported);
+            let psbt = psbt_of(vec![input], vec![foreign_txout(90_000)]);
+            let err = TransactionTemplate::from_psbt(&psbt, &[key]).unwrap_err();
+
+            assert!(
+                matches!(
+                    err,
+                    PsbtValidationError::UnsupportedSighash { input: 0, .. }
+                ),
+                "expected {unsupported} to be rejected, got {err:?}"
+            );
+        }
+    }
+
+    /// Attachment must not relabel a signature: if the PSBT asks for ALL but the signing task
+    /// produced a DEFAULT signature, refuse rather than silently substituting DEFAULT.
+    #[test]
+    fn mismatched_psbt_and_signing_sighash_types_are_rejected() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let psbt = psbt_of(
+            vec![owned_input_with_sighash(
+                key,
+                path,
+                100_000,
+                bitcoin::sighash::TapSighashType::All,
+            )],
+            vec![foreign_txout(90_000)],
+        );
+        let template = TransactionTemplate::from_psbt(&psbt, &[key])
+            .unwrap()
+            .0
+            .as_seen_by(key);
+
+        let err = template
+            .attach_signatures_to_psbt(&[signature(1)], &psbt, &[SighashType::Default])
+            .unwrap_err();
+
+        match err {
+            AttachSignaturesError::SighashTypeMismatch {
+                input,
+                requested,
+                signing,
+            } => {
+                assert_eq!(input, 0);
+                assert_eq!(requested, SighashType::All);
+                assert_eq!(signing, SighashType::Default);
+            }
+            other => panic!("expected SighashTypeMismatch, got {other:?}"),
+        }
+    }
+
+    /// An empty vector means "signed with DEFAULT" (legacy). That must not let a signature pass
+    /// for an input the PSBT asks to sign with ALL: DEFAULT is a 64-byte signature, so silently
+    /// accepting it here would relabel the signature's type.
+    #[test]
+    fn empty_vector_cannot_bypass_requested_all() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let psbt = psbt_of(
+            vec![owned_input_with_sighash(
+                key,
+                path,
+                100_000,
+                bitcoin::sighash::TapSighashType::All,
+            )],
+            vec![foreign_txout(90_000)],
+        );
+        let template = TransactionTemplate::from_psbt(&psbt, &[key])
+            .unwrap()
+            .0
+            .as_seen_by(key);
+
+        let err = template
+            .attach_signatures_to_psbt(&[signature(1)], &psbt, &[])
+            .unwrap_err();
+
+        match err {
+            AttachSignaturesError::SighashTypeMismatch {
+                input,
+                requested,
+                signing,
+            } => {
+                assert_eq!(input, 0);
+                assert_eq!(requested, SighashType::All);
+                assert_eq!(signing, SighashType::Default);
+            }
+            other => panic!("expected SighashTypeMismatch, got {other:?}"),
+        }
+    }
+
+    /// Attachment is defensive too: a PSBT carrying an unsupported type for an owned input is
+    /// refused even if it did not come through `from_psbt`.
+    #[test]
+    fn unsupported_sighash_on_owned_input_is_rejected_at_attachment() {
+        let key = our_key();
+        let path = BitcoinBip32Path::external(idx(4));
+        let psbt = psbt_of(
+            vec![owned_input(key, path, 100_000)],
+            vec![foreign_txout(90_000)],
+        );
+        let template = TransactionTemplate::from_psbt(&psbt, &[key])
+            .unwrap()
+            .0
+            .as_seen_by(key);
+
+        let mut modified = psbt.clone();
+        modified.inputs[0].sighash_type = Some(bitcoin::sighash::TapSighashType::None.into());
+
+        let err = template
+            .attach_signatures_to_psbt(&[signature(1)], &modified, &[])
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            AttachSignaturesError::UnsupportedSighash { input: 0, .. }
+        ));
     }
 
     #[test]
@@ -621,7 +1375,7 @@ mod test {
             vec![foreign_txout(150_000)],
         );
 
-        let template = TransactionTemplate::from_psbt(&psbt, &[ours, sibling]).unwrap();
+        let (template, _) = TransactionTemplate::from_psbt(&psbt, &[ours, sibling]).unwrap();
 
         let owner_of = |i: usize| {
             template.inputs()[i]
@@ -667,7 +1421,7 @@ mod test {
             vec![foreign_txout(150_000)],
         );
 
-        let template = TransactionTemplate::from_psbt(&psbt, &[ours]).unwrap();
+        let (template, _) = TransactionTemplate::from_psbt(&psbt, &[ours]).unwrap();
 
         assert!(template.inputs()[0].owner().local_owner().is_some());
         assert!(matches!(template.inputs()[1].owner(), SpkOwner::Foreign(_)));
@@ -782,6 +1536,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -815,6 +1570,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -903,6 +1659,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -931,6 +1688,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -982,6 +1740,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -1030,6 +1789,7 @@ mod test {
 
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         assert_eq!(
@@ -1072,10 +1832,11 @@ mod test {
         );
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         let signed = template
-            .attach_signatures_to_psbt(&[signature(7)], &psbt)
+            .attach_signatures_to_psbt(&[signature(7)], &psbt, &[])
             .unwrap();
 
         assert!(
@@ -1103,10 +1864,11 @@ mod test {
         );
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
         let signed = template
-            .attach_signatures_to_psbt(&[signature(1), signature(2)], &psbt)
+            .attach_signatures_to_psbt(&[signature(1), signature(2)], &psbt, &[])
             .unwrap();
 
         assert!(signed.inputs[0].tap_key_sig.is_none());
@@ -1133,11 +1895,12 @@ mod test {
         );
         let template = TransactionTemplate::from_psbt(&psbt, &[key])
             .unwrap()
+            .0
             .as_seen_by(key);
 
-        assert!(template.attach_signatures_to_psbt(&[], &psbt).is_err());
+        assert!(template.attach_signatures_to_psbt(&[], &psbt, &[]).is_err());
         assert!(template
-            .attach_signatures_to_psbt(&[signature(1), signature(2)], &psbt)
+            .attach_signatures_to_psbt(&[signature(1), signature(2)], &psbt, &[])
             .is_err());
     }
 }
