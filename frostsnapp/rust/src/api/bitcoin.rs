@@ -287,6 +287,18 @@ impl Transaction {
         )
     }
 
+    /// Computes the total value of inputs whose previous output script pubkey passes `filter`,
+    /// skipping inputs whose previous output we don't hold.
+    fn sum_known_inputs(&self, filter: impl Fn(&bitcoin::Script) -> bool) -> u64 {
+        self.inner
+            .input
+            .iter()
+            .filter_map(|txin| self.prevouts.get(&txin.previous_output))
+            .filter(|prevout| filter(&prevout.script_pubkey))
+            .map(|prevout| prevout.value.to_sat())
+            .sum()
+    }
+
     /// Computes the total value of outputs whose script pubkey passes `filter`.
     fn sum_outputs(&self, filter: impl Fn(&bitcoin::Script) -> bool) -> u64 {
         self.inner
@@ -313,18 +325,20 @@ impl Transaction {
 
     /// Computes the net change in our owned balance: owned outputs minus owned inputs.
     ///
-    /// Returns `None` if any owned input is missing a previous output.
+    /// An input whose previous output we don't hold is not ours: the wallet keeps every
+    /// transaction that pays it. A chain source that never fetches a payer's coins (compact
+    /// filters) leaves those unknown.
     #[frb(sync, type_64bit_int)]
-    pub fn balance_delta(&self) -> Option<i64> {
+    pub fn balance_delta(&self) -> i64 {
         let owned_inputs_sum: i64 = self
-            .sum_inputs(|s| self.is_mine(s))?
+            .sum_known_inputs(|s| self.is_mine(s))
             .try_into()
             .expect("net spent value must convert to i64");
         let owned_outputs_sum: i64 = self
             .sum_outputs(|s| self.is_mine(s))
             .try_into()
             .expect("net created value must convert to i64");
-        Some(owned_outputs_sum.saturating_sub(owned_inputs_sum))
+        owned_outputs_sum.saturating_sub(owned_inputs_sum)
     }
 
     /// Computes the transaction fee as the difference between total input and output value.
@@ -415,8 +429,7 @@ impl From<Vec<WalletTransaction>> for TxState {
 
         for tx in &txs {
             let net_spent: i64 = tx
-                .sum_inputs(|s| tx.is_mine(s))
-                .unwrap_or(0)
+                .sum_known_inputs(|s| tx.is_mine(s))
                 .try_into()
                 .expect("spent value must fit into i64");
             let net_created: i64 = tx
@@ -1162,5 +1175,102 @@ mod test {
         assert!(BitcoinNetwork::Signet
             .validate_destination_address("bitcoin\u{2236}x")
             .is_err());
+    }
+
+    /// Some chain sources do not supply coins for previous outputs.
+    /// These transactions still have an interpretable net balance.
+    #[test]
+    fn balance_delta_ignores_inputs_with_unknown_prevouts() {
+        let ours = ScriptBuf::from_bytes([&[0x51u8, 0x20][..], &[0xaa; 32][..]].concat());
+        let inner = RTransaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: outpoint(0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(70_000),
+                script_pubkey: ours.clone(),
+            }],
+        };
+        let tx = Transaction {
+            txid: inner.compute_txid().to_string(),
+            inner,
+            confirmation_time: None,
+            confirmations: 0,
+            first_seen: None,
+            last_seen: None,
+            prevouts: HashMap::new(),
+            is_mine: HashMap::from([(ours, BitcoinBip32Path::external(idx(0)))]),
+            feerate: None,
+        };
+        assert_eq!(tx.balance_delta(), 70_000);
+    }
+
+    /// Spending our coin alongside a coin whose parent the chain source never fetched still
+    /// takes our coin out of the balance.
+    #[test]
+    fn balance_subtracts_our_inputs_beside_unknown_prevouts() {
+        let ours = ScriptBuf::from_bytes([&[0x51u8, 0x20][..], &[0xaa; 32][..]].concat());
+        let theirs = ScriptBuf::from_bytes([&[0x51u8, 0x20][..], &[0xbb; 32][..]].concat());
+        let wallet_tx =
+            |inner: RTransaction, prevouts: HashMap<OutPoint, TxOut>| WalletTransaction {
+                txid: inner.compute_txid(),
+                inner: std::sync::Arc::new(inner),
+                confirmation_time: Some(ConfirmationTime { height: 1, time: 0 }),
+                confirmations: 1,
+                first_seen: None,
+                last_seen: None,
+                prevouts,
+                is_mine: HashMap::from([(ours.clone(), BitcoinBip32Path::external(idx(0)))]),
+            };
+        let funding_out = TxOut {
+            value: Amount::from_sat(100_000),
+            script_pubkey: ours.clone(),
+        };
+        let funding = RTransaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: outpoint(0),
+                ..Default::default()
+            }],
+            output: vec![funding_out.clone()],
+        };
+        let our_coin = OutPoint {
+            txid: funding.compute_txid(),
+            vout: 0,
+        };
+        let spend = RTransaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                bitcoin::TxIn {
+                    previous_output: our_coin,
+                    ..Default::default()
+                },
+                bitcoin::TxIn {
+                    previous_output: outpoint(1),
+                    ..Default::default()
+                },
+            ],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(30_000),
+                    script_pubkey: ours.clone(),
+                },
+                TxOut {
+                    value: Amount::from_sat(150_000),
+                    script_pubkey: theirs,
+                },
+            ],
+        };
+        let state = TxState::from(vec![
+            wallet_tx(funding, HashMap::new()),
+            wallet_tx(spend, HashMap::from([(our_coin, funding_out)])),
+        ]);
+        assert_eq!(state.balance, 30_000);
+        assert_eq!(state.untrusted_pending_balance, 0);
     }
 }
