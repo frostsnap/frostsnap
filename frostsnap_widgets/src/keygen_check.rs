@@ -65,7 +65,10 @@ impl KeygenCheck {
                 Gray4TextStyle::new(FONT_CONFIRM_TEXT, PALETTE.text_secondary),
             ),
             Text::new(
-                "on every device".to_string(),
+                match t_of_n.1 {
+                    1 => "the one in the app".to_string(),
+                    n => format!("on all {n} devices"),
+                },
                 Gray4TextStyle::new(FONT_CONFIRM_TEXT, PALETTE.text_secondary),
             ),
         ))
