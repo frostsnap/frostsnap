@@ -526,6 +526,10 @@ impl FrostCoordinator {
             recover_share,
             encryption_key,
         )?;
+        // The device has the share, so stop waiting for its save confirmation.
+        self.restoration
+            .tmp_waiting_save
+            .remove(&(recover_share.held_by, recover_share.held_share.share_image));
         self.mutate(Mutation::Restoration(
             RestorationMutation::RestorationProgress2 {
                 restoration_id,
@@ -565,8 +569,12 @@ impl FrostCoordinator {
                 KeyLocationState::Restoring {
                     restoration_id: found_id,
                 } if found_id == restoration_id => {
-                    // Found in same restoration
-                    if location.device_ids.contains(&recover_share.held_by) {
+                    // Found in same restoration. Count only shares it has recorded, since a save
+                    // waiting for its confirmation may never get one.
+                    if restoration
+                        .access_structure
+                        .has_got_share(recover_share.held_by, recover_share.held_share.share_image)
+                    {
                         // Same device in same restoration
                         return Err(RestoreRecoverShareError::AlreadyGotThisShare);
                     }
@@ -600,7 +608,8 @@ impl FrostCoordinator {
         phase: PhysicalBackupPhase,
         encryption_key: SymmetricKey,
     ) -> Result<(), RestorePhysicalBackupError> {
-        self.restoration
+        let restoration = self
+            .restoration
             .restorations
             .get(&restoration_id)
             .ok_or(RestorePhysicalBackupError::UnknownRestorationId)?;
@@ -611,8 +620,11 @@ impl FrostCoordinator {
                 KeyLocationState::Restoring {
                     restoration_id: found_id,
                 } if found_id == restoration_id => {
-                    // Found in same restoration
-                    if location.device_ids.contains(&phase.from) {
+                    // Found in same restoration. Count only recorded shares, as above.
+                    if restoration
+                        .access_structure
+                        .has_got_share(phase.from, phase.backup.share_image)
+                    {
                         // Same device in same restoration
                         return Err(RestorePhysicalBackupError::AlreadyGotThisShare);
                     }
